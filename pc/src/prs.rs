@@ -76,7 +76,9 @@ impl PrCache {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_else(|| json!({"prs": [], "error": "GitHub took too long to answer"}));
-                entries.lock().unwrap_or_else(|p| p.into_inner()).insert(key, (Instant::now(), fetched));
+                let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = settle(map.get(&key).map(|(_, v)| v), fetched, Instant::now());
+                map.insert(key, entry);
             });
         }
         value.get("prs").and_then(Value::as_array).cloned().unwrap_or_default()
@@ -95,6 +97,29 @@ impl PrCache {
 
     fn entries_arc(&self) -> std::sync::Arc<Mutex<HashMap<String, (Instant, Value)>>> {
         self.shared.clone()
+    }
+}
+
+/// After a failed fetch, how soon a list that was good is asked for again.
+const RETRY: Duration = Duration::from_secs(10);
+
+/// What a base-branch fetch leaves in the cache. A failed fetch (`gh` timed
+/// out, GitHub refused, the network dropped) keeps the last good list, so
+/// merged sessions do not fall back to "in progress" until the next refresh,
+/// and is retried after [RETRY] rather than [TTL].
+fn settle(previous: Option<&Value>, fetched: Value, now: Instant) -> (Instant, Value) {
+    let failed = !fetched.get("error").and_then(Value::as_str).unwrap_or("").is_empty();
+    let good = previous.filter(|v| v.get("prs").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+    match (failed, good) {
+        (true, Some(prev)) => {
+            let mut kept = prev.clone();
+            if let Some(o) = kept.as_object_mut() {
+                o.insert("error".to_string(), fetched.get("error").cloned().unwrap_or(Value::Null));
+                o.remove("loading");
+            }
+            (now.checked_sub(TTL.saturating_sub(RETRY)).unwrap_or(now), kept)
+        }
+        _ => (now, fetched),
     }
 }
 
@@ -313,6 +338,39 @@ fn summarize(pr: &Value, branch: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    fn base_list(n: u64) -> Value {
+        json!({"prs": [{"number": n, "state": "MERGED"}], "error": ""})
+    }
+
+    #[test]
+    fn a_failed_fetch_keeps_the_last_good_list() {
+        let now = Instant::now();
+        let (at, v) = settle(Some(&base_list(25)), json!({"prs": [], "error": "GitHub took too long to answer"}), now);
+        assert_eq!(v["prs"][0]["number"], 25);
+        assert_eq!(v["error"], "GitHub took too long to answer");
+        // Stale again after RETRY, not after the whole TTL.
+        if let Some(expect) = now.checked_sub(TTL - RETRY) {
+            assert_eq!(at, expect);
+        }
+    }
+
+    #[test]
+    fn a_good_fetch_replaces_the_list() {
+        let now = Instant::now();
+        let (at, v) = settle(Some(&base_list(25)), base_list(26), now);
+        assert_eq!(v["prs"][0]["number"], 26);
+        assert_eq!(at, now);
+    }
+
+    #[test]
+    fn a_failure_with_no_good_list_before_is_stored_as_it_is() {
+        let now = Instant::now();
+        let loading = json!({"prs": [], "loading": true});
+        let (at, v) = settle(Some(&loading), json!({"prs": [], "error": "no gh"}), now);
+        assert_eq!(v["error"], "no gh");
+        assert_eq!(at, now);
+    }
+
     use super::*;
 
     #[test]

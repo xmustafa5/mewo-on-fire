@@ -134,10 +134,14 @@ enum DaemonClient {
     return opened ? ["ok": true] : ["ok": false, "error": "Claude Desktop did not take the link"]
   }
 
-  /// Roles, apps and workspaces that come with `features`.
-  private static func featuresMeta(at path: String) -> [String: Any] {
-    guard let r = try? request(at: path, ["cmd": "features"], timeout: 20), r["ok"] as? Bool == true else { return [:] }
-    return ["roles": r["roles"] ?? [:], "apps": r["apps"] ?? [:], "role_names": r["role_names"] ?? [], "workspaces": r["workspaces"] ?? []]
+  /// The features with their roles, apps and workspaces, from one request.
+  /// NSNull for both when the daemon did not answer in time: the page keeps
+  /// the list it has rather than drawing an empty Pipeline until the next push.
+  private static func features(at path: String) -> (list: Any, meta: Any) {
+    guard let r = try? request(at: path, ["cmd": "features"], timeout: 20), r["ok"] as? Bool == true, let list = r["features"] as? [Any] else {
+      return (NSNull(), NSNull())
+    }
+    return (list, ["roles": r["roles"] ?? [:], "apps": r["apps"] ?? [:], "role_names": r["role_names"] ?? [], "workspaces": r["workspaces"] ?? []])
   }
 
   /// A control request from the page, to this daemon (not a legacy one):
@@ -161,14 +165,15 @@ enum DaemonClient {
     for c in candidates where FileManager.default.fileExists(atPath: c.path) {
       do {
         let status = try request(at: c.path, ["cmd": "status"])
+        let feats: (list: Any, meta: Any) = c.legacy ? ([Any](), [String: Any]()) : features(at: c.path)
         return [
           "ok": true,
           "daemon": status,
           "sessions": tagged(list(at: c.path, ["cmd": "sessions"], "sessions")),
           "events": list(at: c.path, ["cmd": "events", "limit": 120], "events"),
           "requests": list(at: c.path, ["cmd": "requests"], "requests"),
-          "features": c.legacy ? [] : list(at: c.path, ["cmd": "features"], "features"),
-          "features_meta": c.legacy ? [:] : featuresMeta(at: c.path),
+          "features": feats.list,
+          "features_meta": feats.meta,
           "peers": c.legacy ? [] : list(at: c.path, ["cmd": "peers"], "peers"),
           "legacy": c.legacy,
           "now": now,

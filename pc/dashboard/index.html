@@ -1591,12 +1591,12 @@ function wireTools(list) {
 }
 function renderPipeline() {
   const list = $('plist');
-  if (!features.length) { list.innerHTML = toolsHtml() + `<div class="msg" style="padding:10px">NO FEATURES YET · START ONE ABOVE, OR RUN A SESSION INSIDE A TORCH WORKSPACE (app-notebooks/, context/templates/)</div>`; wireTools(list); return; }
+  if (!features.length) { list.dataset.sig = ''; list.innerHTML = toolsHtml() + `<div class="msg" style="padding:10px">NO FEATURES YET · START ONE ABOVE, OR RUN A SESSION INSIDE A TORCH WORKSPACE (app-notebooks/, context/templates/)</div>`; wireTools(list); return; }
   // One row per feature; the PCs that have it as badges (v2.0).
   const byKey = new Map();
   for (const f of features) { if (!byKey.has(f.key)) byKey.set(f.key, []); byKey.get(f.key).push(f); }
   const rows = [...byKey.values()].map((copies) => { const d = model.daemon || {}; const mine = copies.find((c) => c.pc_id === d.pc_id) || copies[0]; return { ...mine, copies }; });
-  list.innerHTML = toolsHtml() + rows.map((f) => {
+  const html = toolsHtml() + rows.map((f) => {
     const running = f.copies.some((c) => c.plan && c.plan.sessions.some((s) => s.running)) || (f.plan && f.plan.sessions.some((s) => s.running));
     const warn = (f.warnings || []).length + (f.plan ? f.plan.sessions.reduce((a, s) => a + (s.warnings || []).length, 0) : 0);
     return `<div class="f${picked === f.key ? ' on' : ''}" data-key="${esc(f.key)}">
@@ -1606,8 +1606,16 @@ function renderPipeline() {
       <div class="st"><span>${f.released ? 'RELEASED' : `STEP ${f.step} · ${esc((f.step_label || '').toUpperCase())}`}</span><span>${f.sessions_total ? `${f.sessions_merged}/${f.sessions_total} MERGED` : ''}${f.open_questions ? ` · ${f.open_questions} OPEN Q` : ''}${warn ? ` · <span class="w">${warn} WARNING${warn > 1 ? 'S' : ''}</span>` : ''}</span></div>
     </div>`;
   }).join('');
-  for (const el of list.querySelectorAll('.f')) el.onclick = () => { picked = el.dataset.key; renderPipeline(); renderFeature(); };
-  wireTools(list);
+  // The state arrives every two seconds: redraw the list only when it changed, never while
+  // you type in one of its forms, and keep the scroll position.
+  const focused = document.activeElement;
+  const typing = focused && list.contains(focused) && /^(INPUT|TEXTAREA|SELECT)$/.test(focused.tagName);
+  if (list.dataset.sig !== html && !typing) {
+    const top = list.scrollTop;
+    list.innerHTML = html; list.dataset.sig = html; list.scrollTop = top;
+    for (const el of list.querySelectorAll('.f')) el.onclick = () => { picked = el.dataset.key; renderPipeline(); renderFeature(); };
+    wireTools(list);
+  }
   if (picked) renderFeature();
 }
 // The flow card: where the feature stands, what Mewo does next, autopilot.

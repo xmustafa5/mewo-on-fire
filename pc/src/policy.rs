@@ -1257,28 +1257,58 @@ pub fn last_known(ws: &Path) -> Vec<Feature> {
         .unwrap_or_default()
 }
 
+/// Bumped by [invalidate]: a background read started before a write does
+/// not put its older records back in the cache.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Forgets cached records (after a write).
 pub fn invalidate() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     FEATURES.lock().unwrap_or_else(|p| p.into_inner()).clear();
 }
 
+/// Workspaces whose features are being read again in the background.
+static REFRESHING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
 /// Every feature of the workspace with its records, cached a few seconds.
+/// Past that, the cached list is answered at once and read again in the
+/// background, so the console never waits on (or times out over) a full
+/// read. With nothing cached (first read, or after [invalidate] following a
+/// write) it reads now, so a change shows on the next request.
 pub fn features(ws: &Path) -> Vec<Feature> {
     {
         let cache = FEATURES.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, at, v)) = cache.iter().find(|(p, _, _)| p == ws) {
-            if at.elapsed() < Duration::from_secs(3) {
-                return v.clone();
+            if at.elapsed() >= Duration::from_secs(3) {
+                let mut busy = REFRESHING.lock().unwrap_or_else(|p| p.into_inner());
+                if !busy.iter().any(|p| p == ws) {
+                    busy.push(ws.to_path_buf());
+                    let ws = ws.to_path_buf();
+                    std::thread::spawn(move || {
+                        let _ = std::panic::catch_unwind(|| read_and_cache(&ws));
+                        REFRESHING.lock().unwrap_or_else(|p| p.into_inner()).retain(|p| p != &ws);
+                    });
+                }
             }
+            return v.clone();
         }
     }
+    read_and_cache(ws)
+}
+
+fn read_and_cache(ws: &Path) -> Vec<Feature> {
+    let generation = GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let out = read_features(ws);
+    let mut cache = FEATURES.lock().unwrap_or_else(|p| p.into_inner());
+    if GENERATION.load(std::sync::atomic::Ordering::SeqCst) != generation {
+        // A write landed while this read ran: answer it, but let the next request read again.
+        return out;
+    }
     {
         let mut last = LAST_KNOWN.lock().unwrap_or_else(|p| p.into_inner());
         last.retain(|(p, _)| p != ws);
         last.push((ws.to_path_buf(), out.clone()));
     }
-    let mut cache = FEATURES.lock().unwrap_or_else(|p| p.into_inner());
     cache.retain(|(p, _, _)| p != ws);
     cache.push((ws.to_path_buf(), Instant::now(), out.clone()));
     out

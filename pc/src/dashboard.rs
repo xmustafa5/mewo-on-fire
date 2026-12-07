@@ -241,7 +241,9 @@ fn collect() -> Value {
                 let events = field(&path, json!({"cmd": "events", "limit": 120}), "events");
                 let requests = field(&path, json!({"cmd": "requests"}), "requests");
                 let features_all = if legacy { Value::Null } else { control::request_at(&path, &json!({"cmd": "features"}), Duration::from_secs(20)).unwrap_or(Value::Null) };
-                let features = features_all.get("features").cloned().unwrap_or(Value::Array(Vec::new()));
+                // null when the daemon did not answer in time: the page keeps the list it has
+                // instead of drawing an empty Pipeline until the next poll.
+                let features = features_all.get("features").cloned().unwrap_or(Value::Null);
                 let features_meta = json!({"roles": features_all.get("roles").cloned().unwrap_or(json!({})), "apps": features_all.get("apps").cloned().unwrap_or(json!({})), "role_names": features_all.get("role_names").cloned().unwrap_or(json!([])), "workspaces": features_all.get("workspaces").cloned().unwrap_or(json!([]))});
                 return json!({
                     "ok": true,
@@ -250,7 +252,7 @@ fn collect() -> Value {
                     "events": events,
                     "requests": requests,
                     "features": features,
-                    "features_meta": features_meta,
+                    "features_meta": if features.is_null() { Value::Null } else { features_meta },
                     "peers": if legacy { Value::Array(Vec::new()) } else { field(&path, json!({"cmd": "peers"}), "peers") },
                     "legacy": legacy,
                     "socket": path,

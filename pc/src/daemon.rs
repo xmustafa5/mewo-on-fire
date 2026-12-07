@@ -449,7 +449,8 @@ impl AppState {
                 let work = tokio::task::spawn_blocking(move || policy::features(&ws2));
                 match tokio::time::timeout(Duration::from_secs(12), work).await {
                     Ok(Ok(f)) => f,
-                    Ok(Err(_)) => Vec::new(),
+                    // The read panicked: show what was read last rather than no features at all.
+                    Ok(Err(_)) => policy::last_known(&ws),
                     Err(_) => {
                         policy::mark_blocked();
                         policy::last_known(&ws)
