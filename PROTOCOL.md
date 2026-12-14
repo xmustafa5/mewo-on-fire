@@ -269,7 +269,7 @@ The daemon reads the last 4 MB of `transcript_path` (JSONL; drop the first parti
   Bash → first line of `command` · Edit/Write/MultiEdit/NotebookEdit/Read → file path · Grep/Glob → `pattern` ·
   WebFetch → `url` · WebSearch → `query` · Agent/Task → `description` · Workflow → `description` or `name` ·
   AskUserQuestion → first question · TodoWrite → "update todos" · anything else → tool name.
-- Text per item ≤ 6000 chars. Return the last `limit` (default 100) items.
+- Text per item ≤ 200000 chars. Return the last `limit` (default 100) items.
 - Messages sent from the phone are also recorded by the daemon (per session, last 100) and merged by `ts` as role `phone`
   (the rewake text does not appear as a normal user message in the transcript).
 - **Agents running**: after the last role-`user` item, some `tool_use` named `Agent`, `Task` or `Workflow` has no matching `tool_result` (`tool_use_id`).

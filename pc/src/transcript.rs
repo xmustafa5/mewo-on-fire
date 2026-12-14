@@ -17,7 +17,10 @@ use crate::suggest;
 
 /// Only the tail of the transcript is read.
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
-pub const MAX_ITEM_CHARS: usize = 6000;
+/// Longest text of one chat item. Large enough that a long report reaches
+/// the phone whole (a 48,000-character report was cut at 6000); the 4 MB
+/// tail read above still bounds a whole `chat` reply.
+pub const MAX_ITEM_CHARS: usize = 200_000;
 pub const DEFAULT_LIMIT: usize = 100;
 /// Upper bound for a requested `limit`.
 pub const MAX_LIMIT: usize = 1000;
