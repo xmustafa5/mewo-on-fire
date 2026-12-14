@@ -316,7 +316,8 @@ async fn subscriber_loop(
                     Ok(Push::Resolved { request_id, by }) => {
                         send_resolved(sink, &request_id, by).await?
                     }
-                    Ok(Push::Session(session)) => send_session(sink, &session).await?,
+                    Ok(Push::Session(session)) if !session.empty => send_session(sink, &session).await?,
+                    Ok(Push::Session(_)) => {}
                     Err(RecvError::Lagged(_)) => {
                         // Fell behind the live stream: catch up from the store
                         // and re-send the pending requests and the sessions
@@ -328,7 +329,7 @@ async fn subscriber_loop(
                         for req in state.pending_requests() {
                             send_request(sink, &req).await?;
                         }
-                        for session in state.session_list() {
+                        for session in state.session_list().into_iter().filter(|s| !s.empty) {
                             send_session(sink, &session).await?;
                         }
                     }
@@ -382,7 +383,8 @@ async fn handle_frame(
         "answer" => handle_answer(state, device, sink, &msg).await,
         "sessions" => {
             state.refresh_sessions(None).await;
-            let sessions = state.session_list();
+            // Blank sessions (no prompt yet) are left out (v4.1).
+            let sessions: Vec<Session> = state.session_list().into_iter().filter(|s| !s.empty).collect();
             send_json(sink, &json!({"type": "sessions", "sessions": sessions})).await
         }
         "get_chat" => handle_get_chat(state, sink, &msg).await,
@@ -470,7 +472,7 @@ async fn handle_new_session(
 async fn handle_projects(state: &AppState, sink: &mut WsSink, msg: &Value) -> Result<()> {
     let client_id = str_field(msg, "client_id").to_string();
     let live: std::collections::HashSet<String> =
-        state.session_list().into_iter().filter(|s| s.state != "ended").map(|s| s.id).collect();
+        state.session_list().into_iter().filter(|s| s.state != "ended" && !s.empty).map(|s| s.id).collect();
     let projects = tokio::task::spawn_blocking(move || {
         let all = history::all();
         let mut projects = history::projects(&all);

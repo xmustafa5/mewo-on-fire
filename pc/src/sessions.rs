@@ -82,6 +82,11 @@ pub struct Session {
     /// v1.7: the owner's self-check (Checklist F), one flag per line.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<bool>,
+    /// No prompt and no reply yet, and not working: a blank Claude tab
+    /// (VS Code opens one with a folder's window). The phone is not sent
+    /// these; never on the wire.
+    #[serde(skip)]
+    pub empty: bool,
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -320,6 +325,12 @@ impl Entry {
         if self.session.title.is_empty() {
             self.session.title = self.session.project.clone();
         }
+        self.session.empty = self.first_prompt.is_empty()
+            && self.session.last_text.is_empty()
+            && self.session.model.is_empty()
+            && self.phone.is_empty()
+            && self.queue.is_empty()
+            && !matches!(self.session.state.as_str(), "working" | "waiting");
     }
 
     /// Answer the waiting `listen` (if any) with an error reply.

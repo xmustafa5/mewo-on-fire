@@ -1491,3 +1491,13 @@ that line off Claude's reply in the phone's chat and its notification.
 
 - `{"cmd": "vscode_session", "cwd": "…", "prompt": "…"}` → `{"ok", "session_id" | "error"}`: a new session in VS Code, as the phone's.
 - `{"cmd": "vscode_open", "session_id": "…"}` → `{"ok", "error"}`.
+
+# v4.1 — blank sessions are not sent
+
+## Blank sessions are not sent
+
+A session with no prompt and no reply yet that is not working (a blank
+Claude tab, such as the one VS Code opens with a folder's window) is left
+out of `sessions`, of the `session` pushes and of a project's running
+count. It is sent once it has a prompt. A session started from the phone
+counts as having one.
