@@ -213,6 +213,7 @@ pub struct ScanResult {
     pub artifacts: Vec<transcript::Artifact>,
     pub model: String,
     pub first_prompt: String,
+    pub cut: Option<transcript::Cut>,
 }
 
 /// Blocking (spawn_blocking): stat each target's transcript and re-read the
@@ -234,6 +235,7 @@ pub fn scan(targets: Vec<ScanTarget>) -> Vec<ScanResult> {
                 artifacts: tr.artifacts,
                 model: tr.model,
                 first_prompt: tr.first_prompt,
+                cut: tr.cut,
             })
         })
         .collect()
@@ -863,6 +865,17 @@ impl Sessions {
         if !r.first_prompt.is_empty() && r.first_prompt != entry.first_prompt {
             entry.first_prompt = r.first_prompt;
             entry.needs_match = true;
+        }
+        // v4.1: the turn was stopped or failed after the last hook, and no
+        // Stop hook will say so: finished (with the error, if any).
+        if let Some(cut) = r.cut {
+            if matches!(entry.session.state.as_str(), "working" | "waiting") && cut.ts >= entry.session.last_ts {
+                entry.session.state = "idle".to_string();
+                entry.session.last_ts = cut.ts;
+                if let Some(error) = cut.error {
+                    entry.session.last_text = error;
+                }
+            }
         }
         entry.sync();
         if entry.session == before {

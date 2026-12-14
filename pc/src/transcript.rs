@@ -97,6 +97,18 @@ pub struct Transcript {
     /// After the last role-`user` item, some Agent/Task/Workflow tool_use has
     /// no matching tool_result.
     pub agents_running: bool,
+    /// v4.1: the last turn ended without Claude Code's Stop hook.
+    pub cut: Option<Cut>,
+}
+
+/// v4.1: a turn that ended without the Stop hook: the user stopped it, or
+/// it ended on an API error (the connection dropped, a limit…).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cut {
+    /// When, unix ms.
+    pub ts: u64,
+    /// The API error's text; None when the user stopped the turn.
+    pub error: Option<String>,
 }
 
 /// (size, mtime): a cheap "did the file change" key.
@@ -165,6 +177,7 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
     let mut artifact_sources: HashMap<String, Vec<artifacts::Source>> = HashMap::new();
     let mut model = String::new();
     let mut first_prompt = String::new();
+    let mut cut: Option<Cut> = None;
 
     for (n, line) in bytes.split(|&b| b == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -200,6 +213,7 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             _ => format!("line-{n}"),
         };
         let content = v.get("message").and_then(|m| m.get("content"));
+        cut = turn_cut(kind, &v, content, last_ts);
 
         // (role, text, tool) for this line.
         let mut found: Vec<(&'static str, String, Option<String>)> = Vec::new();
@@ -282,7 +296,33 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
         first_prompt,
         title: custom_title.or(ai_title),
         agents_running: !open_agents.is_empty(),
+        cut,
     }
+}
+
+/// v4.1: the line ends the turn without a Stop hook: the user's stop
+/// (`[Request interrupted by user…]`) or Claude Code's API error reply.
+fn turn_cut(kind: &str, v: &Value, content: Option<&Value>, ts: u64) -> Option<Cut> {
+    let texts: Vec<&str> = match content {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| str_of(b, "type") == "text")
+            .map(|b| str_of(b, "text"))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if kind == "user" {
+        let stopped = flag(v, "interruptedByCancel")
+            || texts.iter().any(|t| t.trim_start().starts_with("[Request interrupted by user"));
+        return stopped.then_some(Cut { ts, error: None });
+    }
+    if flag(v, "isApiErrorMessage") {
+        let text = texts.join("\n").trim().to_string();
+        let error = if text.is_empty() { "API Error".to_string() } else { truncate_chars(&text, 500) };
+        return Some(Cut { ts, error: Some(error) });
+    }
+    None
 }
 
 /// v4.0: without the line Claude starts a reply to a phone message with
@@ -836,6 +876,28 @@ mod echo_tests {
 mod phone_tests {
     use super::*;
     use serde_json::json;
+
+    fn jsonl(lines: &[serde_json::Value]) -> Vec<u8> {
+        lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n").into_bytes()
+    }
+
+    /// v4.1: a turn the user stopped, or that ended on an API error, is cut;
+    /// a new prompt after it is not.
+    #[test]
+    fn stopped_and_failed_turns_are_cut() {
+        let prompt = json!({"type": "user", "uuid": "u1", "timestamp": "2026-12-14T10:00:00.000Z", "message": {"role": "user", "content": "run the trial"}});
+        let tool = json!({"type": "assistant", "uuid": "a1", "timestamp": "2026-12-14T10:00:05.000Z", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}});
+        let stop = json!({"type": "user", "uuid": "u2", "timestamp": "2026-12-14T10:01:00.000Z", "interruptedByCancel": true, "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+        let error = json!({"type": "assistant", "uuid": "a2", "timestamp": "2026-12-14T10:02:00.000Z", "isApiErrorMessage": true, "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: Can't reach the API server"}]}});
+
+        assert_eq!(parse(&jsonl(&[prompt.clone(), tool.clone()]), 0).cut, None);
+        let cut = parse(&jsonl(&[prompt.clone(), tool.clone(), stop.clone()]), 0).cut.expect("stopped");
+        assert_eq!(cut.error, None);
+        assert_eq!(cut.ts, parse_ts("2026-12-14T10:01:00.000Z").unwrap());
+        let cut = parse(&jsonl(&[prompt.clone(), error.clone()]), 0).cut.expect("failed");
+        assert_eq!(cut.error.as_deref(), Some("API Error: Can't reach the API server"));
+        assert_eq!(parse(&jsonl(&[prompt.clone(), stop, prompt]), 0).cut, None);
+    }
 
     /// v4.0: Claude Code records a phone message as hook feedback; the chat
     /// shows it as the phone's, and a background task's note not at all.

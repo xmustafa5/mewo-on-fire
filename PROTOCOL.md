@@ -1501,3 +1501,13 @@ Claude tab, such as the one VS Code opens with a folder's window) is left
 out of `sessions`, of the `session` pushes and of a project's running
 count. It is sent once it has a prompt. A session started from the phone
 counts as having one.
+
+## A stopped or failed turn
+
+Claude Code runs no Stop hook when the user stops a turn or the turn ends
+on an API error (the connection dropped, a limit). When the transcript's
+last line is such an end (`[Request interrupted by user…]`, or a reply
+with `isApiErrorMessage`) and it is newer than the session's last hook,
+a working or waiting session becomes idle; an API error becomes its
+`last_text`. It is not listening (the listen hook starts on Stop): a
+phone message to it is refused until the next turn in the editor.

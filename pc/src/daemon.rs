@@ -931,6 +931,7 @@ impl AppState {
                         artifacts: tr.artifacts,
                         model: tr.model,
                         first_prompt: tr.first_prompt,
+                        cut: tr.cut,
                     };
                     self.push_session(lock(&self.sessions).apply_scan(result));
                 }
