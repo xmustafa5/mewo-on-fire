@@ -1718,3 +1718,89 @@ class MewoWindow {
   bool get terminal => mode == 'terminal';
   DateTime get startedAt => DateTime.fromMillisecondsSinceEpoch(started);
 }
+
+/// A folder Claude Code has sessions in on a PC, from its history
+/// (PROTOCOL.md v4.0 "Projects").
+class PcProject {
+  const PcProject({
+    required this.cwd,
+    required this.name,
+    required this.sessions,
+    required this.lastTs,
+    required this.trusted,
+    required this.live,
+  });
+
+  final String cwd;
+  final String name;
+  final int sessions;
+  final int lastTs;
+
+  /// Claude Code trusts the folder: a session can start there from the
+  /// phone without anyone clicking "Trust" on the PC.
+  final bool trusted;
+
+  /// Its sessions running now.
+  final int live;
+
+  DateTime get time => DateTime.fromMillisecondsSinceEpoch(lastTs);
+
+  factory PcProject.fromJson(Map<String, dynamic> j) {
+    final cwd = _asString(j['cwd']);
+    final name = _asString(j['name']);
+    return PcProject(
+      cwd: cwd,
+      name: name.isEmpty ? cwd.split('/').where((p) => p.isNotEmpty).lastOrNull ?? cwd : name,
+      sessions: _asInt(j['sessions']),
+      lastTs: _asInt(j['last_ts']),
+      trusted: j['trusted'] == true,
+      live: _asInt(j['live']),
+    );
+  }
+}
+
+/// One session that started in a project (v4.0). [state] is the PC's for a
+/// session it keeps, '' for an old one.
+class ProjectSession {
+  const ProjectSession({
+    required this.id,
+    required this.title,
+    required this.firstPrompt,
+    required this.lastTs,
+    required this.state,
+  });
+
+  final String id;
+  final String title;
+  final String firstPrompt;
+  final int lastTs;
+  final String state;
+
+  String get displayTitle {
+    if (title.trim().isNotEmpty) return title.trim();
+    final p = firstPrompt.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return p.isEmpty ? 'Session ${id.length > 8 ? id.substring(0, 8) : id}' : p;
+  }
+
+  /// Running on the PC now (working, waiting or idle and known).
+  bool get live => state.isNotEmpty && state != SessionState.ended;
+
+  DateTime get time => DateTime.fromMillisecondsSinceEpoch(lastTs);
+
+  factory ProjectSession.fromJson(Map<String, dynamic> j) => ProjectSession(
+        id: _asString(j['id']),
+        title: _asString(j['title']),
+        firstPrompt: _asString(j['first_prompt']),
+        lastTs: _asInt(j['last_ts']),
+        state: _asString(j['state']),
+      );
+}
+
+/// A project's sessions as a PC told them (v4.0); [error] when it did not.
+class ProjectSessions {
+  const ProjectSessions({this.trusted = false, this.sessions = const <ProjectSession>[], this.error = ''});
+
+  final bool trusted;
+  final List<ProjectSession> sessions;
+  final String error;
+}

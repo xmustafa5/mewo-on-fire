@@ -636,7 +636,7 @@ class CcTaskHandler extends TaskHandler {
     _sendToMain(jsonEncode(<String, dynamic>{...msg, 'pc_id': link.pc.id}));
   }
 
-  /// v1.6: asks the PC to start a session in Claude Desktop; answers with
+  /// v1.6: asks the PC to start a session (v4.0: in VS Code); answers with
   /// an error `new_session_result` itself when the PC cannot be asked.
   void _handleNewSession(Map<String, dynamic> msg) {
     final pcId = _str(msg['pc_id']);
@@ -654,8 +654,8 @@ class CcTaskHandler extends TaskHandler {
     _sendToMain(jsonEncode({'type': 'new_session_result', 'pc_id': pcId, 'client_id': clientId, 'ok': false, 'error': error}));
   }
 
-  Future<void> _onNewSessionResult(PcLink link, String clientId, bool ok, String error) async {
-    _sendToMain(jsonEncode({'type': 'new_session_result', 'pc_id': link.pc.id, 'client_id': clientId, 'ok': ok, 'error': error}));
+  Future<void> _onNewSessionResult(PcLink link, String clientId, bool ok, String error, String sessionId) async {
+    _sendToMain(jsonEncode({'type': 'new_session_result', 'pc_id': link.pc.id, 'client_id': clientId, 'ok': ok, 'error': error, 'session_id': sessionId}));
   }
 
   /// v1.6: asks the PC for the session's pull requests; answers with an

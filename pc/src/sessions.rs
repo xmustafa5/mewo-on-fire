@@ -533,11 +533,17 @@ impl Sessions {
     /// Register a `listen` hook. Queued messages are handed over right away
     /// (joined by a blank line); otherwise it becomes the session's listener,
     /// superseding the previous one. None if `session_id` is empty.
-    pub fn listen(&mut self, meta: &Meta) -> Option<(ListenStart, Option<Session>)> {
+    /// `resumed` (v4.0): the session was just opened again, so it is not
+    /// ended any more.
+    pub fn listen(&mut self, meta: &Meta, resumed: bool) -> Option<(ListenStart, Option<Session>)> {
         let id = self.next_listener;
         self.next_listener += 1;
         let mut start: Option<ListenStart> = None;
         let update = self.update(meta, |e| {
+            if resumed && e.session.state == "ended" {
+                e.session.state = "idle".to_string();
+                e.session.last_ts = now_ms();
+            }
             if !e.queue.is_empty() {
                 let text = e
                     .queue
@@ -557,6 +563,23 @@ impl Sessions {
             start = Some(ListenStart::Wait(id, rx));
         });
         start.map(|s| (s, update))
+    }
+
+    /// v4.0: a session a phone started in VS Code got its first message (at
+    /// its SessionStart): it works, and the phone's chat shows the message.
+    pub fn start_from_phone(&mut self, meta: &Meta, text: &str, client_id: &str) -> Option<Session> {
+        let item = ChatItem {
+            id: if client_id.is_empty() { format!("phone-{}", random_hex(8)) } else { format!("phone-{client_id}") },
+            ts: now_ms(),
+            role: "phone".to_string(),
+            text: text.to_string(),
+            ..ChatItem::default()
+        };
+        self.update(meta, |e| {
+            e.session.state = "working".to_string();
+            e.session.last_ts = item.ts;
+            e.record_phone(&item);
+        })
     }
 
     /// The `listen` hook went away: drop it if it is still the listener.

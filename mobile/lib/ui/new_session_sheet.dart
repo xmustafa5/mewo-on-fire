@@ -2,31 +2,30 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_state.dart';
+import '../models.dart';
+import 'chat_screen.dart';
 import 'theme/ember.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
 
-/// "New session" (v1.6): pick a PC and a project the daemon has seen, write
-/// the first message, and Claude Desktop on that PC starts the session with
-/// it. It shows up in the list a few seconds later like any other.
-Future<void> showNewSessionSheet(BuildContext context) {
+/// "New session" (v1.6; v4.0: in VS Code): pick a PC and one of its
+/// projects, write the first message, and VS Code on that PC opens a new
+/// Claude Code session there, starting first when it is closed. The chat
+/// opens on the phone once the session has the message.
+/// [pcId] and [cwd] preset the PC and the project.
+Future<void> showNewSessionSheet(BuildContext context, {String pcId = '', String cwd = ''}) {
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
-    builder: (ctx) => const _NewSessionSheet(),
+    builder: (ctx) => _NewSessionSheet(pcId: pcId, cwd: cwd),
   );
 }
 
-class _Project {
-  const _Project({required this.pcId, required this.pcName, required this.cwd, required this.name});
-  final String pcId;
-  final String pcName;
-  final String cwd;
-  final String name;
-}
-
 class _NewSessionSheet extends StatefulWidget {
-  const _NewSessionSheet();
+  const _NewSessionSheet({required this.pcId, required this.cwd});
+
+  final String pcId;
+  final String cwd;
 
   @override
   State<_NewSessionSheet> createState() => _NewSessionSheetState();
@@ -36,15 +35,44 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
   final AppState _state = AppState.instance;
   final TextEditingController _text = TextEditingController();
   String _pcId = '';
-  String _cwd = ''; // empty: the project Desktop has in front
+  String _cwd = '';
   bool _busy = false;
+  bool _loading = false;
   String _error = '';
+
+  /// Projects shown as chips.
+  static const int _maxProjects = 12;
 
   @override
   void initState() {
     super.initState();
-    _pcId = _state.pcs.isEmpty ? '' : _state.pcs.first.id;
+    _pcId = widget.pcId.isNotEmpty && _state.pcs.any((pc) => pc.id == widget.pcId)
+        ? widget.pcId
+        : (_state.pcs.isEmpty ? '' : _state.pcs.first.id);
+    _cwd = widget.cwd;
     _text.addListener(() => setState(() {}));
+    if (_cwd.isEmpty) _pickDefault();
+    if (!_state.projectsKnown) _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    await _state.refreshProjects();
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      if (_cwd.isEmpty) _pickDefault();
+    });
+  }
+
+  /// The PC's most recent project Claude Code trusts.
+  void _pickDefault() {
+    for (final p in _state.projectsOf(_pcId)) {
+      if (p.trusted) {
+        _cwd = p.cwd;
+        return;
+      }
+    }
   }
 
   @override
@@ -53,19 +81,16 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
     super.dispose();
   }
 
-  /// Projects the chosen PC has sessions in, newest first.
-  List<_Project> get _projects {
-    final out = <_Project>[];
-    final seen = <String>{};
-    for (final e in _state.sessions) {
-      if (e.pcId != _pcId || e.session.cwd.isEmpty || !seen.add(e.session.cwd)) continue;
-      out.add(_Project(
-        pcId: e.pcId,
-        pcName: e.pcName,
-        cwd: e.session.cwd,
-        name: e.session.project.isEmpty ? e.session.cwd.split('/').last : e.session.project,
-      ));
-      if (out.length >= 8) break;
+  /// The chosen PC's projects, newest first, with the preset one first when
+  /// it is not among them.
+  List<PcProject> get _projects {
+    final all = _state.projectsOf(_pcId);
+    final out = all.take(_maxProjects).toList();
+    if (_cwd.isNotEmpty && !out.any((p) => p.cwd == _cwd)) {
+      final known = all.where((p) => p.cwd == _cwd);
+      out.insert(0, known.isNotEmpty
+          ? known.first
+          : PcProject(cwd: _cwd, name: _cwd.split('/').where((p) => p.isNotEmpty).lastOrNull ?? _cwd, sessions: 0, lastTs: 0, trusted: true, live: 0));
     }
     return out;
   }
@@ -78,21 +103,25 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
       _busy = true;
       _error = '';
     });
-    final error = await _state.newSession(_pcId, cwd: _cwd, prompt: _text.text);
+    final pcId = _pcId;
+    final r = await _state.newSession(pcId, cwd: _cwd, prompt: _text.text);
     if (!mounted) return;
-    if (error.isNotEmpty) {
+    if (r.error.isNotEmpty) {
       setState(() {
         _busy = false;
-        _error = error;
+        _error = r.error;
       });
       return;
     }
     HapticFeedback.heavyImpact();
-    final name = _state.pcNameFor(_pcId);
-    Navigator.of(context).pop();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Claude Desktop on $name is starting it. It shows up here in a moment.')),
-    );
+    final nav = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    nav.pop();
+    if (r.sessionId.isNotEmpty) {
+      nav.push(ChatScreen.route(pcId, r.sessionId));
+    } else {
+      messenger.showSnackBar(SnackBar(content: Text('VS Code on ${_state.pcNameFor(pcId)} started it.')));
+    }
   }
 
   Widget _chip({required bool selected, required Color color, required Widget child, required VoidCallback onTap}) {
@@ -117,7 +146,8 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
     final t = Theme.of(context).textTheme;
     final pcs = _state.pcs;
     final projects = _projects;
-    final canStart = !_busy && _pcId.isNotEmpty && _text.text.trim().isNotEmpty;
+    final chosen = projects.where((p) => p.cwd == _cwd);
+    final canStart = !_busy && _pcId.isNotEmpty && _cwd.isNotEmpty && (chosen.isEmpty || chosen.first.trusted) && _text.text.trim().isNotEmpty;
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
@@ -136,7 +166,7 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text('New session', style: t.titleMedium),
-                        Text('Claude Desktop on the PC starts it with your first message.',
+                        Text('VS Code on the PC opens it with your first message, even when it is closed.',
                             style: t.bodySmall?.copyWith(color: Ember.text2)),
                       ],
                     ),
@@ -155,10 +185,13 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                       _chip(
                         selected: pc.id == _pcId,
                         color: Ember.ok,
-                        onTap: () => setState(() {
-                          _pcId = pc.id;
-                          _cwd = '';
-                        }),
+                        onTap: _busy
+                            ? () {}
+                            : () => setState(() {
+                                  _pcId = pc.id;
+                                  _cwd = '';
+                                  _pickDefault();
+                                }),
                         child: Text(pc.name, style: t.labelLarge?.copyWith(fontSize: 13)),
                       ),
                   ],
@@ -171,28 +204,43 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  _chip(
-                    selected: _cwd.isEmpty,
-                    color: Ember.amber,
-                    onTap: () => setState(() => _cwd = ''),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const Icon(Icons.desktop_mac_rounded, size: 14, color: Ember.amber),
-                        const SizedBox(width: 6),
-                        Text("Desktop's current project", style: t.labelLarge?.copyWith(fontSize: 13)),
-                      ],
-                    ),
-                  ),
                   for (final p in projects)
                     _chip(
                       selected: _cwd == p.cwd,
-                      color: Ember.amber,
-                      onTap: () => setState(() => _cwd = p.cwd),
-                      child: Text(p.name, style: t.labelLarge?.copyWith(fontSize: 13)),
+                      color: p.trusted ? Ember.amber : Ember.text3,
+                      onTap: _busy
+                          ? () {}
+                          : () => setState(() {
+                                _cwd = p.cwd;
+                                _error = p.trusted
+                                    ? ''
+                                    : 'Claude Code does not trust ${p.name} yet. Open it once in VS Code on the PC and choose Trust folder; then start sessions here.';
+                              }),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (!p.trusted) ...[
+                            const Icon(Icons.lock_outline_rounded, size: 13, color: Ember.text3),
+                            const SizedBox(width: 5),
+                          ],
+                          Text(p.name, style: t.labelLarge?.copyWith(fontSize: 13, color: p.trusted ? null : Ember.text3)),
+                        ],
+                      ),
                     ),
                 ],
               ),
+              if (projects.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    _loading
+                        ? 'Asking the PC for its projects…'
+                        : (_state.projectsErrorOf(_pcId).isNotEmpty
+                            ? _state.projectsErrorOf(_pcId)
+                            : 'No projects yet: open a folder in VS Code on the PC and talk to Claude there once.'),
+                    style: t.bodySmall?.copyWith(color: Ember.text2),
+                  ),
+                ),
               if (_cwd.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
@@ -235,7 +283,9 @@ class _NewSessionSheetState extends State<_NewSessionSheet> {
               ),
               const SizedBox(height: 6),
               Text(
-                'Needs Claude Desktop on the PC. If Desktop does not take the project you picked, it opens the session in the project it has in front.',
+                _busy
+                    ? 'Opening VS Code on ${_state.pcNameFor(_pcId)}… This can take a minute when VS Code was closed.'
+                    : 'Needs VS Code with the Claude Code extension on the PC. The session opens in its window for this project.',
                 style: t.labelSmall?.copyWith(color: Ember.text3, fontWeight: FontWeight.w400, letterSpacing: 0),
               ),
             ],

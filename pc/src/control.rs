@@ -161,6 +161,30 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                     state.refresh_sessions(None).await;
                     json!({"ok": true, "sessions": state.session_list()})
                 }
+                // v4.0: what a phone's "New session" and "Open on PC" do, from
+                // here (the reply comes when it is done).
+                "vscode_session" => {
+                    let prompt = req.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    match crate::daemon::vscode_start_check(req.get("cwd").and_then(Value::as_str).unwrap_or(""), &prompt) {
+                        Err(error) => json!({"ok": false, "error": error}),
+                        Ok(cwd) => {
+                            let client_id = format!("local-{}", crate::config::random_hex(6));
+                            let done = state.add_start(&cwd, &prompt, &client_id);
+                            match crate::daemon::vscode_start(state.starts.clone(), cwd, client_id, done).await {
+                                Ok(id) => json!({"ok": true, "session_id": id}),
+                                Err(error) => json!({"ok": false, "error": error}),
+                            }
+                        }
+                    }
+                }
+                "vscode_open" => {
+                    let id = req.get("session_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    let fallback = state.session_list().into_iter().find(|s| s.id == id).map(|s| s.cwd).unwrap_or_default();
+                    match crate::daemon::vscode_open(id, fallback).await {
+                        Ok(()) => json!({"ok": true}),
+                        Err(error) => json!({"ok": false, "error": error}),
+                    }
+                }
                 // v2.5: the open notes of a design go to the session that made
                 // it, as one review message; to a new session when that one
                 // is gone. `dry` only shows the message.
@@ -1134,7 +1158,19 @@ where
     R: AsyncRead + Unpin,
 {
     let meta = Meta::from_request(req);
-    let (listener_id, mut reply_rx) = match state.listen(&meta) {
+    // v4.0: from SessionStart. A new (or cleared) session takes the first
+    // message a phone left for its folder, when it runs in VS Code; it does
+    // not wait otherwise. A session opened again waits like after a reply.
+    let start = req.get("start").and_then(Value::as_str).unwrap_or("");
+    if matches!(start, "startup" | "clear") {
+        let in_vscode = req.get("entrypoint").and_then(Value::as_str) == Some("claude-vscode");
+        if let Some(text) = in_vscode.then(|| state.claim_start(&meta)).flatten() {
+            eprintln!("mewo: session {}: started from a phone in VS Code", short_id(&meta.session_id));
+            return Some(json!({"ok": true, "text": text}));
+        }
+        return Some(json!({"ok": false, "error": "nothing"}));
+    }
+    let (listener_id, mut reply_rx) = match state.listen(&meta, start == "resume") {
         None => return Some(json!({"ok": false, "error": "bad_request"})),
         Some(ListenStart::Now(text)) => {
             eprintln!(

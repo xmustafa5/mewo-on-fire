@@ -243,9 +243,11 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             } else {
                 format!("{base_id}:{i}")
             };
-            // The suggestion line is for the phone's buttons, not the text.
+            // The suggestion line is for the phone's buttons, not the text;
+            // the quote of a phone message is for the editor (v4.0).
             let (text, suggestions) = if role == "assistant" {
-                suggest::split(&text)
+                let (text, suggestions) = suggest::split(&text);
+                (strip_echo(&text), suggestions)
             } else {
                 (text, Vec::new())
             };
@@ -275,6 +277,19 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
         first_prompt,
         title: custom_title.or(ai_title),
         agents_running: !open_agents.is_empty(),
+    }
+}
+
+/// v4.0: without the line Claude starts a reply to a phone message with
+/// (the message quoted for the editor, listen.rs); the phone shows the
+/// message itself.
+pub fn strip_echo(text: &str) -> String {
+    let t = text.trim_start();
+    let end = t.find('\n').unwrap_or(t.len());
+    if t[..end].trim_start_matches('>').trim_start().starts_with(crate::listen::ECHO_MARK) {
+        t[end..].trim_start().to_string()
+    } else {
+        text.to_string()
     }
 }
 
@@ -662,7 +677,7 @@ fn first_line(s: &str) -> &str {
 
 /// Tags removed together with their content from user text.
 fn is_stripped_tag(name: &str) -> bool {
-    matches!(name, "system-reminder" | "ide_selection" | "ide_opened_file")
+    matches!(name, "system-reminder" | "ide_selection" | "ide_opened_file" | "browser_instruction")
         || name.starts_with("command-")
         || name.starts_with("local-command-")
 }
@@ -768,4 +783,17 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::strip_echo;
+
+    #[test]
+    fn the_quote_of_a_phone_message_is_left_out() {
+        assert_eq!(strip_echo("> 📱 From your phone: add a login page\n\nDone: the page is in."), "Done: the page is in.");
+        assert_eq!(strip_echo("📱 From your phone: hi\nHello."), "Hello.");
+        assert_eq!(strip_echo("All tests pass."), "All tests pass.");
+        assert_eq!(strip_echo("> 📱 From your phone: only this"), "");
+    }
 }

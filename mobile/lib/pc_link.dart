@@ -78,7 +78,8 @@ typedef LinkPolicyCallback = Future<void> Function(PcLink link, Map<String, dyna
 typedef LinkArtifactCallback = Future<void> Function(PcLink link, Map<String, dynamic> msg);
 
 /// `new_session_result` (v1.6).
-typedef LinkNewSessionCallback = Future<void> Function(PcLink link, String clientId, bool ok, String error);
+/// [sessionId]: the new session's id (v4.0, VS Code), '' when not known.
+typedef LinkNewSessionCallback = Future<void> Function(PcLink link, String clientId, bool ok, String error, String sessionId);
 
 typedef LinkSendResultCallback = Future<void> Function(
     PcLink link, String clientId, String status, String reason);
@@ -550,7 +551,8 @@ class PcLink {
           final id = msg['client_id'];
           if (id is! String || id.isEmpty) continue;
           try {
-            await onNewSessionResult(this, id, msg['ok'] == true, msg['error'] is String ? msg['error'] as String : '');
+            await onNewSessionResult(this, id, msg['ok'] == true, msg['error'] is String ? msg['error'] as String : '',
+                msg['session_id'] is String ? msg['session_id'] as String : '');
           } catch (_) {}
         } else if (type == 'prs') {
           final id = msg['session_id'];

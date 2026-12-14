@@ -60,6 +60,9 @@ class _ChatScreenState extends State<ChatScreen> {
   final Set<String> _expanded = <String>{};
   bool _canSend = false;
 
+  /// "Open in VS Code" was tapped and the PC has not answered yet (v4.0).
+  bool _opening = false;
+
   /// Request cards shown at the last update: key → answered from this phone.
   Map<String, bool> _cards = <String, bool>{};
 
@@ -246,6 +249,19 @@ class _ChatScreenState extends State<ChatScreen> {
   void _toast(String text) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// v4.0: reopens a closed or old session in VS Code on its PC, starting
+  /// VS Code when it is closed. The session comes back to life here once
+  /// Claude Code has it open.
+  Future<void> _openOnPc() async {
+    if (_opening) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _opening = true);
+    final error = await _state.openOnPc(widget.pcId, widget.sessionId);
+    if (!mounted) return;
+    setState(() => _opening = false);
+    _toast(error.isEmpty ? 'Open in VS Code on ${_state.pcNameFor(widget.pcId)}' : error);
   }
 
   // ---- voice messages ----
@@ -1112,8 +1128,13 @@ class _ChatScreenState extends State<ChatScreen> {
     final suggestions = _state.suggestionsOf(widget.pcId, widget.sessionId);
     final t = Theme.of(context).textTheme;
     String? blocked;
+    // v4.0: a session the PC no longer runs, from Claude Code's history.
+    final old = s == null && (_state.chatOf(widget.pcId, widget.sessionId)?.loaded ?? false);
+    final canOpen = (s != null && s.ended) || old;
     if (s != null && s.ended) {
       blocked = 'This session is closed.';
+    } else if (old) {
+      blocked = 'This session is not running.';
     } else if (s != null && s.readOnly) {
       blocked = 'Claude is running agents at high effort — read-only until it finishes.';
     }
@@ -1144,6 +1165,16 @@ class _ChatScreenState extends State<ChatScreen> {
                       const Icon(Icons.lock_outline_rounded, size: 18, color: Ember.text3),
                       const SizedBox(width: 12),
                       Expanded(child: Text(blocked, style: t.bodySmall?.copyWith(color: Ember.text2))),
+                      if (canOpen) ...[
+                        const SizedBox(width: 8),
+                        EmberButton(
+                          label: 'Open in VS Code',
+                          icon: Icons.open_in_new_rounded,
+                          small: true,
+                          busy: _opening,
+                          onPressed: _opening ? null : _openOnPc,
+                        ),
+                      ],
                     ],
                   ),
                 )

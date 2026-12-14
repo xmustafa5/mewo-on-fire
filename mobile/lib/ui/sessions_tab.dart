@@ -8,6 +8,7 @@ import 'chat_screen.dart';
 import 'features_tab.dart';
 import 'flow_sheets.dart';
 import 'new_session_sheet.dart';
+import 'projects_tab.dart';
 import 'history_tab.dart' show relativeTime;
 import 'home_screen.dart' show EmberTabBar;
 import 'theme/ember.dart';
@@ -15,9 +16,9 @@ import 'theme/glass.dart';
 import 'theme/motion.dart';
 import 'windows_tab.dart';
 
-/// What the page shows: every session, the features, or the tabs of the
-/// Mewo Session windows (v3.4).
-enum _Mode { sessions, features, windows }
+/// What the page shows: every session, the projects with their sessions
+/// (v4.0), the features, or the tabs of the Mewo Session windows (v3.4).
+enum _Mode { sessions, projects, features, windows }
 
 /// All Claude Code sessions of all PCs, newest first (PROTOCOL.md v1.2).
 class SessionsTab extends StatefulWidget {
@@ -38,6 +39,10 @@ class _SessionsTabState extends State<SessionsTab> {
     if (mode == _Mode.features) {
       AppState.instance.refreshFeatures();
       _featureTick = Timer.periodic(const Duration(seconds: 20), (_) => AppState.instance.refreshFeatures());
+    } else if (mode == _Mode.projects) {
+      // Claude Code's history changes slowly: asked on entry and now and then.
+      AppState.instance.refreshProjects();
+      _featureTick = Timer.periodic(const Duration(seconds: 60), (_) => AppState.instance.refreshProjects());
     } else if (mode == _Mode.windows) {
       // The tabs come and go with the build: asked often while they are looked at.
       AppState.instance.refreshWindows();
@@ -80,8 +85,12 @@ class _SessionsTabState extends State<SessionsTab> {
       listenable: state,
       builder: (context, _) {
         final sessions = state.sessions;
-        final summary = _mode == _Mode.windows ? windowsSummary(state) : _summary(sessions);
-        final title = switch (_mode) { _Mode.sessions => 'Sessions', _Mode.features => 'Features', _Mode.windows => 'Windows' };
+        final summary = switch (_mode) {
+          _Mode.windows => windowsSummary(state),
+          _Mode.projects => projectsSummary(state),
+          _ => _summary(sessions),
+        };
+        final title = switch (_mode) { _Mode.sessions => 'Sessions', _Mode.projects => 'Projects', _Mode.features => 'Features', _Mode.windows => 'Windows' };
         return Scaffold(
           backgroundColor: Colors.transparent,
           body: RefreshIndicator(
@@ -92,6 +101,7 @@ class _SessionsTabState extends State<SessionsTab> {
               await state.refreshSessions();
               if (_mode == _Mode.features) await state.refreshFeatures();
               if (_mode == _Mode.windows) await state.refreshWindows();
+              if (_mode == _Mode.projects) await state.refreshProjects();
             },
             child: CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
@@ -104,7 +114,21 @@ class _SessionsTabState extends State<SessionsTab> {
                       transitionBuilder: fadeUpTransition,
                       child: Text(summary, key: ValueKey<String>(summary)),
                     ),
-                    actions: _mode == _Mode.windows
+                    actions: _mode == _Mode.projects
+                        ? [
+                            GhostIconButton(
+                              icon: Icons.refresh_rounded,
+                              tooltip: 'Refresh',
+                              onPressed: state.refreshProjects,
+                            ),
+                            GhostIconButton(
+                              icon: Icons.add_rounded,
+                              tooltip: 'New session',
+                              color: Ember.amber,
+                              onPressed: state.pcs.isEmpty ? null : () => showNewSessionSheet(context),
+                            ),
+                          ]
+                        : _mode == _Mode.windows
                         ? [
                             GhostIconButton(
                               icon: Icons.refresh_rounded,
@@ -150,7 +174,12 @@ class _SessionsTabState extends State<SessionsTab> {
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
                     child: SegmentedGlass<_Mode>(
-                      segments: const <(_Mode, String)>[(_Mode.sessions, 'Sessions'), (_Mode.features, 'Features'), (_Mode.windows, 'Windows')],
+                      segments: const <(_Mode, String)>[
+                        (_Mode.sessions, 'Sessions'),
+                        (_Mode.projects, 'Projects'),
+                        (_Mode.features, 'Features'),
+                        (_Mode.windows, 'Windows'),
+                      ],
                       value: _mode,
                       onChanged: _setMode,
                     ),
@@ -160,6 +189,8 @@ class _SessionsTabState extends State<SessionsTab> {
                   ...featureSlivers(context, state)
                 else if (_mode == _Mode.windows)
                   ...windowSlivers(context, state)
+                else if (_mode == _Mode.projects)
+                  ...projectSlivers(context, state)
                 else if (sessions.isEmpty)
                   SliverToBoxAdapter(
                     child: EmptyState(

@@ -1385,3 +1385,109 @@ with `question`, `explain`, `options` (`label`, `description`), `best`, `why`.
   says what picking it does; an option the original marks Recommended keeps
   that in its label. `best` is the translator's own choice and may be `[]`
   when there is not enough to recommend; `why` then says so.
+
+# v4.0 — projects, and sessions in VS Code from the phone
+
+## Projects
+
+The phone's Sessions page has a Projects segment: the folders Claude Code
+has sessions in on each PC, from its history (`~/.claude/projects/*/*.jsonl`,
+or under `$CLAUDE_CONFIG_DIR`), newest first. A session belongs to the
+folder it started in. Folders under `/tmp/`, the worktrees of "Build with
+me" (`/.worktrees/`, shown under Windows and Features) and folders that no
+longer exist are left out.
+
+phone → PC: `{"type": "get_projects", "client_id": "…"}`
+
+PC → phone:
+
+```json
+{"type": "projects_result", "client_id": "…", "ok": true,
+ "projects": [{"cwd": "/home/me/torch-main", "name": "torch-main",
+               "sessions": 14, "last_ts": 1765700000000,
+               "trusted": true, "live": 1}]}
+```
+
+`trusted`: Claude Code trusts the folder (`~/.claude.json`,
+`projects[<folder or a parent>].hasTrustDialogAccepted`), so a session can
+start there without anyone at the PC. `live`: its sessions the daemon has
+not seen end.
+
+phone → PC: `{"type": "get_project_sessions", "client_id": "…", "cwd": "<folder>"}`
+
+PC → phone:
+
+```json
+{"type": "project_sessions_result", "client_id": "…", "ok": true,
+ "cwd": "…", "trusted": true,
+ "sessions": [{"id": "<uuid>", "title": "…", "first_prompt": "…",
+               "last_ts": 1765700000000, "state": "idle"}]}
+```
+
+At most 200, newest first. `title`: the daemon's title for a session it
+keeps, else Claude Code's (`custom-title`, then `ai-title`), else the first
+message (a phone message without Mewo's wrapping; at most 300 characters).
+`state` is '' for a session the daemon does not keep. The daemon reads the
+first 4 MB and the last 512 KB of each transcript and keeps what it read
+until the file changes.
+
+`get_chat` of a session the daemon does not keep is answered from its
+transcript, with the session `ended`.
+
+## Open a session in VS Code
+
+phone → PC: `{"type": "open_on_pc", "client_id": "…", "session_id": "<uuid>"}`
+
+PC → phone: `{"type": "open_on_pc_result", "client_id": "…", "ok": true|false, "error": "…"}`
+
+The daemon opens the session's folder in VS Code (`code <folder>`, which
+starts VS Code when it is closed, in its own systemd scope so a daemon
+restart does not close it), waits for that folder's window in
+`code --status` (up to 60 seconds), then hands VS Code the link
+`vscode://anthropic.claude-code/open?session=<uuid>&windowId=<n>`, which the
+Claude Code extension opens as a tab of that window. A Claude Desktop
+session answers `ok: false`. It needs VS Code and its Claude Code extension
+on the PC. The phone shows "Open in VS Code" in the chat of a closed session
+and of an old one from the history; the session comes back to life there
+when Claude Code has it open (SessionStart `resume`).
+
+## New session (phone) in VS Code
+
+`new_session` from the phone now opens the session in VS Code, not in a
+Mewo Session window, and answers once the session has the first message
+(up to 150 seconds; the phone waits 3 minutes):
+
+```json
+{"type": "new_session_result", "client_id": "…", "ok": true, "session_id": "<uuid>", "error": ""}
+```
+
+`cwd` empty means the home folder. The folder must exist and Claude Code
+must trust it (else `ok: false` at once, with what to do). The daemon keeps
+the message for the folder, opens VS Code there as above and hands it
+`vscode://anthropic.claude-code/open?windowId=<n>`, a new Claude Code tab.
+Its SessionStart hook (`mewo listen`, `startup`, run by
+`CLAUDE_CODE_ENTRYPOINT=claude-vscode`) takes the oldest message kept for
+its folder and gives it to Claude like any phone message; the session is in
+the registry from then on, `working`, with the phone message in its chat.
+The phone opens that chat. "Build with me", the console's New session and
+the control socket's `new_session` still open Mewo Session windows.
+
+## Hooks
+
+`mewo install` adds `mewo listen` (async, `asyncRewake`) to SessionStart as
+well as Stop. On SessionStart it does nothing unless the source is
+`startup` or `clear` (a phone start, above) or `resume` (the session
+listens for phone messages at once; an ended session becomes idle).
+
+## The phone message in the editor
+
+Claude Code shows a message from the phone as a "Stop hook feedback" line
+in VS Code, without its text. The message now asks Claude to begin its
+reply with the line `> 📱 From your phone: <the message, at most 200
+characters, on one line>`, so it shows in the editor. The daemon takes
+that line off Claude's reply in the phone's chat and its notification.
+
+## Control socket
+
+- `{"cmd": "vscode_session", "cwd": "…", "prompt": "…"}` → `{"ok", "session_id" | "error"}`: a new session in VS Code, as the phone's.
+- `{"cmd": "vscode_open", "session_id": "…"}` → `{"ok", "error"}`.

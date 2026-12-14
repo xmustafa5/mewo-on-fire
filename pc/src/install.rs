@@ -26,8 +26,10 @@ const GUARD_TIMEOUT_SECS: u64 = 10;
 const ASK_EVENT: &str = "PermissionRequest";
 const ASK_TIMEOUT_SECS: u64 = 86_400;
 /// PROTOCOL.md v1.2: continue the session from the phone (`mewo listen`,
-/// async + asyncRewake Stop hook).
-const LISTEN_EVENT: &str = "Stop";
+/// async + asyncRewake Stop hook). v4.0: SessionStart too, for the first
+/// message of a session a phone starts in VS Code and for a session opened
+/// again.
+const LISTEN_EVENTS: [(&str, &str); 2] = [("Stop", "Stop (listen)"), ("SessionStart", "SessionStart (listen)")];
 const LISTEN_TIMEOUT_SECS: u64 = 86_400;
 
 #[cfg(not(target_os = "macos"))]
@@ -755,23 +757,25 @@ fn merge_hooks(settings: &mut Value, bin: &Path) -> Result<Vec<&'static str>> {
     }
 
     // Runs in the background; exit code 2 wakes Claude with the phone's message.
-    let groups = hooks
-        .entry(LISTEN_EVENT)
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let groups = groups.as_array_mut().ok_or_else(|| {
-        anyhow!("\"hooks.{}\" in settings.json is not an array", LISTEN_EVENT)
-    })?;
-    if !groups.iter().any(|g| group_runs(g, "listen")) {
-        groups.push(json!({
-            "hooks": [{
-                "type": "command",
-                "command": listen_cmd,
-                "async": true,
-                "asyncRewake": true,
-                "timeout": LISTEN_TIMEOUT_SECS,
-            }]
-        }));
-        added.push("Stop (listen)");
+    for (event, label) in LISTEN_EVENTS {
+        let groups = hooks
+            .entry(event)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("\"hooks.{event}\" in settings.json is not an array"))?;
+        if !groups.iter().any(|g| group_runs(g, "listen")) {
+            groups.push(json!({
+                "hooks": [{
+                    "type": "command",
+                    "command": listen_cmd,
+                    "async": true,
+                    "asyncRewake": true,
+                    "timeout": LISTEN_TIMEOUT_SECS,
+                }]
+            }));
+            added.push(label);
+        }
     }
     Ok(added)
 }

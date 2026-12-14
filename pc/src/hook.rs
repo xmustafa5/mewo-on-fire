@@ -181,7 +181,7 @@ pub fn map_event(v: &Value) -> Option<Value> {
         // Without the suggestion line: this is the notification's text.
         "Stop" => (
             "stop",
-            suggest::split(&field(v, "last_assistant_message")).0,
+            crate::transcript::strip_echo(&suggest::split(&field(v, "last_assistant_message")).0),
             String::new(),
         ),
         "Notification" => (

@@ -105,8 +105,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   /// Artifact files on their way from a PC (v1.6), by client id.
   final Map<String, _ArtifactFetch> _artifactFetches = <String, _ArtifactFetch>{};
 
-  /// New sessions asked of a PC (v1.6), by client id, until it answers.
-  final Map<String, Completer<String>> _newSessions = <String, Completer<String>>{};
+  /// New sessions asked of a PC (v1.6), by client id, until it answers
+  /// with its `new_session_result`.
+  final Map<String, Completer<Map<String, dynamic>>> _newSessions = <String, Completer<Map<String, dynamic>>>{};
 
   /// Pull requests by session key (v1.6), while a chat is open.
   final Map<String, PrList> _prs = <String, PrList>{};
@@ -367,7 +368,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       c?.complete(msg);
     } else if (type == 'new_session_result') {
       final c = _newSessions.remove('${msg['client_id']}');
-      c?.complete(msg['ok'] == true ? '' : (msg['error'] is String && (msg['error'] as String).isNotEmpty ? msg['error'] as String : 'The PC could not start it'));
+      c?.complete(msg);
     } else if (type == 'send_result') {
       _onSendResult(msg);
     }
@@ -995,31 +996,98 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     });
   }
 
-  // ---- new sessions (v1.6) ----
+  // ---- new sessions (v1.6; v4.0: in VS Code) ----
 
-  /// Asks [pcId] to start a Claude Code session in Claude Desktop with
-  /// [prompt] as its first message, in [cwd] when given. Resolves to an
-  /// empty string, or the reason it did not happen.
-  Future<String> newSession(String pcId, {String cwd = '', required String prompt}) async {
-    if (prompt.trim().isEmpty) return 'Write the first message';
-    if (!await _isRunning()) return 'The background service is stopped. Start it on Home.';
-    final clientId = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
-    final c = Completer<String>();
+  /// How long a new session may take: VS Code may have to start first.
+  static const Duration _newSessionWait = Duration(minutes: 3);
+
+  /// Asks [pcId] to open a new Claude Code session in VS Code, in [cwd]
+  /// (its home folder when empty), with [prompt] as its first message.
+  /// Resolves to the session's id, or the reason it did not happen.
+  Future<({String error, String sessionId})> newSession(String pcId, {String cwd = '', required String prompt}) async {
+    if (prompt.trim().isEmpty) return (error: 'Write the first message', sessionId: '');
+    if (!await _isRunning()) return (error: 'The background service is stopped. Start it on Home.', sessionId: '');
+    final clientId = _clientId();
+    final c = Completer<Map<String, dynamic>>();
     _newSessions[clientId] = c;
     try {
       sendToTask(jsonEncode({'cmd': 'new_session', 'pc_id': pcId, 'client_id': clientId, 'cwd': cwd, 'prompt': prompt.trim()}));
     } catch (_) {
       _newSessions.remove(clientId);
-      return 'Could not reach the background service';
+      return (error: 'Could not reach the background service', sessionId: '');
     }
-    final result = await c.future.timeout(const Duration(seconds: 20), onTimeout: () => 'No answer from ${pcNameFor(pcId)}');
+    final r = await c.future.timeout(_newSessionWait, onTimeout: () => {'ok': false, 'error': 'No answer from ${pcNameFor(pcId)}'});
     _newSessions.remove(clientId);
-    if (result.isEmpty) {
-      // Desktop sends the prompt; the hooks bring the session here.
-      Timer(const Duration(seconds: 4), refreshSessions);
-      Timer(const Duration(seconds: 12), refreshSessions);
+    if (r['ok'] != true) {
+      final e = r['error'];
+      return (error: e is String && e.isNotEmpty ? e : 'The PC could not start it', sessionId: '');
     }
-    return result;
+    await refreshSessions();
+    Timer(const Duration(seconds: 6), refreshSessions);
+    return (error: '', sessionId: '${r['session_id'] ?? ''}');
+  }
+
+  // ---- projects: Claude Code's history on each PC (v4.0) ----
+
+  final Map<String, List<PcProject>> _projects = {};
+  final Map<String, String> _projectsErrors = {};
+  bool _projectsKnown = false;
+
+  /// Whether the PCs have answered at least once.
+  bool get projectsKnown => _projectsKnown;
+
+  /// A PC's projects, the most recent first.
+  List<PcProject> projectsOf(String pcId) => _projects[pcId] ?? const <PcProject>[];
+
+  /// Why a PC's projects are not known ('' when they are).
+  String projectsErrorOf(String pcId) => _projectsErrors[pcId] ?? '';
+
+  /// Asks every PC for its projects. A PC that does not answer keeps what
+  /// was known of it, with its error.
+  Future<void> refreshProjects() async {
+    _projects.removeWhere((id, _) => !pcs.any((pc) => pc.id == id));
+    await Future.wait([for (final pc in pcs) _refreshProjectsOf(pc.id)]);
+    _projectsKnown = true;
+    notifyListeners();
+  }
+
+  Future<void> _refreshProjectsOf(String pcId) async {
+    final r = await policy(pcId, 'get_projects', {});
+    if (r['ok'] == true) {
+      _projects[pcId] = <PcProject>[
+        if (r['projects'] is List)
+          for (final p in r['projects'] as List)
+            if (p is Map) PcProject.fromJson(Map<String, dynamic>.from(p)),
+      ];
+      _projectsErrors.remove(pcId);
+    } else {
+      _projectsErrors[pcId] = '${r['error'] ?? 'No answer'}';
+    }
+  }
+
+  /// The sessions that started in [cwd] on [pcId], newest first.
+  Future<ProjectSessions> projectSessions(String pcId, String cwd) async {
+    final r = await policy(pcId, 'get_project_sessions', {'cwd': cwd});
+    if (r['ok'] != true) return ProjectSessions(error: '${r['error'] ?? 'No answer'}');
+    return ProjectSessions(
+      trusted: r['trusted'] == true,
+      sessions: <ProjectSession>[
+        if (r['sessions'] is List)
+          for (final s in r['sessions'] as List)
+            if (s is Map) ProjectSession.fromJson(Map<String, dynamic>.from(s)),
+      ],
+    );
+  }
+
+  /// Opens a session in VS Code on its PC, starting VS Code when it is
+  /// closed; '' or the error.
+  Future<String> openOnPc(String pcId, String sessionId) async {
+    final r = await policy(pcId, 'open_on_pc', {'session_id': sessionId}, timeout: const Duration(minutes: 2));
+    if (r['ok'] == true) {
+      Timer(const Duration(seconds: 5), refreshSessions);
+      return '';
+    }
+    return '${r['error'] ?? 'Could not open it'}';
   }
 
   // ---- pull requests (v1.6) ----

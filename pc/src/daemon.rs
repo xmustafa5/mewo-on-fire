@@ -67,6 +67,88 @@ pub struct AppState {
     pub prs: prs::PrCache,
     /// The other PCs this one is paired with (peers.rs, v2.0).
     pub peers: peers::Peers,
+    /// v4.0: first messages of sessions a phone started in VS Code, waiting
+    /// for the new session's SessionStart.
+    pub starts: Starts,
+}
+
+/// v4.0: a session a phone asked for in VS Code, until its tab starts.
+pub struct PendingStart {
+    pub cwd: String,
+    pub text: String,
+    pub client_id: String,
+    pub at: Instant,
+    /// Told the new session's id when it takes the message.
+    pub done: Option<oneshot::Sender<String>>,
+}
+
+/// v4.0: the waiting first messages; shared with the task that answers the phone.
+pub type Starts = Arc<Mutex<Vec<PendingStart>>>;
+
+/// How long a first message waits for its session to start.
+pub const START_WAIT: Duration = Duration::from_secs(150);
+
+/// v4.0: what a new session in VS Code needs: a first message, the folder,
+/// and Claude Code's trust in it (else a dialog waits on the PC). The
+/// folder to use ('' → the home folder).
+pub fn vscode_start_check(cwd: &str, prompt: &str) -> Result<String, String> {
+    let mut cwd = cwd.trim().trim_end_matches('/').to_string();
+    if cwd.is_empty() {
+        cwd = paths::home().to_string_lossy().into_owned();
+    }
+    let name = crate::hook::project_name(&cwd);
+    if prompt.trim().is_empty() {
+        Err("Write the first message".to_string())
+    } else if !Path::new(&cwd).is_dir() {
+        Err(format!("{cwd} is not a folder on this PC"))
+    } else if !crate::history::trusted(&cwd) {
+        Err(format!("Claude Code does not trust {name} yet. Open it once in VS Code on the PC and choose Trust folder; then start sessions here."))
+    } else {
+        Ok(cwd)
+    }
+}
+
+/// v4.0: opens VS Code on `cwd` with a new Claude Code tab and waits until
+/// that session takes the first message left with `add_start` (its id), or
+/// says why not. The message is dropped when it was not taken.
+pub async fn vscode_start(starts: Starts, cwd: String, client_id: String, done: oneshot::Receiver<String>) -> Result<String, String> {
+    let name = crate::hook::project_name(&cwd);
+    let folder = cwd.clone();
+    let opened = tokio::task::spawn_blocking(move || crate::vscode::open(&folder, None))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let result = match opened {
+        Err(e) => Err(e),
+        Ok(()) => match tokio::time::timeout(START_WAIT, done).await {
+            Ok(Ok(session_id)) => Ok(session_id),
+            _ => Err(format!("VS Code opened {name}, but no Claude Code session started there. Look at the PC.")),
+        },
+    };
+    match &result {
+        Ok(id) => eprintln!("mewo: new session {} in VS Code in {cwd}", id.chars().take(8).collect::<String>()),
+        Err(e) => {
+            eprintln!("mewo: no new session in VS Code in {cwd}: {e}");
+            lock(&starts).retain(|p| p.client_id != client_id);
+        }
+    }
+    result
+}
+
+/// v4.0: opens session `id` in VS Code, in the folder it started in.
+pub async fn vscode_open(id: String, fallback_cwd: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let cwd = crate::history::find(&id).map(|p| p.cwd).filter(|c| !c.is_empty()).unwrap_or(fallback_cwd);
+        if cwd.is_empty() {
+            return Err("The folder of this session is not known".to_string());
+        }
+        crate::vscode::open(&cwd, Some(&id))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 /// The Claude account's display name on this PC (from Claude Code's own
@@ -85,6 +167,34 @@ pub fn account_name() -> String {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// v4.0: the chat of a session the daemon does not keep, from Claude Code's
+/// history (a phone opened it from a project), as an ended session.
+async fn past_chat(session_id: &str, limit: usize) -> Option<(Session, Vec<ChatItem>)> {
+    let id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let past = crate::history::find(&id)?;
+        let tr = transcript::read(&past.path.to_string_lossy(), limit);
+        let title = [tr.title.clone().unwrap_or_default(), past.title.clone(), past.first_prompt.clone()]
+            .into_iter()
+            .find(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| crate::hook::project_name(&past.cwd));
+        let session = Session {
+            short: id.chars().take(8).collect(),
+            id,
+            project: crate::hook::project_name(&past.cwd),
+            cwd: past.cwd,
+            title,
+            state: "ended".to_string(),
+            last_ts: past.last_ts,
+            ..Session::default()
+        };
+        Some((session, tr.items))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Constant-time byte comparison (for tokens).
@@ -697,11 +807,48 @@ impl AppState {
     }
 
     /// Register a `listen` hook. None if the request has no session id.
-    pub fn listen(&self, meta: &Meta) -> Option<ListenStart> {
+    /// `resumed` (v4.0): from SessionStart of a session opened again.
+    pub fn listen(&self, meta: &Meta, resumed: bool) -> Option<ListenStart> {
         let mut sessions = lock(&self.sessions);
-        let (start, update) = sessions.listen(meta)?;
+        let (start, update) = sessions.listen(meta, resumed)?;
         self.push_session(update);
         Some(start)
+    }
+
+    /// v4.0: a phone asked for a new session in VS Code in `cwd`; its first
+    /// message waits here for the session's SessionStart.
+    pub fn add_start(&self, cwd: &str, text: &str, client_id: &str) -> oneshot::Receiver<String> {
+        let (tx, rx) = oneshot::channel();
+        let mut starts = lock(&self.starts);
+        starts.retain(|p| p.at.elapsed() < START_WAIT);
+        starts.push(PendingStart {
+            cwd: cwd.to_string(),
+            text: text.to_string(),
+            client_id: client_id.to_string(),
+            at: Instant::now(),
+            done: Some(tx),
+        });
+        rx
+    }
+
+    /// v4.0: a new session started in `meta.cwd`: the first message a phone
+    /// left for that folder, if any (the oldest). The session is registered
+    /// as working, with the message in its chat.
+    pub fn claim_start(&self, meta: &Meta) -> Option<String> {
+        let pending = {
+            let mut starts = lock(&self.starts);
+            starts.retain(|p| p.at.elapsed() < START_WAIT);
+            let i = starts.iter().position(|p| same_folder(&p.cwd, &meta.cwd))?;
+            starts.remove(i)
+        };
+        {
+            let mut sessions = lock(&self.sessions);
+            self.push_session(sessions.start_from_phone(meta, &pending.text, &pending.client_id));
+        }
+        if let Some(done) = pending.done {
+            let _ = done.send(meta.session_id.clone());
+        }
+        Some(pending.text)
     }
 
     pub fn unlisten(&self, session_id: &str, listener_id: u64) {
@@ -763,7 +910,9 @@ impl AppState {
     /// `ts` with the messages sent from phones. None for an unknown session.
     pub async fn chat(&self, session_id: &str, limit: usize) -> Option<(Session, Vec<ChatItem>)> {
         let source = lock(&self.sessions).chat_source(session_id);
-        let (path, phone) = source?;
+        let Some((path, phone)) = source else {
+            return past_chat(session_id, limit).await;
+        };
         let mut items: Vec<ChatItem> = Vec::new();
         if !path.is_empty() {
             let scanned = tokio::task::spawn_blocking(move || {
@@ -1039,6 +1188,13 @@ async fn run_async() -> Result<()> {
         relay_up: AtomicBool::new(false),
         prs: prs::PrCache::default(),
         peers: peers::Peers::new(),
+        starts: Arc::new(Mutex::new(Vec::new())),
+    });
+    // v4.0: read Claude Code's history once now, so a phone's first look at
+    // the projects does not wait for it.
+    tokio::task::spawn_blocking(|| {
+        let n = crate::history::all().len();
+        eprintln!("mewo: {n} sessions in Claude Code's history");
     });
 
     eprintln!(

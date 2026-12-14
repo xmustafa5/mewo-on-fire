@@ -87,7 +87,7 @@ pub fn model_for(tier: u8) -> Option<&'static str> {
 
 /// launchd and systemd give the daemon a short PATH; a session needs
 /// where Homebrew, the installer and the user put their tools.
-fn session_path() -> String {
+pub(crate) fn session_path() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:{}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()))
 }
@@ -301,7 +301,7 @@ fn open_session_window(folder: &str, script: &str, info_file: &std::path::Path, 
 /// becomes the command, so the pid, the exit code, the folder, the
 /// environment and the output stay the program's. Under launchd, and when
 /// the daemon runs outside systemd, its own process group is enough.
-fn outliving(program: &std::path::Path) -> Command {
+pub(crate) fn outliving(program: &std::path::Path) -> Command {
     if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
         if let Some(run) = find_tool("systemd-run") {
             let mut c = Command::new(run);
@@ -313,7 +313,7 @@ fn outliving(program: &std::path::Path) -> Command {
 }
 
 /// A tool on the session PATH (the daemon's own is short).
-fn find_tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_tool(name: &str) -> Option<PathBuf> {
     session_path().split(':').chain(["/usr/bin", "/bin"]).map(|d| PathBuf::from(d).join(name)).find(|p| p.is_file())
 }
 

@@ -28,6 +28,8 @@ mod relay;
 mod requests;
 mod runner;
 mod windows;
+mod history;
+mod vscode;
 mod server;
 mod sessions;
 mod store;

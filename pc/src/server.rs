@@ -29,6 +29,7 @@ use crate::translate;
 use crate::uploads;
 use crate::artifacts;
 use crate::control;
+use crate::history;
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
 type WsSink = SplitSink<Ws, Message>;
@@ -389,7 +390,11 @@ async fn handle_frame(
         "send" => handle_send(state, device, sink, &msg).await,
         "get_prs" => handle_get_prs(state, sink, &msg).await,
         "get_artifact" => handle_get_artifact(state, sink, &msg).await,
-        "new_session" => handle_new_session(device, sink, &msg).await,
+        "new_session" => handle_new_session(state, device, sink, later, &msg).await,
+        // v4.0: the projects of Claude Code's history, and VS Code on the PC.
+        "get_projects" => handle_projects(state, sink, &msg).await,
+        "get_project_sessions" => handle_project_sessions(state, sink, &msg).await,
+        "open_on_pc" => handle_open_on_pc(state, device, later, &msg).await,
         // v3.7: Claude's questions in plain Arabic, with the option to pick.
         "translate" => {
             let client_id = str_field(&msg, "client_id").to_string();
@@ -418,27 +423,134 @@ async fn handle_frame(
     }
 }
 
-/// `new_session` → `new_session_result` (v1.6): a new Claude Code session in
-/// Claude Desktop on this PC, with the phone's text as its first message.
-async fn handle_new_session(device: &Device, sink: &mut WsSink, msg: &Value) -> Result<()> {
-    let cwd = str_field(msg, "cwd").to_string();
-    let prompt = str_field(msg, "prompt").to_string();
-    let client_id = str_field(msg, "client_id").to_string();
-    let result = tokio::task::block_in_place(|| crate::runner::open_window(&cwd, &prompt, "New session")).map(|_| ());
-    match &result {
-        Ok(()) => eprintln!("mewo: device {} ({}) started a session", device.id, device.name),
-        Err(e) => eprintln!("mewo: device {} ({}) could not start a session: {e}", device.id, device.name),
+/// `new_session` → `new_session_result` (v1.6; v4.0: in VS Code): VS Code
+/// opens the project and a Claude Code tab, and the tab's SessionStart takes
+/// the phone's text as its first message (control.rs `listen`). The result
+/// comes once the session has it (with its `session_id`), or with why not.
+/// Only this phone request opens VS Code: "Build with me" and the PC's
+/// console keep their Mewo Session windows.
+async fn handle_new_session(
+    state: &AppState,
+    device: &Device,
+    sink: &mut WsSink,
+    later: &mpsc::UnboundedSender<Value>,
+    msg: &Value,
+) -> Result<()> {
+    let prompt = str_field(msg, "prompt").trim().to_string();
+    let mut client_id = str_field(msg, "client_id").to_string();
+    let cwd = match crate::daemon::vscode_start_check(str_field(msg, "cwd"), &prompt) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return send_json(sink, &json!({"type": "new_session_result", "client_id": client_id, "ok": false, "error": error})).await;
+        }
+    };
+    if client_id.is_empty() {
+        client_id = format!("ns-{}", crate::config::random_hex(6));
     }
-    send_json(
-        sink,
-        &json!({
+    let done = state.add_start(&cwd, &prompt, &client_id);
+    let starts = state.starts.clone();
+    let later = later.clone();
+    eprintln!("mewo: device {} ({}) asked for a new session in VS Code in {cwd}", device.id, device.name);
+    tokio::spawn(async move {
+        let result = crate::daemon::vscode_start(starts, cwd, client_id.clone(), done).await;
+        let _ = later.send(json!({
             "type": "new_session_result",
             "client_id": client_id,
             "ok": result.is_ok(),
+            "session_id": result.as_ref().cloned().unwrap_or_default(),
             "error": result.err().unwrap_or_default(),
-        }),
+        }));
+    });
+    Ok(())
+}
+
+/// `get_projects` → `projects_result` (v4.0): the folders Claude Code has
+/// sessions in (its history on this PC), newest first, with how many of
+/// their sessions run now.
+async fn handle_projects(state: &AppState, sink: &mut WsSink, msg: &Value) -> Result<()> {
+    let client_id = str_field(msg, "client_id").to_string();
+    let live: std::collections::HashSet<String> =
+        state.session_list().into_iter().filter(|s| s.state != "ended").map(|s| s.id).collect();
+    let projects = tokio::task::spawn_blocking(move || {
+        let all = history::all();
+        let mut projects = history::projects(&all);
+        for p in &mut projects {
+            p.live = all.iter().filter(|s| s.cwd == p.cwd && live.contains(&s.id)).count();
+        }
+        projects
+    })
+    .await
+    .unwrap_or_default();
+    send_json(sink, &json!({"type": "projects_result", "client_id": client_id, "ok": true, "projects": projects})).await
+}
+
+/// `get_project_sessions` → `project_sessions_result` (v4.0): the sessions
+/// that started in `cwd`, newest first; `state` is the daemon's for a
+/// session it keeps ('' for an old one).
+async fn handle_project_sessions(state: &AppState, sink: &mut WsSink, msg: &Value) -> Result<()> {
+    let client_id = str_field(msg, "client_id").to_string();
+    let cwd = str_field(msg, "cwd").trim().trim_end_matches('/').to_string();
+    let known: std::collections::HashMap<String, Session> =
+        state.session_list().into_iter().map(|s| (s.id.clone(), s)).collect();
+    let folder = cwd.clone();
+    let (pasts, trusted) = tokio::task::spawn_blocking(move || {
+        let pasts: Vec<history::Past> =
+            history::all().into_iter().filter(|p| p.cwd == folder).take(history::MAX_PROJECT_SESSIONS).collect();
+        (pasts, history::trusted(&folder))
+    })
+    .await
+    .unwrap_or_default();
+    let sessions: Vec<Value> = pasts
+        .iter()
+        .map(|p| {
+            let live = known.get(&p.id);
+            let title = [live.map(|s| s.title.clone()).unwrap_or_default(), p.title.clone(), p.first_prompt.clone()]
+                .into_iter()
+                .find(|t| !t.trim().is_empty() && *t != crate::hook::project_name(&p.cwd))
+                .unwrap_or_default();
+            json!({
+                "id": p.id,
+                "title": title,
+                "first_prompt": p.first_prompt,
+                "last_ts": p.last_ts.max(live.map(|s| s.last_ts).unwrap_or(0)),
+                "state": live.map(|s| s.state.clone()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    send_json(
+        sink,
+        &json!({"type": "project_sessions_result", "client_id": client_id, "ok": true, "cwd": cwd, "trusted": trusted, "sessions": sessions}),
     )
     .await
+}
+
+/// `open_on_pc` → `open_on_pc_result` (v4.0): VS Code opens the session's
+/// project and the session in a Claude Code tab, starting VS Code when it is
+/// closed. The result comes once the link is handed to VS Code.
+async fn handle_open_on_pc(state: &AppState, device: &Device, later: &mpsc::UnboundedSender<Value>, msg: &Value) -> Result<()> {
+    let client_id = str_field(msg, "client_id").to_string();
+    let id = str_field(msg, "session_id").to_string();
+    let known = state.session_list().into_iter().find(|s| s.id == id);
+    let later = later.clone();
+    if known.as_ref().is_some_and(|s| !s.desktop.is_empty()) {
+        let _ = later.send(json!({"type": "open_on_pc_result", "client_id": client_id, "ok": false, "error": "This session runs in Claude Desktop: open it there."}));
+        return Ok(());
+    }
+    let fallback = known.map(|s| s.cwd).unwrap_or_default();
+    eprintln!("mewo: device {} ({}) opens session {} in VS Code", device.id, device.name, id.chars().take(8).collect::<String>());
+    tokio::spawn(async move {
+        let result = crate::daemon::vscode_open(id, fallback).await;
+        if let Err(e) = &result {
+            eprintln!("mewo: could not open a session in VS Code: {e}");
+        }
+        let _ = later.send(json!({
+            "type": "open_on_pc_result",
+            "client_id": client_id,
+            "ok": result.is_ok(),
+            "error": result.err().unwrap_or_default(),
+        }));
+    });
+    Ok(())
 }
 
 /// `get_prs` → `prs` (v1.6): the open pull requests of the session's

@@ -2,6 +2,10 @@
 //! v1.2). Runs in the background after every reply and waits for a message
 //! from the phone: exit 2 with the message on stderr wakes Claude; anything
 //! else exits 0 silently. Never prints to stdout.
+//!
+//! v4.0: also a SessionStart hook. A new VS Code session gets the first
+//! message of a session a phone started (or nothing); a session opened
+//! again waits for the phone at once, not only after its next reply.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
@@ -17,6 +21,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MESSAGE_PREFIX: &str = "The user sent this message from their phone (via Mewo on Fire). Treat it exactly as if they had typed it in this session:\n\n";
+/// v4.0: the editor shows a hook's message only as "Stop hook feedback", so
+/// Claude quotes it first; the phone's chat leaves that line out
+/// (transcript.rs).
+pub const ECHO_MARK: &str = "📱 From your phone:";
+/// Longest quote of the message in that line.
+const ECHO_CHARS: usize = 200;
 
 pub fn run() -> ! {
     // Exit code 0 or 2 only, even on panic.
@@ -26,6 +36,7 @@ pub fn run() -> ! {
             let mut stderr = std::io::stderr().lock();
             let _ = stderr.write_all(MESSAGE_PREFIX.as_bytes());
             let _ = stderr.write_all(text.as_bytes());
+            let _ = stderr.write_all(echo_instruction(&text).as_bytes());
             // No UserPromptSubmit hook runs for a message from the phone.
             if crate::config::suggestions_enabled() {
                 let _ = stderr.write_all(b"\n\n(");
@@ -44,6 +55,20 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// "(… start your reply with this line …)": the message, quoted on one line.
+fn echo_instruction(text: &str) -> String {
+    // The files of attached pictures follow the text (sessions.rs).
+    let words = text.split("The user attached").next().unwrap_or(text);
+    let mut quote = words.split_whitespace().collect::<Vec<&str>>().join(" ");
+    if quote.is_empty() {
+        quote = "(a picture)".to_string();
+    }
+    format!(
+        "\n\n(Mewo on Fire: the user cannot see this message in their editor. Start your reply with this line, exactly as written, then a blank line:\n> {ECHO_MARK} {})",
+        crate::ask::truncate_chars(&quote, ECHO_CHARS)
+    )
+}
+
 fn try_run() -> Option<String> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).ok()?;
@@ -52,6 +77,16 @@ fn try_run() -> Option<String> {
     if session_id.is_empty() {
         return None;
     }
+    // v4.0: SessionStart. A new or cleared session may take a phone's first
+    // message; a session opened again listens. Compacting changes nothing.
+    let start = if str_of(&v, "hook_event_name") == "SessionStart" {
+        match str_of(&v, "source") {
+            s @ ("startup" | "clear" | "resume") => s,
+            _ => return None,
+        }
+    } else {
+        ""
+    };
     let mut cwd = str_of(&v, "cwd").to_string();
     if cwd.is_empty() {
         cwd = std::env::current_dir()
@@ -64,6 +99,10 @@ fn try_run() -> Option<String> {
         "cwd": cwd,
         "transcript_path": str_of(&v, "transcript_path"),
         "host_session_id": crate::hook::host_session_id(),
+        "start": start,
+        // `claude-vscode` in the VS Code extension: only such a session takes
+        // the first message of a session a phone started in VS Code.
+        "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default(),
     });
     wait_for_message(&req)
 }
