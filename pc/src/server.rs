@@ -29,7 +29,6 @@ use crate::translate;
 use crate::uploads;
 use crate::artifacts;
 use crate::control;
-use crate::desktop;
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
 type WsSink = SplitSink<Ws, Message>;
@@ -425,7 +424,7 @@ async fn handle_new_session(device: &Device, sink: &mut WsSink, msg: &Value) -> 
     let cwd = str_field(msg, "cwd").to_string();
     let prompt = str_field(msg, "prompt").to_string();
     let client_id = str_field(msg, "client_id").to_string();
-    let result = tokio::task::block_in_place(|| desktop::open_new_session(&cwd, &prompt));
+    let result = tokio::task::block_in_place(|| crate::runner::open_window(&cwd, &prompt, "New session")).map(|_| ());
     match &result {
         Ok(()) => eprintln!("mewo: device {} ({}) started a session", device.id, device.name),
         Err(e) => eprintln!("mewo: device {} ({}) could not start a session: {e}", device.id, device.name),

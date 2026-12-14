@@ -681,6 +681,7 @@ function questionCard(id, r) {
   card.has = (qi, oi) => picked[qi].has(oi);
   card.answered = () => qs.filter((_, qi) => value(qi)).length;
   card.querySelector('.trq').onclick = (e) => { e.currentTarget.blur(); openTr(id, qs, card); };
+  if (!TR.has(id)) askTr(id, qs); // the Arabic is ready before it is opened
   if (back) back.onclick = () => show(cur - 1);
   go.onclick = primary;
   card.querySelector('.skip').onclick = () => answer(id, { behavior: 'deny', message: 'The user skipped the question. Take the most reasonable reading, say which one you took, and continue.' });

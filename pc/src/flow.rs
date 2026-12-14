@@ -1,5 +1,6 @@
-//! The flow runner (v1.8): drives a feature through the policy's twelve
-//! steps. Claude's work runs as Claude Desktop sessions that Mewo starts
+//! The flow runner (v1.8; policy V1.5 since v3.8): drives a feature
+//! through the policy's steps, from the app's Brief (step 0) and the part
+//! spec (step 1b) to production. Claude's work runs as Mewo Session windows that Mewo starts
 //! with the right prompt and skill; people's decisions come back as
 //! signatures from their phones. Per feature, `<state>/flow.json` keeps
 //! the autopilot switch, what was started or asked and when, the
@@ -20,7 +21,7 @@ use crate::policy::{self, Feature};
 use crate::sessions::Session;
 
 /// The roles the policy names, in the order the phone lists them.
-pub const ROLES: [&str; 6] = ["CEO", "Product lead", "Design lead", "Tech lead", "FE lead", "BE lead"];
+pub const ROLES: [&str; 9] = policy::ROLES;
 /// Who gives an estimate (policy Checklist B).
 pub const ESTIMATE_ROLES: [&str; 3] = ["Design lead", "FE lead", "BE lead"];
 
@@ -112,6 +113,14 @@ pub struct FlowState {
     /// v3.3: what every session the build starts is told after its plan
     /// prompt: the instructions of this run of the plan.
     pub build_note: String,
+    /// v3.8 (policy V1.5): the alignment review was held (step 3), with
+    /// the design track the design lead picked.
+    pub aligned_at: u64,
+    pub design_track: String,
+    /// The spec's decided version is saved (step 1b), when its changelog
+    /// does not say so; or the part adds or changes no page (no spec).
+    pub spec_decided: bool,
+    pub no_page: bool,
     /// v3.3: sessions the build never starts.
     pub build_hold: Vec<u32>,
     /// v3.3: the order sessions start in when more are ready than "at a
@@ -237,11 +246,16 @@ pub fn set_role(ws: &Path, role: &str, name: &str, phone: &str, pc: &str, plane:
 
 /// What the flow does next for a feature. `kind`: `run` (a Claude session),
 /// `ask` (signatures), `estimates`, `export` (designs to the handoff
-/// folder), `start` (a planned session), `release`, `close`, `wait`, `done`.
+/// folder), `start` (a planned session), `release`, `close`, `wait`,
+/// `done`, `mark` (v3.8: a fact a person records, `gate` says which:
+/// `spec_decided` or `aligned`).
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct Action {
     pub kind: String,
+    /// The policy's step number (0..=12); `code` as the policy writes it
+    /// ("1b" for the spec draft, whose number is 1).
     pub step: u8,
+    pub code: String,
     pub title: String,
     pub detail: String,
     pub gate: String,
@@ -254,7 +268,12 @@ pub struct Action {
 }
 
 fn action(kind: &str, step: u8, title: impl Into<String>, detail: impl Into<String>) -> Action {
-    Action { kind: kind.to_string(), step, title: title.into(), detail: detail.into(), auto: matches!(kind, "run" | "ask" | "export" | "start" | "release"), ..Action::default() }
+    Action { kind: kind.to_string(), step, code: step.to_string(), title: title.into(), detail: detail.into(), auto: matches!(kind, "run" | "ask" | "export" | "start" | "release"), ..Action::default() }
+}
+
+/// The policy's number of a step code ("1b" is 1).
+pub fn step_of(code: &str) -> u8 {
+    code.trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0)
 }
 
 /// The app's display name: the notebook's first heading.
@@ -294,6 +313,11 @@ fn fresh_run(flow: &FlowState, step: u8) -> bool {
     flow.last_run(step).map(|r| now_ms().saturating_sub(r.started) < 15 * 60 * 1000).unwrap_or(false)
 }
 
+/// The spec's session (step 1b, run as step 1 with the note `spec`) is fresh.
+fn fresh_spec_run(flow: &FlowState) -> bool {
+    flow.runs.iter().rev().find(|r| r.step == 1 && r.note.starts_with("spec")).map(|r| now_ms().saturating_sub(r.started) < 15 * 60 * 1000).unwrap_or(false)
+}
+
 
 fn design_artifacts(f: &Feature, sessions: &[Session], since: u64) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -312,7 +336,10 @@ fn design_artifacts(f: &Feature, sessions: &[Session], since: u64) -> Vec<(Strin
     out
 }
 
-pub fn prompt_for(step: u8, ws: &Path, f: &Feature, flow: &FlowState) -> String {
+/// The prompt of a step's Claude session (policy V1.5): "0" the App Brief,
+/// "1" the PRD draft, "1b" the part spec, "2" the estimates into the PRD,
+/// "4" the design, "7" the handoff intake, "8" the session plan.
+pub fn prompt_for(code: &str, ws: &Path, f: &Feature, flow: &FlowState) -> String {
     let app = app_name(ws, &f.app);
     let feature = feature_words(&f.slug);
     let dir = &f.dir;
@@ -344,29 +371,45 @@ pub fn prompt_for(step: u8, ws: &Path, f: &Feature, flow: &FlowState) -> String 
     } else {
         format!(" Design system: {ds_name}{} (see {dir}/DESIGN_SYSTEM.md); the build sessions start from it, copying the structure of its example module, not from Glare alone.", if ds_dir.is_empty() { String::new() } else { format!(" at {ds_dir}") })
     };
-    match step {
-        1 => format!(
-            "We are starting the feature \"{feature}\" of the {app} app (notebook app-notebooks/{}/, branch {}). Use the prd-writer skill to draft its PRD. Read the root CLAUDE.md, the app's CLAUDE.md, the Apps Catalog and the app's existing PRDs in \"{prd_folder}\" first. Run grill-me: ask me your questions in rounds and do not fill gaps yourself. Save the result as {}_{}_PRD_V0.1.md in \"{prd_folder}\", status Draft, with the changelog, and report the readiness checklist (policy Checklist A) line by line.",
-            f.app, f.branch, app.replace(' ', "_"), feature.replace(' ', "_")
+    let brief_folder = prd_folder.strip_suffix("PRD/").map(|p| format!("{p}Brief/")).unwrap_or_else(|| format!("torch-product/Business OS/Business OS - apps/{app}/Brief/"));
+    let brief = if f.brief.is_empty() { "(none found yet: look in the app's Brief/ folder)".to_string() } else { f.brief.clone() };
+    let stem = f.prd.find("_PRD_V").map(|i| f.prd[..i].to_string()).unwrap_or_else(|| format!("{}_{}", app.replace(' ', "_"), feature.replace(' ', "_")));
+    let and_spec = if f.spec.is_empty() { String::new() } else { format!(" and the spec {}", f.spec) };
+    let track = if f.design_track.is_empty() { String::new() } else { format!(" The design track is {}.", f.design_track) };
+    match code {
+        "0" => format!(
+            "We are about to plan the {app} app (notebook app-notebooks/{}/). It has no signed App Brief, and policy V1.5 drafts no PRD without one. Use the app-brief skill with grill-me to write the app's Brief: the app (what it does, who uses it, what it owns and what it reads); its parts, each with one line on what it owns and the modules it fills; its navigation tree, App, Module, (Sub-module,) Page, with page names only, each page marked with the part that builds it or as planned, and the pinned page; and the Apps Catalog lines it confirms or changes. No routes, page detail, permissions, dates or estimates. Read the root CLAUDE.md, the app's CLAUDE.md, the Apps Catalog and any PRDs in \"{prd_folder}\" first. Ask me in rounds, offer your recommendation first with its source, and let me decide every question; offer two or three candidate trees before one is chosen. Save it as {}_Brief_V0.1.md in \"{brief_folder}\" and report Checklist M line by line. The product lead signs it and edits the Apps Catalog in the same session.",
+            f.app, app.replace(' ', "_")
         ),
-        2 => {
+        "1" => format!(
+            "We are starting the feature \"{feature}\" of the {app} app (notebook app-notebooks/{}/, branch {}). Use the prd-writer skill to draft its PRD from the app's signed Brief {brief} (\"{brief_folder}\"): the PRD covers one part of the Brief, names the part and the Brief version in its header, and keeps its In-Scope inside that part's \"what it owns\" line. Read the root CLAUDE.md, the app's CLAUDE.md, the Brief, the Apps Catalog and the app's existing PRDs in \"{prd_folder}\" first. Run grill-me: ask me your questions in rounds, offer your recommendation first with its source, and do not fill gaps yourself. Save the result as {{App}}_{{Part}}_PRD_V0.1.md in \"{prd_folder}\" (the part's name from the Brief), status Draft, with the changelog, and report the readiness checklist (policy Checklist A) line by line: In-Scope, Out-of-Scope and the permission names written, so the spec can start. When the part adds or changes no page, say so in Constraints and Assumptions: it then has no spec.",
+            f.app, f.branch
+        ),
+        "1b" => format!(
+            "Use the spec-writer skill to write the part spec of the PRD draft {} (\"{prd_folder}\") for the {app} app, feature \"{feature}\", following the Brief {brief}. The navigation step comes first (V0.1): this part's pages only, each with its route and tab title, the pinned page, and every route other apps open marked as a contract. Then the page sections, the shared conventions, entities and ownership, and what is open or waiting. Run grill-me with your recommendation first, and its source, on every question; the app owner decides each one. Keep the working files (the handoff, the decisions log, the open questions, the changes list, the check reports) in one copy in \"{prd_folder}Working/\" under the part's Part{{N}}_Spec folder. Mark every line that goes beyond the PRD \"(PRD V{{next}})\". Before each version from V0.2 on is saved, the independent check reads it against its sources. Save each version as {stem}_SPEC_V0.x.md beside the PRD, and stop at the decided version: every question that blocks build or the pilot is decided or waits on a named person with a due date, and the check found nothing left to fix. Write \"The decided version\" in that version's changelog row. Report Checklist N line by line.",
+            f.prd
+        ),
+        "2" => {
             let rows: Vec<String> = flow.estimates.iter().map(|e| format!("| {} | {} | {} days | {} |", e.role, e.name, e.days, if e.assumptions.is_empty() { "-" } else { &e.assumptions })).collect();
             format!(
-                "Use the prd-writer skill to make the next draft version of the PRD {} in \"{prd_folder}\" for the {app} app, feature \"{feature}\". The teams returned their estimates (policy step 2):\n\n| Team | By | Effort | Assumptions |\n|---|---|---|---|\n{}\n\nAdd them to Release Plan and Milestones as a table, add a changelog row saying so, keep everything else as it is, and save it as a new file with the next draft version number. Never overwrite the earlier file.",
+                "Use the prd-writer skill to make the next draft version of the PRD {} in \"{prd_folder}\" for the {app} app, feature \"{feature}\". The teams returned their estimates (policy step 2), made from the PRD draft{and_spec}:\n\n| Team | By | Effort | Assumptions |\n|---|---|---|---|\n{}\n\nAdd them to Release Plan and Milestones as a table, add a changelog row saying so, keep everything else as it is, and save it as a new file with the next draft version number. Never overwrite the earlier file.",
                 f.prd, rows.join("\n")
             )
         }
-        4 => format!(
-            "The PRD {} of the {app} app, feature \"{feature}\", is signed (\"{prd_folder}\"). Design every screen of its In-Scope items with Claude Design: start a Design artifact (one for the whole feature) and add one board per screen and per state the policy asks for: empty, loading, error, filled and permission-denied, {design_rule}. Name each board after its flow and screen. Ask me when a decision is the product team's. When every In-Scope item has its boards, say that the design is ready for handoff.",
+        "4" => format!(
+            "The PRD draft {}{and_spec} of the {app} app, feature \"{feature}\" (\"{prd_folder}\"), were agreed at the alignment review as the basis for design.{track} Design every page of the decided spec, with each view it offers, and every In-Scope item, with Claude Design: start a Design artifact (one for the whole feature) and add one board per screen and per state the policy asks for: empty, loading, error, filled and permission-denied, {design_rule}. The spec names each area of a page and what it holds; you decide how the areas are arranged. Record every change you make to the spec's content in a DESIGN_CHANGES.md in the part's working folder under \"{prd_folder}Working/\", tagged look only, spec V1.0, PRD V1.0 or decision; a change to what the system does, not how it looks, is the app owner's decision before it is designed. Name each board after its flow and screen. Ask me when a decision is the product team's. When every page and every In-Scope item has its boards, say that the design is ready to be proven.",
             f.prd
         ),
-        7 => format!(
-            "Use the handoff-intake skill on the handoff in {dir}/handoff/ for the {app} app, feature \"{feature}\", against the signed PRD {} in \"{prd_folder}\". Validate first and report the gaps, then clean, write the handoff README from context/templates/HANDOFF_README.md, add open questions to {dir}/OPEN_QUESTIONS.md, and fill in the intake section of {dir}/HANDOFF_CHECKLIST.md for the FE and BE leads to confirm.{design_note}",
-            f.prd
+        "7" => format!(
+            "Use the handoff-intake skill on the handoff in {dir}/handoff/ for the {app} app, feature \"{feature}\", against the signed PRD {}{} in \"{prd_folder}\". Validate first and report the gaps: every In-Scope item has a screen, every screen all its states, every value a variable of the design system, and every page, drawer and route of the signed spec a design file whose columns, states and messages match the spec. Anything missing goes back to design and is not guessed. Then clean, write the handoff README from context/templates/HANDOFF_README.md mapping each file to its PRD section and its spec page, add open questions to {dir}/OPEN_QUESTIONS.md, and fill in the intake section of {dir}/HANDOFF_CHECKLIST.md for the FE and BE leads to confirm.{design_note}",
+            f.prd, if f.spec.is_empty() { String::new() } else { format!(" and the signed spec {}", f.spec) }
         ),
-        8 => format!(
-            "Use the session-plan skill for the {app} app, feature \"{feature}\": the signed PRD {} in \"{prd_folder}\", the handoff in {dir}/handoff/ with its README, {dir}/HANDOFF_CHECKLIST.md and {dir}/OPEN_QUESTIONS.md. Run grill-me first and ask me in rounds. Write {dir}/SESSION_PLAN.md from context/templates/SESSION_PLAN.md with the header, the order table and one section per session with its paste-ready prompt, done-when checks and dependencies. Branch: {}. Code repositories: {}.{design_plan}",
-            f.prd, f.branch, if f.repos.is_empty() { "see context/scripts/app-repos.conf".to_string() } else { f.repos.join(", ") }
+        "8" => format!(
+            "Use the session-plan skill for the {app} app, feature \"{feature}\": the signed Brief {brief}, the signed PRD {}{} in \"{prd_folder}\", the handoff in {dir}/handoff/ with its README, {dir}/HANDOFF_CHECKLIST.md and {dir}/OPEN_QUESTIONS.md. Run grill-me first and ask me in rounds, with your recommendation first. Write {dir}/SESSION_PLAN.md from context/templates/SESSION_PLAN.md with the header (its Spec row: the signed spec, or none with the reason), the order table and one section per session: its one code repository, its level and tier, what to load first (the spec's page sections included), its paste-ready prompt, done-when checks and dependencies. Map each \"Write actions need\" line of the spec to permission leaves and flags. Branch: {}. Code repositories: {}.{design_plan}",
+            f.prd,
+            if f.spec.is_empty() { format!(", no spec ({})", if f.spec_none.is_empty() { "none found".to_string() } else { f.spec_none.clone() }) } else { format!(", the signed spec {}", f.spec) },
+            f.branch,
+            if f.repos.is_empty() { "see context/scripts/app-repos.conf".to_string() } else { f.repos.join(", ") }
         ),
         _ => String::new(),
     }
@@ -402,7 +445,8 @@ pub fn set_build_run(ws: &Path, f: &Feature, note: Option<String>, hold: Option<
 }
 
 /// v2.6: the build autopilot on or off, with how many sessions run at a
-/// time and whether Claude reviews and merges the pull requests.
+/// time and whether Claude checks and merges the pull requests for the
+/// builder (policy V1.5: no second reader; Checklist F).
 pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review: Option<bool>, resume_at: u64, merge_on_pass: Option<bool>, attended: Option<bool>) -> Value {
     let prev = get(ws, &f.key).build_auto;
     // Only the merge switch: no journal, no change to the rest.
@@ -437,7 +481,7 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
         st.note(if on { "Build autopilot on".to_string() } else if resume_at > 0 { "Build paused: what runs finishes, nothing new starts until it resumes".to_string() } else { "Build autopilot off".to_string() });
     });
     let title = if on {
-        format!("Build autopilot on: {} at a time, {}, {}", st.build_parallel, if st.build_attended { "in windows you watch" } else { "headless" }, if st.build_no_review { "you merge" } else { "Claude reviews and merges" })
+        format!("Build autopilot on: {} at a time, {}, {}", st.build_parallel, if st.build_attended { "in windows you watch" } else { "headless" }, if st.build_no_review { "the builder merges" } else { "Claude checks and merges for the builder" })
     } else if resume_at > 0 {
         "Build paused".to_string()
     } else {
@@ -463,63 +507,74 @@ pub fn alive_pids(st: &FlowState) -> Vec<u32> {
     out
 }
 
-/// v2.4: a step's session again (1 PRD draft, 2 estimates into the
-/// PRD, 4 design, 7 intake, 8 session plan), whatever the flow offers
-/// now; the prompt is the step's as it stands, so a changed design
-/// system or PRD reaches it. For the design, the boards made earlier
-/// are superseded.
-pub fn redo_action(ws: &Path, f: &Feature, flow: &FlowState, step: u8) -> Option<Action> {
-    let prompt = prompt_for(step, ws, f, flow);
+/// v2.4: a step's session again ("0" the Brief, "1" the PRD draft, "1b"
+/// the spec, "2" the estimates into the PRD, "4" the design, "7" the
+/// intake, "8" the session plan), whatever the flow offers now; the prompt
+/// is the step's as it stands, so a changed design system or PRD reaches
+/// it. For the design, the boards made earlier are superseded.
+pub fn redo_action(ws: &Path, f: &Feature, flow: &FlowState, code: &str) -> Option<Action> {
+    let prompt = prompt_for(code, ws, f, flow);
     if prompt.is_empty() {
         return None;
     }
-    let title = match step {
-        1 => "Draft the PRD again",
-        2 => "Put the estimates in the PRD again",
-        4 => "Design the screens again",
-        7 => "Run the handoff intake again",
-        8 => "Write the session plan again",
+    let title = match code {
+        "0" => "Work on the App Brief again",
+        "1" => "Draft the PRD again",
+        "1b" => "Work on the spec again",
+        "2" => "Put the estimates in the PRD again",
+        "4" => "Design the screens again",
+        "7" => "Run the handoff intake again",
+        "8" => "Write the session plan again",
         _ => "Run the step again",
     };
-    let mut a = action("run", step, title, "A new Claude session with the step's prompt as it stands now.");
-    a.prompt = if step == 4 { format!("{prompt} Start a new Design artifact: the boards made earlier for this feature are superseded.") } else { prompt };
+    let mut a = action("run", step_of(code), title, "A new Claude session with the step's prompt as it stands now.");
+    a.code = code.to_string();
+    a.prompt = if code == "4" { format!("{prompt} Start a new Design artifact: the boards made earlier for this feature are superseded.") } else { prompt };
     a.folder = ws.to_string_lossy().into_owned();
     a.auto = false;
     Some(a)
 }
 
-/// Where the flow stands and what it does next.
+/// Where the flow stands and what it does next (policy V1.5, section 4).
 pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session]) -> Action {
-    let signed_roles = |gate: &str| -> Vec<String> {
-        f.gates.iter().find(|g| g.id == gate).map(|g| g.signatures.iter().filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default()
-    };
+    // Who of the gate's signers (policy V1.5) has not signed yet.
     let open_roles = |gate: &str| -> Vec<String> {
-        f.gates
-            .iter()
-            .find(|g| g.id == gate)
-            .map(|g| g.roles.iter().filter(|r| !g.signatures.iter().any(|s| s.get("role").and_then(Value::as_str) == Some(r.as_str()))).cloned().collect())
-            .unwrap_or_default()
+        let Some(g) = f.gates.iter().find(|g| g.id == gate) else { return policy::signers(gate).iter().map(|r| r.to_string()).collect() };
+        let open: Vec<String> = g.roles.iter().filter(|r| !g.signatures.iter().any(|s| s.get("role").and_then(Value::as_str).map(|x| x.eq_ignore_ascii_case(r)).unwrap_or(false))).cloned().collect();
+        if open.is_empty() { g.roles.clone() } else { open }
     };
-    let _ = signed_roles;
-    if let Some(short) = busy(f, sessions) {
-        let mut a = action("wait", f.step, "Claude is at work", format!("Session {short} is running for this feature. The flow waits for it."));
+    let passed = |gate: &str| f.gates.iter().find(|g| g.id == gate).map(|g| g.signed || g.waived).unwrap_or(false);
+    let ws_folder = ws.to_string_lossy().into_owned();
+    let run = |code: &str, title: &str, detail: &str| -> Action {
+        let mut a = action("run", step_of(code), title, detail);
+        a.code = code.to_string();
+        a.prompt = prompt_for(code, ws, f, flow);
+        a.folder = ws_folder.clone();
+        a
+    };
+    let wait = |code: &str, title: &str, detail: &str| -> Action {
+        let mut a = action("wait", step_of(code), title, detail);
+        a.code = code.to_string();
         a.auto = false;
+        a
+    };
+    if let Some(short) = busy(f, sessions) {
+        let mut a = wait(&f.step_code, "Claude is at work", &format!("Session {short} is running for this feature. The flow waits for it."));
+        a.step = f.step;
         return a;
     }
     if f.light {
-        let gate = f.gates.first();
         if f.released {
             return action("done", 12, "Released", "The light-path record is complete.");
         }
-        let roles = gate.map(|g| g.roles.clone()).unwrap_or_default();
-        let mut a = action("ask", f.step, "Light-path record", "The product lead and the tech lead sign Checklist L.");
+        let mut a = action("ask", f.step, "Light-path record", "The app owner and the tech lead agree it is small and sign Checklist L (policy V1.5 section 11).");
         a.gate = "light".to_string();
-        a.roles = roles;
+        a.roles = open_roles("light");
         return a;
     }
     if f.released {
         if flow.released_at == 0 {
-            return action("release", 12, "Record the release", "Mark the PRD Released and write the Register row.");
+            return action("release", 12, "Record the release", "The PRD's status becomes Released, with a changelog row; RELEASE.md is the release record.");
         }
         if flow.closed_at == 0 {
             let mut a = action("close", 12, "Merge and close the branches", format!("Merge {} into main in torch-main and every code repository it touches, then delete it.", f.branch));
@@ -528,115 +583,127 @@ pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session
         }
         return action("done", 12, "Released", "Everything is signed, recorded and merged.");
     }
-    match f.step {
-        1 | 2 | 3 => {
-            if f.prd.is_empty() {
-                if fresh_run(flow, 1) {
-                    let mut a = action("wait", 1, "Drafting the PRD", "A session was started for the PRD draft. The file appears in the PRD folder when it is done.");
-                    a.auto = false;
-                    return a;
-                }
-                let mut a = action("run", 1, "Draft the PRD", "A Claude session runs the prd-writer skill with grill-me. Answer its questions as they come.");
-                a.prompt = prompt_for(1, ws, f, flow);
-                a.folder = ws.to_string_lossy().into_owned();
+    let has_spec = !f.spec.is_empty();
+    match f.step_code.as_str() {
+        "0" => {
+            if !f.brief.is_empty() {
+                let mut a = action("ask", 0, "App Brief signature", format!("The product lead signs {} (Checklist M) and edits the Apps Catalog in the same session. No PRD is drafted for an app with no signed Brief.", f.brief));
+                a.gate = "brief".to_string();
+                a.roles = vec!["Product lead".to_string()];
                 return a;
             }
-            // Estimates (step 2) before the CEO's signature.
-            if !flow.estimates_done {
-                let missing: Vec<String> = ESTIMATE_ROLES.iter().filter(|r| !flow.estimates.iter().any(|e| e.role.eq_ignore_ascii_case(r))).map(|s| s.to_string()).collect();
-                if !missing.is_empty() {
-                    let mut a = action("estimates", 2, "Estimates", format!("Waiting for {} (person-days and assumptions).", missing.join(", ")));
-                    a.roles = missing;
-                    a.auto = false;
-                    return a;
-                }
-                if let Some(r) = flow.last_run(2) {
-                    if r.note != f.prd {
-                        // A new draft came out of the estimates run: step 2 is done.
-                        let mut a = action("wait", 2, "Estimates recorded", "The PRD has a new draft with the estimates. Mark estimates done to move on.");
-                        a.auto = false;
-                        return a;
-                    }
-                    if fresh_run(flow, 2) {
-                        let mut a = action("wait", 2, "Adding the estimates", "A session is adding the estimates to the PRD.");
-                        a.auto = false;
-                        return a;
-                    }
-                }
-                let mut a = action("run", 2, "Put the estimates in the PRD", "A Claude session runs prd-writer to add the three estimates as a new draft version.");
-                a.prompt = prompt_for(2, ws, f, flow);
-                a.folder = ws.to_string_lossy().into_owned();
+            if fresh_run(flow, 0) {
+                return wait("0", "Writing the App Brief", "A session was started for the Brief. The file appears in the app's Brief folder when it is done.");
+            }
+            run("0", "Write the App Brief", "Step 0, once for each app: a Claude session runs the app-brief skill with grill-me for the product lead. The app, its parts and its navigation tree down to page names.")
+        }
+        "1" => {
+            if fresh_run(flow, 1) {
+                return wait("1", "Drafting the PRD", "A session was started for the PRD draft. The file appears in the PRD folder when it is done.");
+            }
+            run("1", "Draft the PRD", "A Claude session runs the prd-writer skill with grill-me, for one part of the Brief. Answer its questions as they come.")
+        }
+        "1b" => {
+            if has_spec {
+                let mut a = action("mark", 1, "The spec's decided version", format!("{} is still a draft. When the app owner has saved the decided version (every question that blocks build or the pilot decided, or waiting on a named person with a due date, and the independent check clean), mark it here. Estimates, the alignment review and design start from it.", f.spec));
+                a.code = "1b".to_string();
+                a.gate = "spec_decided".to_string();
                 return a;
             }
-            let mut a = action("ask", 3, "PRD signature", format!("The CEO signs {} as V1.0.", f.prd));
-            a.gate = "prd".to_string();
-            a.roles = vec!["CEO".to_string()];
+            if fresh_spec_run(flow) {
+                return wait("1b", "Writing the spec", "A session runs the spec-writer skill: the navigation step first, then the page sections. The spec appears beside the PRD.");
+            }
+            let mut a = run("1b", "Write the part spec", "Step 1b: a Claude session runs the spec-writer skill with grill-me, up to the decided version. A part that adds or changes no page has no spec: mark it so instead.");
+            a.gate = "spec_decided".to_string();
             a
         }
-        4 => {
+        "2" => {
+            let missing: Vec<String> = ESTIMATE_ROLES.iter().filter(|r| !flow.estimates.iter().any(|e| e.role.eq_ignore_ascii_case(r))).map(|s| s.to_string()).collect();
+            if !missing.is_empty() {
+                let mut a = action("estimates", 2, "Estimates", format!("Waiting for {} (person-days, duration and assumptions, Checklist B), from the PRD draft{}.", missing.join(", "), if has_spec { " and the decided spec" } else { "" }));
+                a.roles = missing;
+                a.auto = false;
+                return a;
+            }
+            if let Some(r) = flow.last_run(2) {
+                if r.note != f.prd {
+                    // A new draft came out of the estimates run: step 2 is done.
+                    return wait("2", "Estimates recorded", "The PRD has a new draft with the estimates. Mark estimates done to move on.");
+                }
+                if fresh_run(flow, 2) {
+                    return wait("2", "Adding the estimates", "A session is adding the estimates to the PRD.");
+                }
+            }
+            run("2", "Put the estimates in the PRD", "A Claude session runs prd-writer to add the three estimates as a new draft version.")
+        }
+        "3" => {
+            if f.spec_none == "no page" {
+                let mut a = action("ask", 3, "PRD V1.0", format!("A part with no page has no spec and no design to prove: the app owner signs {} as V1.0 at the alignment review, with the builder and the reviewer named in its Release Plan.", f.prd));
+                a.gate = "prd".to_string();
+                a.roles = vec!["App owner".to_string()];
+                return a;
+            }
+            let mut a = action("mark", 3, "Alignment review", format!("The app owner holds it with design, FE and BE: the estimates go through, open questions are closed or given an owner, and the PRD draft{} are agreed as the basis for design. The design lead picks the design track. Nothing is signed at this step.", if has_spec { " and the decided spec" } else { "" }));
+            a.gate = "aligned".to_string();
+            a
+        }
+        "4" => {
             let designs = design_artifacts(f, sessions, flow.design_since);
             if !designs.is_empty() {
                 return action("export", 4, "Export the design to the handoff folder", format!("{} design artifact(s) from this feature's sessions become the handoff HTML, one file per board.", designs.len()));
             }
             if fresh_run(flow, 4) {
-                let mut a = action("wait", 4, "Designing", "A design session was started. Its boards appear here as artifacts.");
-                a.auto = false;
+                return wait("4", "Designing", "A design session was started. Its boards appear here as artifacts.");
+            }
+            run("4", "Design the screens", "A Claude session designs every page of the decided spec and every In-Scope item, with each state, in Claude Design.")
+        }
+        "5" => {
+            if !passed("handoff1") {
+                let mut a = action("ask", 5, "Design proven", "Checklist D part 1: every In-Scope item and every page of the decided spec designed, internal users completed the core flows on the prototype, the builder confirmed it can be built within the estimate. The builder and the reviewer sign.");
+                a.gate = "handoff1".to_string();
+                a.roles = open_roles("handoff1");
                 return a;
             }
-            let mut a = action("run", 4, "Design the screens", "A Claude session designs every In-Scope screen and state with Claude Design.");
-            a.prompt = prompt_for(4, ws, f, flow);
-            a.folder = ws.to_string_lossy().into_owned();
+            let mut a = action(
+                "ask",
+                5,
+                if has_spec { "PRD V1.0 and spec V1.0" } else { "PRD V1.0" },
+                if has_spec {
+                    format!("Design is proven. The app owner signs {} and {} as V1.0 in the same session, once Checklist N passes and every design change tagged for them is written in. The PRD names the builder and the reviewer.", f.prd, f.spec)
+                } else {
+                    format!("Design is proven. The app owner signs {} as V1.0; the PRD names the builder and the reviewer.", f.prd)
+                },
+            );
+            a.gate = "prd".to_string();
+            a.roles = vec!["App owner".to_string()];
             a
         }
-        5 => {
-            let mut a = action("ask", 5, "Design proven", "The product lead confirms Checklist D part 1: scope covered, internal users completed the flows on the prototype, buildable within the estimate.");
-            a.gate = "handoff1".to_string();
-            a.roles = vec!["Product lead".to_string()];
-            a
-        }
-        6 => {
-            let mut a = action("ask", 6, "Handoff session", "The design, FE and BE leads sign Checklist D part 2 after the handoff session.");
+        "6" => {
+            let mut a = action("ask", 6, "Handoff session", "With product, design, the builder and the reviewer. Design brings the signed PRD and spec and the HTML of every screen and state; the reviewer checks the handoff against them. The builder and the reviewer sign Checklist D part 2.");
             a.gate = "handoff2".to_string();
             a.roles = open_roles("handoff2");
             a
         }
-        7 => {
+        "7" => {
             let ran = flow.last_run(7).map(|r| finished_since(f, sessions, r.started) || now_ms().saturating_sub(r.started) > 3 * 60 * 60 * 1000).unwrap_or(false);
             if ran {
-                let mut a = action("ask", 7, "Intake confirmed", "The FE and BE leads tick Checklist E once the cleaned handoff is in place.");
+                let mut a = action("ask", 7, "Intake confirmed", "The FE and BE leads tick Checklist E once the cleaned handoff is in place, every page, drawer and route of the spec mapped to a design file.");
                 a.gate = "intake".to_string();
-                a.roles = vec!["FE lead".to_string(), "BE lead".to_string()];
+                a.roles = open_roles("intake");
                 return a;
             }
             if fresh_run(flow, 7) {
-                let mut a = action("wait", 7, "Intake running", "A session runs the handoff-intake skill.");
-                a.auto = false;
-                return a;
+                return wait("7", "Intake running", "A session runs the handoff-intake skill.");
             }
-            let mut a = action("run", 7, "Validate and clean the handoff", "A Claude session runs the handoff-intake skill: coverage, states, tokens, then the cleaned files and README.");
-            a.prompt = prompt_for(7, ws, f, flow);
-            a.folder = ws.to_string_lossy().into_owned();
-            a
+            run("7", "Validate and clean the handoff", "A Claude session runs the handoff-intake skill against the PRD and the spec: coverage, states, tokens, then the cleaned files and README.")
         }
-        8 => {
-            let has_plan = f.plan.as_ref().map(|p| !p.sessions.is_empty()).unwrap_or(false);
-            if has_plan {
-                let mut a = action("ask", 8, "Plan review", "The tech lead reviews SESSION_PLAN.md and signs it.");
-                a.gate = "plan".to_string();
-                a.roles = vec!["Tech lead".to_string()];
-                return a;
-            }
+        "8" => {
             if fresh_run(flow, 8) {
-                let mut a = action("wait", 8, "Planning", "A session runs the session-plan skill with grill-me. Answer its questions as they come.");
-                a.auto = false;
-                return a;
+                return wait("8", "Planning", "A session runs the session-plan skill with grill-me. Answer its questions as they come.");
             }
-            let mut a = action("run", 8, "Write the session plan", "A Claude session runs the session-plan skill with grill-me and writes SESSION_PLAN.md.");
-            a.prompt = prompt_for(8, ws, f, flow);
-            a.folder = ws.to_string_lossy().into_owned();
-            a
+            run("8", "Write the session plan", "A Claude session (Tier 1) runs the session-plan skill with grill-me and writes SESSION_PLAN.md from the signed Brief, PRD and spec. Committed to the feature branch, it ends the step.")
         }
-        9 => {
+        "9" => {
             let Some(plan) = &f.plan else { return action("wait", 9, "No plan", "") };
             if let Some(s) = plan.sessions.iter().find(|s| s.effective == "progress") {
                 let mut a = action("wait", 9, format!("Session {} in progress", s.n), s.goal.clone());
@@ -645,18 +712,21 @@ pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session
                 return a;
             }
             if let Some(s) = plan.sessions.iter().find(|s| s.effective == "review") {
-                let mut a = action("wait", 9, format!("Session {} in review", s.n), format!("Another developer reviews {}; the next session starts once it merges.", if s.pr_url.is_empty() { "the pull request".to_string() } else { s.pr_url.clone() }));
+                let mut a = action("wait", 9, format!("Session {} in review", s.n), format!("The builder reads the whole diff of {}, runs Checklist F and merges it himself; the next session that depends on it starts once it is merged.", if s.pr_url.is_empty() { "the pull request".to_string() } else { s.pr_url.clone() }));
                 a.session = s.n;
                 a.auto = false;
                 return a;
             }
             if let Some(s) = plan.sessions.iter().find(|s| s.effective == "ready") {
                 if fresh_run(flow, 9) && flow.last_run(9).map(|r| r.note == s.n.to_string()).unwrap_or(false) {
-                    let mut a = action("wait", 9, format!("Session {} starting", s.n), "Claude Desktop is starting it.");
+                    let mut a = action("wait", 9, format!("Session {} starting", s.n), "Its Mewo session window is opening.");
                     a.auto = false;
                     return a;
                 }
                 let mut a = action("start", 9, format!("Start session {}", s.n), s.goal.clone());
+                // Not the flow autopilot's to do: a build session starts from
+                // "Build everything" / "Build with me" or a click.
+                a.auto = false;
                 a.session = s.n;
                 a.prompt = s.prompt.clone();
                 a.folder = s.folder.clone();
@@ -674,22 +744,22 @@ pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session
             }
             action("wait", 9, "Sessions", "")
         }
-        10 => {
-            let mut a = action("ask", 10, "Staging sign-off", "Deploy the feature branch to staging, then the product and design leads sign Checklist I.");
+        "10" => {
+            let mut a = action("ask", 10, "Staging sign-off", "Deploy the feature branch to staging. The reviewer checks every In-Scope item, and every page, drawer and route of the spec, then signs Checklist I.");
             a.gate = "staging".to_string();
             a.roles = open_roles("staging");
             a
         }
-        11 => {
-            let mut a = action("ask", 11, "UAT sign-off", "Record the 5 to 8 UAT users and their results; at 80 percent unaided the product and design leads sign Checklist J.");
+        "11" => {
+            let mut a = action("ask", 11, "UAT sign-off", "The product lead selects 5 to 8 users who do the job; the reviewer runs the UAT, records each user, and signs Checklist J at 80 percent unaided.");
             a.gate = "uat".to_string();
             a.roles = open_roles("uat");
             a
         }
         _ => {
-            let mut a = action("ask", 12, "Production release", "The tech lead prepares Checklist K; the CEO signs.");
+            let mut a = action("ask", 12, "Production release", "The tech lead prepares Checklist K; the app owner signs. The build that passed UAT goes to production.");
             a.gate = "production".to_string();
-            a.roles = vec!["CEO".to_string()];
+            a.roles = open_roles("production");
             a
         }
     }
@@ -1031,6 +1101,20 @@ pub fn rollback(ws: &Path, f: &Feature, id: u64) -> Result<Value, String> {
                 st.estimates.retain(|e| !e.role.eq_ignore_ascii_case(role));
             }
             "estimates_done" => st.estimates_done = false,
+            // v3.8: the marks of policy V1.5 steps 1b and 3.
+            "mark" => {
+                // Back to what it was before the mark (a mark that cleared undoes to set).
+                let was = !data.get("on").and_then(Value::as_bool).unwrap_or(true);
+                match data.get("mark").and_then(Value::as_str).unwrap_or("") {
+                    "spec_decided" => st.spec_decided = was,
+                    "no_page" => st.no_page = was,
+                    "aligned" => {
+                        st.aligned_at = data.get("prev_aligned").and_then(Value::as_u64).unwrap_or(0);
+                        st.design_track = data.get("prev_track").and_then(Value::as_str).unwrap_or("").to_string();
+                    }
+                    _ => {}
+                }
+            }
             "prd_pick" => st.prd = data.get("prev").and_then(Value::as_str).unwrap_or("").to_string(),
             "redo" => st.design_since = data.get("prev").and_then(Value::as_u64).unwrap_or(0),
             "build" => st.build_auto = data.get("prev").and_then(Value::as_bool).unwrap_or(false),
@@ -1054,101 +1138,108 @@ fn register_path(ws: &Path) -> PathBuf {
     ws.join("torch-product").join("Business OS").join("Portfolio").join("Portfolio_Decision_Register.md")
 }
 
-/// Adds or updates the feature's row in the Register's §2 table.
-fn register_row(ws: &Path, app: &str, prd_rel: &str, signed_on: &str, released_on: &str) -> Result<(), String> {
-    let path = register_path(ws);
-    let text = fs::read_to_string(&path).map_err(|_| "No Portfolio_Decision_Register.md in torch-product/Business OS/Portfolio/".to_string())?;
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut in_sec = false;
-    let mut last_row: Option<usize> = None;
-    let mut existing: Option<usize> = None;
-    for (i, l) in lines.iter().enumerate() {
-        if l.starts_with("## ") {
-            in_sec = l.contains("§2") || l.to_ascii_lowercase().contains("approved prd");
-            continue;
-        }
-        if in_sec && l.trim().starts_with('|') && !l.contains("---") {
-            let c: Vec<&str> = l.trim().trim_matches('|').split('|').map(str::trim).collect();
-            if c.first().map(|x| x.eq_ignore_ascii_case("app")).unwrap_or(false) {
-                continue;
-            }
-            last_row = Some(i);
-            if c.get(1).map(|x| x.contains(prd_rel.rsplit('/').next().unwrap_or(prd_rel)) || x.contains(&prd_rel.replace("_V1.0.md", ""))).unwrap_or(false) {
-                existing = Some(i);
-            }
-        }
+/// A signed copy of a draft (policy V1.5): `{…}{marker}1.0.md` beside it,
+/// with Version, Status and Date set and a changelog row whose approval
+/// names the signer and the role. Returns the new file.
+fn sign_doc(path: &Path, marker: &str, name: &str, role: &str, also: &str) -> Result<PathBuf, String> {
+    let old_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = old_name.to_ascii_lowercase();
+    let marker_l = marker.to_ascii_lowercase();
+    let (major, minor, _) = policy::doc_version(&lower, &marker_l).unwrap_or((0, 1, 0));
+    let i = lower.rfind(&marker_l).ok_or_else(|| format!("{old_name} does not follow the policy's file name ({marker}{{version}}.md)"))?;
+    let new_name = format!("{}{}1.0.md", &old_name[..i], &old_name[i..i + marker.len()]);
+    let new_path = path.with_file_name(&new_name);
+    if new_path.exists() {
+        return Err(format!("{new_name} already exists"));
     }
-    let row = format!("| {app} | `{prd_rel}` | {signed_on} | Not set | {} | {} |", if released_on.is_empty() { "Approved" } else { "Released" }, if released_on.is_empty() { "—" } else { released_on });
-    match (existing, last_row) {
-        (Some(i), _) => {
-            let c: Vec<String> = lines[i].trim().trim_matches('|').split('|').map(|x| x.trim().to_string()).collect();
-            let mut c = c;
-            while c.len() < 6 {
-                c.push(String::new());
-            }
-            if !released_on.is_empty() {
-                c[4] = "Released".to_string();
-                c[5] = released_on.to_string();
-            } else {
-                c[1] = format!("`{prd_rel}`");
-                c[2] = signed_on.to_string();
-                c[4] = "Approved".to_string();
-            }
-            lines[i] = format!("| {} |", c.join(" | "));
-        }
-        (None, Some(i)) => lines.insert(i + 1, row),
-        (None, None) => return Err("The Register has no §2 table".to_string()),
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    fs::write(&path, out).map_err(|e| e.to_string())
-}
-
-/// The CEO's signature: the newest draft becomes V1.0 as a new file, with
-/// the changelog row and the Register's line (policy 5.2 and 5.5).
-pub fn sign_prd(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("A name is needed for the signature".to_string());
-    }
-    let (path, major, minor) = find_prd(ws, f).ok_or_else(|| "No PRD file found for this feature".to_string())?;
-    if policy::prd_signed(&path, major) {
-        return Ok(json!({"ok": true, "already": true, "file": path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()}));
-    }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let date = today();
     set_header(&mut lines, "Version", "V1.0");
     set_header(&mut lines, "Status", "Signed");
     set_header(&mut lines, "Date", &date);
-    add_changelog_row(&mut lines, &format!("| V1.0 | {date} | {name} | Signed version of V{major}.{minor}; no content change. | {name} (CEO), {date} |"));
-    let old_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let new_name = match old_name.rfind("_PRD_V") {
-        Some(i) => format!("{}_PRD_V1.0.md", &old_name[..i]),
-        None => return Err("The PRD file name does not follow {App}_{Feature}_PRD_V{version}.md".to_string()),
-    };
-    let new_path = path.with_file_name(&new_name);
-    if new_path.exists() {
-        return Err(format!("{new_name} already exists"));
-    }
+    add_changelog_row(&mut lines, &format!("| V1.0 | {date} | {name} | Signed version of V{major}.{minor}; no content change. | {name} ({role}), {date}{also} |"));
     let mut out = lines.join("\n");
     out.push('\n');
     fs::write(&new_path, out).map_err(|e| e.to_string())?;
-    let rel_ws = new_path.strip_prefix(ws).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let rel_product = new_path.strip_prefix(ws.join("torch-product")).map(|p| p.to_string_lossy().into_owned()).unwrap_or(rel_ws.clone());
-    let register = register_row(ws, &app_name(ws, &f.app), &rel_product, &date, "");
-    let mut files = vec![rel_ws.clone()];
-    if register.is_ok() {
-        files.push(register_path(ws).strip_prefix(ws).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    }
-    let committed = commit(ws, &f.branch, &files, &format!("{}: PRD V1.0 signed by {name}", f.key));
-    journal(ws, &f.key, "prd", &format!("PRD signed as V1.0 by {name}"), files, &if committed { head(ws) } else { String::new() }, true, json!({"file": new_name}));
-    policy::invalidate();
-    Ok(json!({"ok": true, "file": new_name, "committed": committed, "register": register.is_ok(), "register_error": register.err().unwrap_or_default()}))
+    Ok(new_path)
 }
 
-/// After Checklist K: the PRD's status becomes Released and the Register
-/// says when (policy 10.4).
+fn file_name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The app owner's signature (policy V1.5 sections 5.2, 5.5, 5.6): the
+/// newest PRD draft becomes V1.0, and the part's spec becomes spec V1.0
+/// in the same session, each a new file with its changelog row. It comes
+/// after design is proven (Checklist D part 1); a part with no page is
+/// signed at the alignment review. Signatures are not written into the
+/// Register: it holds decisions only (V1.3).
+pub fn sign_prd(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("A name is needed for the signature".to_string());
+    }
+    let (path, major, _) = find_prd(ws, f).ok_or_else(|| "No PRD file found for this feature".to_string())?;
+    let prd_done = policy::prd_signed(&path, major);
+    let spec = policy::spec_file(&path).filter(|(p, m)| !policy::prd_signed(p, *m));
+    if prd_done && spec.is_none() {
+        return Ok(json!({"ok": true, "already": true, "file": file_name_of(&path)}));
+    }
+    let pageless = f.spec_none == "no page";
+    let proven = f.gates.iter().find(|g| g.id == "handoff1").map(|g| g.signed || g.waived).unwrap_or(false);
+    if !pageless && !proven {
+        return Err("Policy V1.5: the app owner signs PRD V1.0 and spec V1.0 after design is proven (Checklist D part 1). A part that adds or changes no page is signed at the alignment review.".to_string());
+    }
+    if !pageless && !prd_done && spec.is_none() && f.spec_none.is_empty() {
+        return Err("This part has no spec yet. Policy V1.5 signs PRD V1.0 with spec V1.0; a part that adds or changes no page is marked so first.".to_string());
+    }
+    let rel = |p: &Path| p.strip_prefix(ws).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut files: Vec<String> = Vec::new();
+    let mut signed: Vec<String> = Vec::new();
+    let both = !prd_done && spec.is_some();
+    if !prd_done {
+        let p = sign_doc(&path, "_PRD_V", name, "app owner", if both { ", in the same session as spec V1.0" } else { "" })?;
+        files.push(rel(p.as_path()));
+        signed.push(file_name_of(&p));
+    }
+    if let Some((sp, _)) = &spec {
+        let p = sign_doc(sp, "_SPEC_V", name, "app owner", if prd_done { ", with the signed PRD" } else { ", in the same session as PRD V1.0" })?;
+        files.push(rel(p.as_path()));
+        signed.push(file_name_of(&p));
+    }
+    let what = signed.join(" and ");
+    let committed = commit(ws, &f.branch, &files, &format!("{}: {what} signed by {name} (app owner)", f.key));
+    journal(ws, &f.key, "prd", &format!("Signed by {name} (app owner): {what}"), files, &if committed { head(ws) } else { String::new() }, true, json!({"file": signed.first().cloned().unwrap_or_default(), "files": signed}));
+    policy::invalidate();
+    Ok(json!({"ok": true, "file": signed.first().cloned().unwrap_or_default(), "files": signed, "committed": committed}))
+}
+
+/// The product lead's signature of the app's Brief (policy V1.5 5.0,
+/// Checklist M): the newest draft becomes V1.0. He edits the Apps Catalog
+/// in the same session.
+pub fn sign_brief(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("A name is needed for the signature".to_string());
+    }
+    let prd = find_prd(ws, f).map(|(p, _, _)| p);
+    let (path, major) = policy::brief_file(ws, &f.app, prd.as_deref()).ok_or_else(|| "No App Brief found for this app (torch-product/…/{App}/Brief/)".to_string())?;
+    if policy::prd_signed(&path, major) {
+        return Ok(json!({"ok": true, "already": true, "file": file_name_of(&path)}));
+    }
+    let p = sign_doc(&path, "_Brief_V", name, "product lead", "")?;
+    let file = file_name_of(&p);
+    let rel = p.strip_prefix(ws).map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+    let committed = commit(ws, &f.branch, &[rel.clone()], &format!("{}: App Brief V1.0 signed by {name} (product lead)", f.app));
+    journal(ws, &f.key, "brief", &format!("App Brief signed by {name} (product lead): {file}"), vec![rel], &if committed { head(ws) } else { String::new() }, true, json!({"file": file}));
+    policy::invalidate();
+    Ok(json!({"ok": true, "file": file, "committed": committed, "note": "Edit the Apps Catalog in the same session (policy V1.5 5.0)."}))
+}
+
+/// After Checklist K: the PRD's status becomes Released, with a changelog
+/// row (policy V1.5 10.4); RELEASE.md is the release record. The Register
+/// holds decisions only (V1.3), so it gets no row.
 pub fn release(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
     let (path, _, _) = find_prd(ws, f).ok_or_else(|| "No PRD file found for this feature".to_string())?;
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -1160,25 +1251,20 @@ pub fn release(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
         .map(|v| v.trim().trim_end_matches('|').trim().to_string())
         .unwrap_or_else(|| "V1.0".to_string());
     set_header(&mut lines, "Status", "Released");
-    add_changelog_row(&mut lines, &format!("| {version} | {date} | {} | Released to production (policy Checklist K). | {} (CEO), {date} |", name.trim(), name.trim()));
+    add_changelog_row(&mut lines, &format!("| {version} | {date} | {} | Released to production (policy Checklist K). | {} (app owner), {date} |", name.trim(), name.trim()));
     let mut out = lines.join("\n");
     out.push('\n');
     fs::write(&path, out).map_err(|e| e.to_string())?;
     let rel_ws = path.strip_prefix(ws).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let rel_product = path.strip_prefix(ws.join("torch-product")).map(|p| p.to_string_lossy().into_owned()).unwrap_or(rel_ws.clone());
-    let register = register_row(ws, &app_name(ws, &f.app), &rel_product, "", &date);
-    let mut files = vec![rel_ws];
-    if register.is_ok() {
-        files.push(register_path(ws).strip_prefix(ws).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-    }
+    let files = vec![rel_ws];
     let committed = commit(ws, &f.branch, &files, &format!("{}: released", f.key));
     journal(ws, &f.key, "release", "Release recorded", files, &if committed { head(ws) } else { String::new() }, true, Value::Null);
     update(ws, &f.key, |s| {
         s.released_at = now_ms();
-        s.note(format!("Released; PRD status Released, Register updated{}", if committed { ", committed" } else { "" }));
+        s.note(format!("Released; PRD status Released{}", if committed { ", committed" } else { "" }));
     });
     policy::invalidate();
-    Ok(json!({"ok": true, "committed": committed, "register": register.is_ok(), "register_error": register.err().unwrap_or_default()}))
+    Ok(json!({"ok": true, "committed": committed}))
 }
 
 fn slugify(s: &str) -> String {
@@ -1401,13 +1487,19 @@ fn uat_remove(ws: &Path, f: &Feature, user: &str) -> Result<Value, String> {
 pub fn unsign(ws: &Path, f: &Feature, gate: &str, role: &str) -> Result<Value, String> {
     let st = get(ws, &f.key);
     let entry = st.history.iter().rev().find(|j| {
-        j.kind == "sign" && !j.undone && j.data.get("gate").and_then(Value::as_str) == Some(gate) && (role.is_empty() || j.data.get("role").and_then(Value::as_str) == Some(role))
+        !j.undone
+            && ((j.kind == "sign" && j.data.get("gate").and_then(Value::as_str) == Some(gate) && (role.is_empty() || j.data.get("role").and_then(Value::as_str) == Some(role)))
+                // v3.8: the PRD (with its spec) and the Brief are signed as new files.
+                || (matches!(gate, "prd" | "brief") && j.kind == gate))
     });
     if let Some(e) = entry {
         return rollback(ws, f, e.id);
     }
     if gate == "prd" {
         return withdraw_prd(ws, f);
+    }
+    if gate == "brief" {
+        return Err("The Brief was not signed from Mewo; withdraw its V1.0 file by hand".to_string());
     }
     let r = policy::unsign(ws, &f.key, gate, role, &[])?;
     journal(ws, &f.key, "unsign", &format!("Signature of {} removed from {}", if role.is_empty() { "the items" } else { role }, f.gates.iter().find(|g| g.id == gate).map(|g| g.title.as_str()).unwrap_or(gate)), vec![r.get("file").and_then(Value::as_str).unwrap_or("").to_string()], "", false, json!({"gate": gate, "role": role}));
@@ -1546,7 +1638,7 @@ pub fn new_feature(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
             policy::invalidate();
             if o.status.success() {
                 let key = format!("{app}/{slug}");
-                let dir = format!("app-notebooks/{app}/features/{slug}");
+                let dir = format!("{}features/{slug}", policy::notebook_rel(ws, app));
                 let branch = format!("{}/{app}-{slug}", if light { "fix" } else { "feature" });
                 let committed = commit(ws, &branch, &[dir.clone()], &format!("Start {app} {}: {slug}", if light { "fix" } else { "feature" }));
                 let repos: Vec<String> = policy::app_repos(ws).get(app).cloned().unwrap_or_default().into_iter().filter(|r| ws.join(r).join(".git").exists()).collect();
@@ -1571,12 +1663,12 @@ fn new_feature_native(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
     if !ok_slug {
         return json!({"ok": false, "error": "The slug must be lowercase words joined by hyphens, for example bank-reconciliation"});
     }
-    if !ws.join("app-notebooks").join(app).is_dir() {
+    if !policy::notebook(ws, app).is_dir() {
         return json!({"ok": false, "error": format!("No notebook at app-notebooks/{app}")});
     }
     let prefix = if light { "fix" } else { "feature" };
     let branch = format!("{prefix}/{app}-{slug}");
-    let dest = ws.join("app-notebooks").join(app).join("features").join(slug);
+    let dest = policy::notebook(ws, app).join("features").join(slug);
     if dest.exists() {
         return json!({"ok": false, "error": format!("app-notebooks/{app}/features/{slug} already exists")});
     }
@@ -1601,7 +1693,7 @@ fn new_feature_native(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
     if policy::git(ws, &["switch", "-c", &branch]).is_none() {
         return json!({"ok": false, "error": "Could not create the branch in torch-main"});
     }
-    let templates = ws.join("context").join("templates");
+    let templates = if policy::standalone(ws) { ws.join("docs").join("templates") } else { ws.join("context").join("templates") };
     let _ = fs::create_dir_all(&dest);
     let app_display = app_name(ws, app);
     let fill = |name: &str| -> String {
@@ -1625,7 +1717,7 @@ fn new_feature_native(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
             branched.push(r.clone());
         }
     }
-    let dir = format!("app-notebooks/{app}/features/{slug}");
+    let dir = format!("{}features/{slug}", policy::notebook_rel(ws, app));
     let why = commit_why(ws, &branch, &[dir.clone()], &format!("Start {app} {prefix}: {slug}"));
     let committed = why.is_empty();
     journal(ws, &format!("{app}/{slug}"), "new_feature", &format!("Feature {app}/{slug} created"), vec![dir.clone()], "", true, json!({"branch": branch, "dir": dir, "repos": branched, "base": base}));

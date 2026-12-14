@@ -1,8 +1,9 @@
-//! TORCH Agentic Development Policy support (v1.7): the workspace a
-//! session works in, its features and their records (`SESSION_PLAN.md`,
-//! `HANDOFF_CHECKLIST.md`, `RELEASE.md`, `LIGHT_PATH.md`), read from the
-//! files the policy keeps them in and written back for a signature or a
-//! session's status. A workspace is any folder with `app-notebooks/` and
+//! TORCH Agentic Development Policy support (v1.7; policy V1.5 since
+//! v3.8): the workspace a session works in, its features and their
+//! records (`SESSION_PLAN.md`, `HANDOFF_CHECKLIST.md`, `RELEASE.md`,
+//! `LIGHT_PATH.md`), the app's Brief and the part's PRD and spec under
+//! `torch-product/`, read from the files the policy keeps them in and
+//! written back for a signature or a session's status. A workspace is any folder with `app-notebooks/` and
 //! the record templates under `context/templates/`; nothing here knows
 //! Business OS itself.
 
@@ -20,13 +21,13 @@ use crate::artifacts;
 use crate::paths;
 use crate::sessions::Session;
 
-/// The twelve steps of the full flow (policy section 4), by index 1..=12.
+/// The twelve steps of the full flow (policy V1.5 section 4), by index 1..=12.
 pub const STEPS: [&str; 12] = [
     "PRD draft",
     "Estimates",
-    "Alignment and sign-off",
+    "Alignment review",
     "Design process",
-    "Prototype and test",
+    "Prototype, test and sign-off",
     "Handoff session",
     "Handoff intake",
     "Session planning",
@@ -36,8 +37,47 @@ pub const STEPS: [&str; 12] = [
     "Production",
 ];
 
-/// Checklist F (session self-check), as the pull request template lists it.
-pub const SELF_CHECK: [&str; 8] = [
+/// The whole flow of policy V1.5, in order: step 0 (the app's Brief, once
+/// for each app), step 1, step 1b (the part spec's decided version, inside
+/// the twelve), then steps 2 to 12. `(code, label, the policy's number)`;
+/// a feature's `step_index` is its place here.
+pub const FLOW: [(&str, &str, u8); 14] = [
+    ("0", "App Brief", 0),
+    ("1", "PRD draft", 1),
+    ("1b", "Spec draft", 1),
+    ("2", "Estimates", 2),
+    ("3", "Alignment review", 3),
+    ("4", "Design process", 4),
+    ("5", "Prototype, test and sign-off", 5),
+    ("6", "Handoff session", 6),
+    ("7", "Handoff intake", 7),
+    ("8", "Session planning", 8),
+    ("9", "Build sessions", 9),
+    ("10", "Staging", 10),
+    ("11", "UAT", 11),
+    ("12", "Production", 12),
+];
+
+/// The roles the policy (V1.5 section 2) names, in the order the console and
+/// the phones list them. The app owner, the builder and the reviewer are
+/// people of one app or one release; the PRD names them.
+pub const ROLES: [&str; 9] = ["CEO", "Product lead", "App owner", "Builder", "Reviewer", "Design lead", "Tech lead", "FE lead", "BE lead"];
+
+/// Who signs a gate under policy V1.5 (the sign-off map, section 2).
+pub fn signers(gate: &str) -> &'static [&'static str] {
+    match gate {
+        "brief" => &["Product lead"],
+        "prd" | "spec" | "production" => &["App owner"],
+        "handoff1" | "handoff2" => &["Builder", "Reviewer"],
+        "intake" => &["FE lead", "BE lead"],
+        "staging" | "uat" => &["Reviewer"],
+        "light" => &["App owner", "Tech lead"],
+        _ => &[],
+    }
+}
+
+/// Checklist F (session self-check), as policy V1.5 lists it.
+pub const SELF_CHECK: [&str; 9] = [
     "I read the whole diff, and I can explain every line.",
     "The session's \"done when\" checks pass.",
     "Tests exist for the new behaviour and they test behaviour, not just that the code runs.",
@@ -46,9 +86,13 @@ pub const SELF_CHECK: [&str; 8] = [
     "The rule files listed in the session plan were followed.",
     "No secrets, keys or personal data in the code or the commit.",
     "Lint, type check and the full test suite pass locally.",
+    "I merge this pull request myself; nobody else reads it.",
 ];
 
-/// Checklists G and H (reviewer), as the pull request template lists them.
+/// The builder's own check before merging: the pull request template's
+/// "Before merging" list, once Checklists G and H. Policy V1.2 removed the
+/// second reader: the builder reads his own diff, and the signs of slop of
+/// section 8.5 are his checklist.
 pub const REVIEW_CHECK: [&str; 11] = [
     "Does what the session goal says; the PRD items it touches are met.",
     "Follows the architecture and patterns already in the repository.",
@@ -68,7 +112,29 @@ pub const REVIEW_CHECK: [&str; 11] = [
 // ---------------------------------------------------------------------------
 
 fn is_workspace(dir: &Path) -> bool {
-    dir.join("app-notebooks").is_dir() && dir.join("context").join("templates").join("SESSION_PLAN.md").is_file()
+    (dir.join("app-notebooks").is_dir() && dir.join("context").join("templates").join("SESSION_PLAN.md").is_file()) || standalone(dir)
+}
+
+/// v3.9: a project that is one app, with no notebooks: `features/` at its
+/// root and the templates in `docs/templates/` (its PRDs in `docs/product/`).
+/// The app is named after the folder.
+pub fn standalone(dir: &Path) -> bool {
+    !dir.join("app-notebooks").is_dir() && dir.join("features").is_dir() && dir.join("docs").join("templates").join("SESSION_PLAN.md").is_file()
+}
+
+/// The app's notebook: `app-notebooks/<app>/`, or the project itself.
+pub fn notebook(ws: &Path, app: &str) -> PathBuf {
+    if standalone(ws) { ws.to_path_buf() } else { ws.join("app-notebooks").join(app) }
+}
+
+/// The notebook's path from the workspace root, with its slash: `app-notebooks/<app>/`, or nothing.
+pub fn notebook_rel(ws: &Path, app: &str) -> String {
+    if standalone(ws) { String::new() } else { format!("app-notebooks/{app}/") }
+}
+
+/// Where the PRDs and Briefs are: `torch-product/`, or `docs/product/`.
+pub fn product_dir(ws: &Path) -> PathBuf {
+    if standalone(ws) { ws.join("docs").join("product") } else { ws.join("torch-product") }
 }
 
 /// The workspace `cwd` is inside (itself, a notebook, a code repository…).
@@ -241,6 +307,9 @@ fn is_repo(dir: &Path) -> bool {
 
 /// The notebooks: `app-notebooks/<app>/`.
 pub fn apps(ws: &Path) -> Vec<String> {
+    if standalone(ws) {
+        return ws.file_name().map(|n| vec![n.to_string_lossy().to_ascii_lowercase()]).unwrap_or_default();
+    }
     let mut out: Vec<String> = fs::read_dir(ws.join("app-notebooks"))
         .map(|rd| {
             rd.flatten()
@@ -284,6 +353,12 @@ pub fn parse_branch(ws: &Path, branch: &str) -> Option<(String, String, bool)> {
     };
     let mut apps = apps(ws);
     apps.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    // One app, no notebooks: the branch is `feature/<slug>`.
+    if standalone(ws) {
+        let app = apps.first()?.clone();
+        let slug = rest.strip_prefix(&format!("{app}-")).unwrap_or(rest);
+        return (!slug.is_empty()).then(|| (app, slug.to_string(), light));
+    }
     for app in apps {
         if let Some(slug) = rest.strip_prefix(&format!("{app}-")) {
             if !slug.is_empty() {
@@ -307,10 +382,10 @@ pub struct GateItem {
 /// A sign-off point: a checklist and the signature table under it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Gate {
-    /// `handoff1`, `handoff2`, `intake`, `plan`, `staging`, `uat`,
-    /// `production`, `light`.
+    /// `handoff1`, `handoff2`, `intake`, `staging`, `uat`, `production`,
+    /// `light` (the console adds `brief`, `prd` and `spec`).
     pub id: String,
-    /// The policy's letter: D, E, I, J, K, L (or "" for the plan review).
+    /// The policy's letter: D, E, I, J, K, L (M, A and N for those three).
     pub checklist: String,
     pub title: String,
     /// Which step of the flow it closes (1..=12).
@@ -318,12 +393,15 @@ pub struct Gate {
     /// File, relative to the workspace.
     pub file: String,
     pub items: Vec<GateItem>,
-    /// Roles the table asks for (`Product lead`, `Design lead`, …).
+    /// Who signs it under policy V1.5 (`signers`): the roles the flow asks.
     pub roles: Vec<String>,
-    /// `{role, name}` for the roles filled in.
+    /// `{role, name, date}` for every signature the record holds, in any
+    /// of its tables (an older record may name the signers of an older
+    /// policy version).
     pub signatures: Vec<Value>,
     pub date: String,
-    /// Every role signed (or, with no table, every item ticked).
+    /// One of its signature tables is complete (or, with no table, every
+    /// item is ticked).
     pub signed: bool,
     /// The record file exists.
     pub present: bool,
@@ -373,6 +451,9 @@ pub struct PlanSession {
 pub struct Plan {
     pub file: String,
     pub prd: String,
+    /// v3.8: the plan's Spec row (policy V1.5): the signed spec, or "none"
+    /// with the reason.
+    pub spec: String,
     pub branch: String,
     pub repos: Vec<String>,
     pub planned_by: String,
@@ -392,8 +473,13 @@ pub struct Feature {
     pub workspace: String,
     /// `app-notebooks/app/features/slug`.
     pub dir: String,
+    /// The policy's step number, 0..=12 (the spec draft, 1b, is 1).
     pub step: u8,
     pub step_label: String,
+    /// v3.8 (policy V1.5): the step as the policy writes it ("0", "1",
+    /// "1b", "2" … "12") and its place in `FLOW` (0..=13).
+    pub step_code: String,
+    pub step_index: u8,
     pub released: bool,
     pub gates: Vec<Gate>,
     pub plan: Option<Plan>,
@@ -409,6 +495,27 @@ pub struct Feature {
     /// `feature` (named after the feature), `app` (the app's own PRD),
     /// `picked` (chosen for the feature, v2.2).
     pub prd_source: String,
+    /// v3.8 (policy V1.5): the app owner the PRD's header names.
+    pub app_owner: String,
+    /// The app's App Brief, its newest version, signed from V1.0 on (step 0).
+    pub brief: String,
+    pub brief_signed: bool,
+    /// The part spec beside the PRD, its newest version: signed from V1.0
+    /// on; decided when its changelog names the decided version (or it is
+    /// marked so). Step 1b ends at the decided version.
+    pub spec: String,
+    pub spec_signed: bool,
+    pub spec_decided: bool,
+    /// The part has no spec, and why: `no page` (it adds or changes no
+    /// page: its PRD V1.0 is signed at the alignment review, and there is
+    /// no design to prove) or `before V1.5` (its PRD V1.0 was signed
+    /// earlier: it keeps its flow).
+    pub spec_none: String,
+    /// What the flow knows (flow.json): estimates in the PRD (step 2), the
+    /// alignment review held (step 3) and the design track it recorded.
+    pub estimates_done: bool,
+    pub aligned: bool,
+    pub design_track: String,
     /// v2.3: the design system the feature follows, from DESIGN_SYSTEM.md
     /// in its folder: `{name, repo, dir, reference, present, checked_out,
     /// glare}`. Glare, the policy's default, when there is no record.
@@ -480,29 +587,109 @@ fn checkboxes(lines: &[&str]) -> Vec<(usize, String, bool)> {
     out
 }
 
-/// The signature table in `lines`: header cells, the first data row's
-/// cells, and their line indexes. A table whose header names a `Date`.
-fn signature_table(lines: &[&str]) -> Option<(Vec<String>, Vec<String>, usize, usize)> {
-    for (i, l) in lines.iter().enumerate() {
-        let head = cells(l);
-        if head.is_empty() || !head.iter().any(|c| c.eq_ignore_ascii_case("date")) {
-            continue;
-        }
-        if i + 2 >= lines.len() + 1 || !is_separator(lines.get(i + 1).copied().unwrap_or("")) {
-            continue;
-        }
-        let row_i = i + 2;
-        let mut row = cells(lines.get(row_i).copied().unwrap_or(""));
-        // A row of another shape is not this table's.
-        if row.is_empty() || row.len() > head.len() {
-            row = vec![String::new(); head.len()];
-        }
-        while row.len() < head.len() {
-            row.push(String::new());
-        }
-        return Some((head, row, i, row_i));
+/// A role as a signature table names it: "Reviewer (Mustafa.M)" is the
+/// reviewer, "Role (policy V1.2 sign-off map)" the role column.
+fn role_base(h: &str) -> String {
+    let t = h.trim().trim_matches('*').trim();
+    t.split('(').next().unwrap_or(t).trim().to_string()
+}
+
+/// A column header a signature table may have: a role of the policy, or
+/// a "… by" column ("Checked by").
+fn signer_header(h: &str) -> bool {
+    let b = role_base(h).to_ascii_lowercase();
+    ROLES.iter().any(|r| r.eq_ignore_ascii_case(&b)) || b.ends_with(" by") || b == "session owner"
+}
+
+/// One signature table of a record. Two shapes: one column per signer and
+/// one row of names (`| Reviewer | Builder | Date |`), or one row per
+/// signer (`| Role | Name | Date |`).
+#[derive(Debug, Clone, Default)]
+struct SigTable {
+    /// Line of the header, of the last row.
+    head_i: usize,
+    end_i: usize,
+    head: Vec<String>,
+    vertical: bool,
+    /// One column per signer: the row of names, its line, and whether
+    /// that line exists (an empty template may have none).
+    row: Vec<String>,
+    row_i: usize,
+    row_present: bool,
+    /// One row per signer: `(line, cells)`.
+    rows: Vec<(usize, Vec<String>)>,
+}
+
+impl SigTable {
+    fn col(&self, name: &str) -> Option<usize> {
+        self.head.iter().position(|h| h.eq_ignore_ascii_case(name))
     }
-    None
+
+    /// `(role, name, date)` for each signer the table asks for.
+    fn entries(&self) -> Vec<(String, String, String)> {
+        let dc = self.col("date");
+        if self.vertical {
+            let nc = self.col("name").unwrap_or(1);
+            return self
+                .rows
+                .iter()
+                .map(|(_, c)| (role_base(c.first().map(String::as_str).unwrap_or("")), clean(c.get(nc).map(String::as_str).unwrap_or("")), dc.and_then(|d| c.get(d)).map(|d| clean(d)).unwrap_or_default()))
+                .filter(|(r, _, _)| !r.is_empty())
+                .collect();
+        }
+        let date = dc.map(|d| clean(&self.row[d])).unwrap_or_default();
+        self.head.iter().enumerate().filter(|(i, _)| Some(*i) != dc).map(|(i, h)| (role_base(h), clean(&self.row[i]), date.clone())).collect()
+    }
+
+    /// Every signer named, and dated where the checklist needs it.
+    fn complete(&self, dated: bool) -> bool {
+        let e = self.entries();
+        !e.is_empty()
+            && e.iter().all(|(_, n, d)| {
+                let l = n.to_ascii_lowercase();
+                !n.is_empty() && !is_placeholder(&l) && !l.contains("waived") && (!dated || !d.is_empty())
+            })
+    }
+
+    /// Nobody has signed it yet.
+    fn blank(&self) -> bool {
+        self.entries().iter().all(|(_, n, _)| n.is_empty() || is_placeholder(&n.to_ascii_lowercase()))
+    }
+}
+
+/// Every signature table in `lines`: a table with a `Date` column whose
+/// header names signers, or a `Role | Name | Date` table.
+fn signature_tables(lines: &[&str]) -> Vec<SigTable> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let head = cells(lines[i]);
+        let has_date = head.iter().any(|c| c.eq_ignore_ascii_case("date"));
+        if head.is_empty() || !has_date || !is_separator(lines.get(i + 1).copied().unwrap_or("")) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 2;
+        let mut body: Vec<(usize, Vec<String>)> = Vec::new();
+        while j < lines.len() && lines[j].trim_start().starts_with('|') {
+            body.push((j, cells(lines[j])));
+            j += 1;
+        }
+        let end_i = j.saturating_sub(1).max(i + 1);
+        let vertical = head[0].trim().to_ascii_lowercase().starts_with("role") && head.iter().any(|h| h.eq_ignore_ascii_case("name"));
+        if vertical {
+            out.push(SigTable { head_i: i, end_i, head, vertical, rows: body, ..SigTable::default() });
+        } else if head.iter().filter(|h| !h.eq_ignore_ascii_case("date")).all(|h| signer_header(h)) {
+            let first = body.first().filter(|(_, c)| !c.is_empty() && c.len() <= head.len());
+            let mut row = first.map(|(_, c)| c.clone()).unwrap_or_default();
+            while row.len() < head.len() {
+                row.push(String::new());
+            }
+            out.push(SigTable { head_i: i, end_i, row_i: i + 2, row_present: first.is_some(), head, row, ..SigTable::default() });
+        }
+        i = j.max(i + 2);
+    }
+    out
 }
 
 fn gate_from(lines: &[&str], id: &str, checklist: &str, title: &str, step: u8, file: &str, present: bool) -> Gate {
@@ -529,31 +716,35 @@ fn gate_from(lines: &[&str], id: &str, checklist: &str, title: &str, step: u8, f
             break;
         }
     }
-    if let Some((head, row, _, _)) = signature_table(lines) {
-        for (h, v) in head.iter().zip(row.iter()) {
-            if h.eq_ignore_ascii_case("date") {
-                gate.date = clean(v);
-            } else {
-                gate.roles.push(h.clone());
-                let name = clean(v);
-                let lower = name.to_ascii_lowercase();
-                if lower.contains("waived") {
-                    // "Not signed: UAT waived by the CEO": a waiver, not a signature.
-                    gate.waived = true;
-                    if gate.waived_note.is_empty() {
-                        gate.waived_note = name.clone();
-                    }
-                } else if !name.is_empty() && !is_placeholder(&lower) {
-                    gate.signatures.push(json!({"role": h, "name": name}));
+    // Who signs it is the policy's (V1.5); the record's tables say who did.
+    gate.roles = signers(id).iter().map(|r| r.to_string()).collect();
+    let tables = signature_tables(lines);
+    if tables.is_empty() {
+        gate.signed = present && !gate.items.is_empty() && gate.items.iter().all(|i| i.checked);
+        return gate;
+    }
+    for t in &tables {
+        for (role, name, date) in t.entries() {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("waived") {
+                // "Not signed: UAT waived by the CEO": a waiver, not a signature.
+                gate.waived = true;
+                if gate.waived_note.is_empty() {
+                    gate.waived_note = name.clone();
+                }
+            } else if !name.is_empty() && !is_placeholder(&lower) {
+                if gate.date.is_empty() {
+                    gate.date = date.clone();
+                }
+                if !gate.signatures.iter().any(|s| s.get("role").and_then(Value::as_str).map(|r| r.eq_ignore_ascii_case(&role)).unwrap_or(false)) {
+                    gate.signatures.push(json!({"role": role, "name": name, "date": date}));
                 }
             }
         }
-        // A sign-off of staging, UAT or production (Checklists I, J, K) is dated.
-        let dated = !matches!(checklist, "I" | "J" | "K") || !gate.date.is_empty();
-        gate.signed = !gate.roles.is_empty() && gate.signatures.len() == gate.roles.len() && dated;
-    } else {
-        gate.signed = present && !gate.items.is_empty() && gate.items.iter().all(|i| i.checked);
     }
+    // A sign-off of staging, UAT or production (Checklists I, J, K) is dated.
+    let dated = matches!(checklist, "I" | "J" | "K");
+    gate.signed = tables.iter().any(|t| t.complete(dated));
     gate
 }
 
@@ -602,12 +793,9 @@ fn handoff_gates(dir: &Path, rel: &str) -> Vec<Gate> {
             .unwrap_or_default()
     };
     let file = format!("{rel}/HANDOFF_CHECKLIST.md");
-    let mut part1 = gate_from(&find("part 1"), "handoff1", "D", "Design proven", 5, &file, present);
-    // Part 1 has no table of its own in the template: the part 2 table
-    // covers both, so part 1 counts as signed once its items are ticked.
-    if part1.roles.is_empty() {
-        part1.signed = present && !part1.items.is_empty() && part1.items.iter().all(|i| i.checked);
-    }
+    // Part 1 has no table of its own in the template: it counts as signed
+    // once its items are ticked (gate_from, with no table).
+    let part1 = gate_from(&find("part 1"), "handoff1", "D", "Design proven", 5, &file, present);
     vec![
         part1,
         gate_from(&find("part 2"), "handoff2", "D", "Handoff session", 6, &file, present),
@@ -762,7 +950,8 @@ pub fn parse_plan(ws: &Path, dir: &Path, rel: &str) -> Option<Plan> {
             let val = clean(&c[1]);
             match key.as_str() {
                 "prd" => plan.prd = val.split_whitespace().next().unwrap_or("").trim_matches('`').to_string(),
-                "branch" => plan.branch = val.split_whitespace().next().unwrap_or("").trim_matches('`').to_string(),
+                "spec" => plan.spec = val.clone(),
+                "branch" => plan.branch = val.split_whitespace().next().unwrap_or("").trim_end_matches([';', ',', '.', ':']).trim_matches('`').to_string(),
                 "code repositories" => {
                     let mut seen = HashSet::new();
                     let mut rest = c[1].as_str();
@@ -917,7 +1106,7 @@ fn mtime(path: &Path) -> u64 {
 /// The app's display name: its notebook's first heading (`# Contact
 /// Center`), else the slug.
 pub fn app_display(ws: &Path, app: &str) -> String {
-    let text = fs::read_to_string(ws.join("app-notebooks").join(app).join("CLAUDE.md")).unwrap_or_default();
+    let text = fs::read_to_string(notebook(ws, app).join("CLAUDE.md")).unwrap_or_default();
     text.lines()
         .find_map(|l| l.strip_prefix("# "))
         .map(|s| s.trim().to_string())
@@ -956,10 +1145,8 @@ pub fn prd_file(ws: &Path, app: &str, slug: &str, named: &str, pick: &str) -> Op
     None
 }
 
-/// A PRD is signed from V1.0 on, or at any version when its header says
-/// so (`| Status | Signed |`, Approved or Released): the CEO may sign a
-/// draft as it stands without renaming it (the Register then says
-/// "signed as V0.2").
+/// A PRD (or a spec, or a Brief) is signed from V1.0 on, or at any version
+/// when its header says so (`| Status | Signed |`, Approved or Released).
 pub fn prd_signed(path: &Path, major: u32) -> bool {
     if major >= 1 {
         return true;
@@ -974,11 +1161,119 @@ pub fn prd_signed(path: &Path, major: u32) -> bool {
     })
 }
 
+/// `(major, minor, patch rank)` of a versioned file name after `marker`
+/// (`_prd_v`, `_spec_v`, `_brief_v`), lowercased; None when it has none.
+pub(crate) fn doc_version(name: &str, marker: &str) -> Option<(u32, u32, u32)> {
+    let ver = name.rsplit(marker).next()?.trim_end_matches(".md");
+    if !name.contains(marker) || !ver.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut it = ver.split('.');
+    let major: u32 = it.next().and_then(|s| s.parse().ok())?;
+    let minor: u32 = it.next().and_then(|s| s.split('_').next()).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch: u32 = it.next().and_then(|s| s.split('_').next()).and_then(|s| s.parse().ok()).map(|p: u32| if ver.contains('_') { p * 2 } else { p * 2 + 1 }).unwrap_or(1);
+    // A working copy (`…_V1.0_draft.md`) ranks below the file itself.
+    let patch = if ver.contains('_') { patch.saturating_sub(1) } else { patch };
+    Some((major, minor, patch))
+}
+
+/// The newest `…{marker}{version}.md` in `dir` (not below it) whose
+/// lowercased name starts with `prefix`: `(path, major)`.
+fn newest_in(dir: &Path, prefix: &str, marker: &str) -> Option<(PathBuf, u32)> {
+    let rd = fs::read_dir(dir).ok()?;
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.ends_with(".md") || !name.starts_with(prefix) || name.contains("_draft") {
+            continue;
+        }
+        let Some(v) = doc_version(&name, marker) else { continue };
+        if best.as_ref().map(|(b, _)| v > *b).unwrap_or(true) {
+            best = Some((v, e.path()));
+        }
+    }
+    best.map(|((major, _, _), p)| (p, major))
+}
+
+/// v3.8: the app's App Brief (policy V1.5 section 5.0): the newest
+/// `{App}_Brief_V….md` in the `Brief/` folder beside the PRD's `PRD/`
+/// folder, else one named after the app anywhere under torch-product.
+pub fn brief_file(ws: &Path, app: &str, prd: Option<&Path>) -> Option<(PathBuf, u32)> {
+    if let Some(dir) = prd.and_then(|p| p.parent()).and_then(|d| d.parent()).map(|d| d.join("Brief")) {
+        if let Some(found) = newest_in(&dir, "", "_brief_v") {
+            return Some(found);
+        }
+    }
+    let app_l = app_display(ws, app).to_ascii_lowercase().replace(' ', "_").replace('&', "and");
+    let needle = format!("{app_l}_brief_v");
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
+    walk_prds(&product_dir(ws), 0, &mut |path| {
+        let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !name.starts_with(&needle) || name.contains("_draft") || path.components().any(|c| c.as_os_str() == "Working") {
+            return;
+        }
+        if let Some(v) = doc_version(&name, "_brief_v") {
+            if best.as_ref().map(|(b, _)| v > *b).unwrap_or(true) {
+                best = Some((v, path.to_path_buf()));
+            }
+        }
+    });
+    best.map(|((major, _, _), p)| (p, major))
+}
+
+/// v3.8: the part spec beside a PRD (policy V1.5 section 5.6): the newest
+/// `{App}_{Part}_SPEC_V….md` in the PRD's own folder, the same family as
+/// the PRD (the file name before `_PRD_V`).
+pub fn spec_file(prd: &Path) -> Option<(PathBuf, u32)> {
+    let name = prd.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let stem = &name[..name.find("_prd_v")?];
+    newest_in(prd.parent()?, &format!("{stem}_spec_v"), "_spec_v")
+}
+
+/// The spec's changelog names its decided version (policy V1.5 5.6: the
+/// one estimates, the alignment review and design start from).
+fn spec_says_decided(path: &Path) -> bool {
+    read_lines(path).map(|t| t.lines().any(|l| l.trim_start().starts_with('|') && l.to_ascii_lowercase().contains("decided version"))).unwrap_or(false)
+}
+
+/// What a PRD says that the flow reads: its app owner (header), that its
+/// part adds or changes no page (so it has no spec), and the design track
+/// the alignment review recorded.
+fn prd_facts(path: &Path) -> (String, bool, String) {
+    let text = read_lines(path).unwrap_or_default();
+    let mut owner = String::new();
+    for l in text.lines().take(40) {
+        let c = cells(l);
+        if c.len() >= 2 && c[0].trim().trim_matches('*').eq_ignore_ascii_case("app owner") {
+            owner = clean(&c[1]);
+            break;
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    let no_page = ["adds or changes no page", "adds no page and changes no page", "has no part spec", "no spec (policy v1.5"].iter().any(|p| lower.contains(p));
+    let mut track = String::new();
+    for l in text.lines() {
+        let ll = l.to_ascii_lowercase();
+        if !ll.contains("design track") {
+            continue;
+        }
+        if ll.contains("with figma") {
+            track = "Claude Design with Figma".to_string();
+            break;
+        }
+        if ll.contains("claude design only") {
+            track = "Claude Design only".to_string();
+            break;
+        }
+    }
+    (owner, no_page, track)
+}
+
 /// Every `…_PRD_V….md` under torch-product: `(path, lowercased name,
 /// major, minor, patch rank)`, newest first.
 fn all_prds(ws: &Path) -> Vec<(PathBuf, String, u32, u32, u32)> {
     let mut all: Vec<(PathBuf, String, u32, u32, u32)> = Vec::new();
-    walk_prds(&ws.join("torch-product"), 0, &mut |path| {
+    walk_prds(&product_dir(ws), 0, &mut |path| {
         let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if !name.contains("_prd_v") {
             return;
@@ -1335,7 +1630,7 @@ fn read_features(ws: &Path) -> Vec<Feature> {
     let repos_by_app = app_repos(ws);
     let mut out = Vec::new();
     for app in apps(ws) {
-        let features_dir = ws.join("app-notebooks").join(&app).join("features");
+        let features_dir = notebook(ws, &app).join("features");
         let Ok(rd) = fs::read_dir(&features_dir) else { continue };
         let mut slugs: Vec<String> = rd
             .flatten()
@@ -1346,7 +1641,7 @@ fn read_features(ws: &Path) -> Vec<Feature> {
         slugs.sort();
         for slug in slugs {
             let dir = features_dir.join(&slug);
-            let rel = format!("app-notebooks/{app}/features/{slug}");
+            let rel = format!("{}features/{slug}", notebook_rel(ws, &app));
             let light = dir.join("LIGHT_PATH.md").is_file() && !dir.join("SESSION_PLAN.md").is_file();
             let plan = parse_plan(ws, &dir, &rel);
             let branch = plan
@@ -1389,32 +1684,46 @@ fn read_features(ws: &Path) -> Vec<Feature> {
                 .unwrap_or(0);
             let named = plan.as_ref().map(|p| p.prd.clone()).unwrap_or_default();
             let pick = crate::flow::picked_prd(ws, &format!("{app}/{slug}"));
-            let (prd, prd_signed, prd_source) = match prd_file(ws, &app, &slug, &named, &pick) {
-                Some((path, major, _, source)) => (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), prd_signed(&path, major), source.to_string()),
+            let prd_path = prd_file(ws, &app, &slug, &named, &pick);
+            let (prd, prd_signed, prd_source) = match &prd_path {
+                Some((path, major, _, source)) => (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), prd_signed(path, *major), source.to_string()),
                 None => (String::new(), false, String::new()),
             };
+            // v3.8 (policy V1.5): the app's Brief, the part's spec, what the PRD says.
+            fn fname(p: &Path) -> String {
+                p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            }
+            let (brief, brief_signed) = match brief_file(ws, &app, prd_path.as_ref().map(|(p, _, _, _)| p.as_path())) {
+                Some((p, major)) => (fname(&p), self::prd_signed(&p, major)),
+                None => (String::new(), false),
+            };
+            let spec_path = prd_path.as_ref().and_then(|(p, _, _, _)| spec_file(p));
+            let (spec, spec_signed) = match &spec_path {
+                Some((p, major)) => (fname(p), self::prd_signed(p, *major)),
+                None => (String::new(), false),
+            };
+            let (app_owner, prd_no_page, prd_track) = prd_path.as_ref().map(|(p, _, _, _)| prd_facts(p)).unwrap_or_default();
+            let st = crate::flow::get(ws, &format!("{app}/{slug}"));
+            let spec_decided = spec_signed || st.spec_decided || spec_path.as_ref().map(|(p, _)| spec_says_decided(p)).unwrap_or(false);
+            let plan_no_spec = plan.as_ref().map(|p| p.spec.to_ascii_lowercase().starts_with("none")).unwrap_or(false);
+            let spec_none = if spec_path.is_some() {
+                String::new()
+            } else if prd_no_page || st.no_page {
+                "no page".to_string()
+            } else if prd_signed || plan_no_spec {
+                // Signed before V1.5 without a spec: it keeps its flow.
+                "before V1.5".to_string()
+            } else {
+                String::new()
+            };
+            let design_track = if st.design_track.is_empty() { prd_track } else { st.design_track.clone() };
             let mut gates = Vec::new();
             if light {
                 gates.push(light_gate(&dir, &rel));
             } else {
+                // Policy V1.2 took the tech lead's review of the plan away: a
+                // committed SESSION_PLAN.md ends step 8.
                 gates.extend(handoff_gates(&dir, &rel));
-                let reviewed = plan.as_ref().map(|p| !p.reviewed_by.is_empty()).unwrap_or(false);
-                gates.push(Gate {
-                    id: "plan".to_string(),
-                    checklist: String::new(),
-                    title: "Session plan reviewed".to_string(),
-                    step: 8,
-                    file: format!("{rel}/SESSION_PLAN.md"),
-                    roles: vec!["Tech lead".to_string()],
-                    signatures: if reviewed {
-                        vec![json!({"role": "Tech lead", "name": plan.as_ref().map(|p| p.reviewed_by.clone()).unwrap_or_default()})]
-                    } else {
-                        Vec::new()
-                    },
-                    signed: reviewed,
-                    present: plan.is_some(),
-                    ..Gate::default()
-                });
                 gates.extend(release_gates(&dir, &rel));
             }
             let mut diff = (0, 0, 0);
@@ -1478,6 +1787,16 @@ fn read_features(ws: &Path) -> Vec<Feature> {
                 prd,
                 prd_signed,
                 prd_source,
+                app_owner,
+                brief,
+                brief_signed,
+                spec,
+                spec_signed,
+                spec_decided,
+                spec_none,
+                estimates_done: st.estimates_done,
+                aligned: st.aligned_at > 0 || !design_track.is_empty(),
+                design_track,
                 design,
                 warnings,
                 diff_files: diff.0,
@@ -1493,7 +1812,8 @@ fn read_features(ws: &Path) -> Vec<Feature> {
     out
 }
 
-/// Where the feature stands: the first gate not passed (policy section 4).
+/// Where the feature stands: the first step of policy V1.5 not passed
+/// (section 4), with step 0 (the Brief) and step 1b (the spec) in the order.
 fn compute_step(f: &mut Feature) {
     // v3.5: a waived gate is passed as a signed one is (UAT waived by the CEO).
     let gate = |id: &str| f.gates.iter().find(|g| g.id == id).map(|g| g.signed || g.waived).unwrap_or(false);
@@ -1505,6 +1825,8 @@ fn compute_step(f: &mut Feature) {
         f.released = signed && first_open >= items.len();
         f.step = (first_open.min(labels.len() - 1) + 1) as u8;
         f.step_label = if f.released { "Released".to_string() } else { labels[first_open.min(labels.len() - 1)].to_string() };
+        f.step_code = f.step.to_string();
+        f.step_index = f.step;
         if let Some(p) = &f.plan {
             f.sessions_total = p.sessions.len() as u32;
         }
@@ -1520,33 +1842,35 @@ fn compute_step(f: &mut Feature) {
     // A feature with a session plan is at the build: the plan is what the
     // steps before it lead to, so none of them holds a feature that has one.
     let planned = total > 0;
-    let checks: [(u8, bool); 11] = [
+    // A part with no page has no spec and no design to prove: its PRD V1.0
+    // is signed at the alignment review (policy V1.5 5.6).
+    let pageless = f.spec_none == "no page";
+    // PRD V1.0 and spec V1.0, signed in the same session (step 5).
+    let signed_v1 = f.prd_signed && (f.spec_signed || !f.spec_none.is_empty());
+    // (place in FLOW, passed)
+    let checks: [(usize, bool); 14] = [
+        (0, planned || f.prd_signed || f.brief_signed),
         (1, planned || !f.prd.is_empty()),
-        (3, planned || f.prd_signed),
-        (4, planned || !f.handoff_files.is_empty()),
-        (5, planned || gate("handoff1")),
-        (6, planned || gate("handoff2")),
-        (7, planned || gate("intake")),
-        (8, planned || gate("plan")),
-        (9, total > 0 && merged == total),
-        (10, gate("staging")),
-        (11, gate("uat")),
-        (12, gate("production")),
+        (2, planned || !f.spec_none.is_empty() || f.spec_decided),
+        (3, planned || f.prd_signed || f.estimates_done),
+        (4, planned || f.prd_signed || (f.aligned && !pageless)),
+        (5, planned || pageless || !f.handoff_files.is_empty()),
+        (6, planned || (pageless && f.prd_signed) || (gate("handoff1") && signed_v1)),
+        (7, planned || gate("handoff2")),
+        (8, planned || gate("intake")),
+        (9, planned),
+        (10, total > 0 && merged == total),
+        (11, gate("staging")),
+        (12, gate("uat")),
+        (13, gate("production")),
     ];
-    let mut step = 1u8;
-    let mut all = true;
-    for (s, ok) in checks {
-        if ok {
-            step = s + 1;
-        } else {
-            all = false;
-            step = s;
-            break;
-        }
-    }
-    f.released = all;
-    f.step = step.min(12);
-    f.step_label = if f.released { "Released".to_string() } else { STEPS[(f.step - 1) as usize].to_string() };
+    let open = checks.iter().find(|(_, ok)| !ok).map(|(i, _)| *i);
+    f.released = open.is_none();
+    let i = open.unwrap_or(FLOW.len() - 1);
+    f.step_index = i as u8;
+    f.step_code = FLOW[i].0.to_string();
+    f.step = FLOW[i].2;
+    f.step_label = if f.released { "Released".to_string() } else { FLOW[i].1.to_string() };
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,7 +1921,7 @@ pub fn match_session(cwd: &str, branch: &str, first_prompt: &str) -> (String, u3
     let Some(ws) = workspace_for(cwd) else { return (String::new(), 0) };
     remember_workspace(&ws);
     let Some((app, mut slug, _)) = parse_branch(&ws, branch) else { return (String::new(), 0) };
-    let features = ws.join("app-notebooks").join(&app).join("features");
+    let features = notebook(&ws, &app).join("features");
     // v2.8: a build session works in its own worktree on `<feature branch>-s<n>`,
     // and its review on that same branch in `…-S<n>-review`.
     let mut from_branch = 0u32;
@@ -1720,6 +2044,8 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
         compute_step(&mut copy);
         f.step = copy.step;
         f.step_label = copy.step_label;
+        f.step_code = copy.step_code;
+        f.step_index = copy.step_index;
         f.released = copy.released;
     }
 }
@@ -1873,6 +2199,98 @@ pub fn commit_files(ws: &Path, branch: &str, files: &[String], message: &str) ->
     Ok(hash)
 }
 
+/// Writes `name` for `role` into the signature tables of `lines[a..b]`:
+/// into the table that names the role; else an unsigned table of an older
+/// policy version becomes the V1.5 one (`signers`); else a `Role | Name |
+/// Date` table with the V1.5 signers goes under the others, carrying over
+/// who already signed there.
+fn put_signature(lines: &mut Vec<String>, a: usize, b: usize, gate_id: &str, role: &str, name: &str, date: &str) -> Result<(), String> {
+    let base = role_base(role);
+    if base.is_empty() {
+        return Err("Which role signs? The policy's signers here: ".to_string() + &signers(gate_id).join(", "));
+    }
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let tables = signature_tables(&refs[a..b]);
+    for t in &tables {
+        if t.vertical {
+            let nc = t.col("name").unwrap_or(1);
+            if let Some((li, c)) = t.rows.iter().find(|(_, c)| role_base(c.first().map(String::as_str).unwrap_or("")).eq_ignore_ascii_case(&base)) {
+                let mut c = c.clone();
+                while c.len() < t.head.len() {
+                    c.push(String::new());
+                }
+                c[nc] = name.to_string();
+                if let Some(d) = t.col("date") {
+                    if clean(&c[d]).is_empty() {
+                        c[d] = date.to_string();
+                    }
+                }
+                lines[a + li] = format!("| {} |", c.join(" | "));
+                return Ok(());
+            }
+        } else if let Some(col) = t.head.iter().position(|h| role_base(h).eq_ignore_ascii_case(&base)) {
+            let mut row = t.row.clone();
+            row[col] = name.to_string();
+            if let Some(d) = t.col("date") {
+                if clean(&row[d]).is_empty() {
+                    row[d] = date.to_string();
+                }
+            }
+            let line = format!("| {} |", row.join(" | "));
+            if t.row_present {
+                lines[a + t.row_i] = line;
+            } else {
+                lines.insert(a + t.row_i, line);
+            }
+            return Ok(());
+        }
+    }
+    let mut who: Vec<String> = signers(gate_id).iter().map(|r| r.to_string()).collect();
+    if !who.iter().any(|r| r.eq_ignore_ascii_case(&base)) {
+        who.push(base.clone());
+    }
+    if let Some(t) = tables.iter().find(|t| !t.vertical && t.blank()) {
+        let mut row: Vec<String> = who.iter().map(|r| if r.eq_ignore_ascii_case(&base) { name.to_string() } else { String::new() }).collect();
+        row.push(date.to_string());
+        let row_line = format!("| {} |", row.join(" | "));
+        lines[a + t.head_i] = format!("| {} | Date |", who.join(" | "));
+        lines[a + t.head_i + 1] = format!("|{}", "---|".repeat(who.len() + 1));
+        if t.row_present {
+            lines[a + t.row_i] = row_line;
+        } else {
+            lines.insert(a + t.row_i, row_line);
+        }
+        return Ok(());
+    }
+    let signed: Vec<(String, String, String)> = tables.iter().flat_map(|t| t.entries()).filter(|(_, n, _)| !n.is_empty() && !is_placeholder(&n.to_ascii_lowercase())).collect();
+    let mut block = vec![String::new(), "| Role | Name | Date |".to_string(), "|---|---|---|".to_string()];
+    for r in &who {
+        let (n, d) = if r.eq_ignore_ascii_case(&base) {
+            (name.to_string(), date.to_string())
+        } else {
+            signed.iter().find(|(x, _, _)| x.eq_ignore_ascii_case(r)).map(|(_, n, d)| (n.clone(), d.clone())).unwrap_or_default()
+        };
+        block.push(format!("| {r} | {n} | {d} |"));
+    }
+    let at = match tables.last() {
+        Some(t) => a + t.end_i + 1,
+        None => {
+            let mut e = b.min(lines.len());
+            while e > a && lines[e - 1].trim().is_empty() {
+                e -= 1;
+            }
+            e
+        }
+    };
+    if at < lines.len() && !lines[at].trim().is_empty() {
+        block.push(String::new());
+    }
+    for (k, l) in block.into_iter().enumerate() {
+        lines.insert(at + k, l);
+    }
+    Ok(())
+}
+
 /// Signs a gate: ticks the items the signer confirmed (`checks`, by index)
 /// and writes the name and today's date into the signature table. The
 /// file is committed when the workspace is on the feature branch.
@@ -1890,53 +2308,24 @@ pub fn sign(ws: &Path, key: &str, gate_id: &str, role: &str, name: &str, checks:
     let (a, b) = gate_range(&refs, gate_id);
     let date = today();
     let mut ticked: Vec<usize> = Vec::new();
-    if gate_id == "plan" {
-        let mut done = false;
-        for l in lines.iter_mut() {
-            let c = cells(l);
-            if c.len() >= 2 && c[0].eq_ignore_ascii_case("reviewed by tech lead") {
-                *l = format!("| Reviewed by tech lead | {name}, {date} |");
-                done = true;
-                break;
+    // Tick the confirmed items (never untick), remembering which.
+    let boxes = checkboxes(&refs[a..b]);
+    for (i, (line, _, checked)) in boxes.iter().enumerate() {
+        if checks.get(i).copied().unwrap_or(false) && !checked {
+            let l = &mut lines[a + line];
+            if let Some(pos) = l.find("- [ ]") {
+                l.replace_range(pos..pos + 5, "- [x]");
+                ticked.push(i);
             }
         }
-        if !done {
-            return Err("The plan has no 'Reviewed by tech lead' row".to_string());
-        }
-    } else {
-        // Tick the confirmed items (never untick), remembering which.
-        let boxes = checkboxes(&refs[a..b]);
-        for (i, (line, _, checked)) in boxes.iter().enumerate() {
-            if checks.get(i).copied().unwrap_or(false) && !checked {
-                let l = &mut lines[a + line];
-                if let Some(pos) = l.find("- [ ]") {
-                    l.replace_range(pos..pos + 5, "- [x]");
-                    ticked.push(i);
-                }
-            }
-        }
+    }
+    // Design proven (D part 1) and the intake (E) may have no table: their ticks are the record.
+    let has_table = {
         let refs2: Vec<&str> = lines.iter().map(String::as_str).collect();
-        if let Some((head, mut row, _, row_i)) = signature_table(&refs2[a..b]) {
-            let col = head
-                .iter()
-                .position(|h| h.eq_ignore_ascii_case(role))
-                .ok_or_else(|| format!("This record has no '{role}' column (it asks for: {})", head.iter().filter(|h| !h.eq_ignore_ascii_case("date")).cloned().collect::<Vec<_>>().join(", ")))?;
-            row[col] = name.to_string();
-            if let Some(dc) = head.iter().position(|h| h.eq_ignore_ascii_case("date")) {
-                if clean(&row[dc]).is_empty() {
-                    row[dc] = date.clone();
-                }
-            }
-            let new_line = format!("| {} |", row.join(" | "));
-            let target = a + row_i;
-            if target < lines.len() && cells(&lines[target]).len() == head.len() {
-                lines[target] = new_line;
-            } else {
-                lines.insert(target, new_line);
-            }
-        } else if gate_id != "intake" && gate_id != "handoff1" {
-            return Err("No signature table under this checklist".to_string());
-        }
+        !signature_tables(&refs2[a..b]).is_empty()
+    };
+    if has_table || !matches!(gate_id, "intake" | "handoff1") {
+        put_signature(&mut lines, a, b, gate_id, role, name, &date)?;
     }
     let mut out = lines.join("\n");
     out.push('\n');
@@ -1968,46 +2357,59 @@ pub fn unsign(ws: &Path, key: &str, gate_id: &str, role: &str, untick: &[usize])
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let (a, b) = gate_range(&refs, gate_id);
     let mut changed = false;
-    if gate_id == "plan" {
-        for l in lines.iter_mut() {
-            let c = cells(l);
-            if c.len() >= 2 && c[0].eq_ignore_ascii_case("reviewed by tech lead") && !clean(&c[1]).is_empty() {
-                *l = "| Reviewed by tech lead | {name}, {date} |".to_string();
+    let boxes = checkboxes(&refs[a..b]);
+    let tables = signature_tables(&refs[a..b]);
+    let all_items = untick.is_empty() && tables.is_empty();
+    for (i, (line, _, checked)) in boxes.iter().enumerate() {
+        if *checked && (all_items || untick.contains(&i)) {
+            let l = &mut lines[a + line];
+            if let Some(pos) = l.find("- [x]").or_else(|| l.find("- [X]")) {
+                l.replace_range(pos..pos + 5, "- [ ]");
                 changed = true;
             }
         }
-    } else {
-        let boxes = checkboxes(&refs[a..b]);
-        let table = signature_table(&refs[a..b]);
-        let all_items = untick.is_empty() && table.is_none();
-        for (i, (line, _, checked)) in boxes.iter().enumerate() {
-            if *checked && (all_items || untick.contains(&i)) {
-                let l = &mut lines[a + line];
-                if let Some(pos) = l.find("- [x]").or_else(|| l.find("- [X]")) {
-                    l.replace_range(pos..pos + 5, "- [ ]");
-                    changed = true;
+    }
+    if !role.is_empty() && !tables.is_empty() {
+        let base = role_base(role);
+        let mut found = false;
+        for t in &tables {
+            if t.vertical {
+                let nc = t.col("name").unwrap_or(1);
+                for (li, c) in t.rows.iter().filter(|(_, c)| role_base(c.first().map(String::as_str).unwrap_or("")).eq_ignore_ascii_case(&base)) {
+                    found = true;
+                    let mut c = c.clone();
+                    while c.len() < t.head.len() {
+                        c.push(String::new());
+                    }
+                    if !clean(&c[nc]).is_empty() {
+                        c[nc] = String::new();
+                        if let Some(d) = t.col("date") {
+                            c[d] = String::new();
+                        }
+                        lines[a + li] = format!("| {} |", c.join(" | "));
+                        changed = true;
+                    }
                 }
-            }
-        }
-        if let Some((head, mut row, _, row_i)) = table {
-            if let Some(col) = head.iter().position(|h| h.eq_ignore_ascii_case(role)) {
+            } else if let Some(col) = t.head.iter().position(|h| role_base(h).eq_ignore_ascii_case(&base)) {
+                found = true;
+                let mut row = t.row.clone();
                 if !clean(&row[col]).is_empty() {
                     row[col] = String::new();
                     changed = true;
                 }
-                let anyone = head.iter().zip(row.iter()).any(|(h, v)| !h.eq_ignore_ascii_case("date") && !clean(v).is_empty());
+                let anyone = t.head.iter().zip(row.iter()).any(|(h, v)| !h.eq_ignore_ascii_case("date") && !clean(v).is_empty());
                 if !anyone {
-                    if let Some(dc) = head.iter().position(|h| h.eq_ignore_ascii_case("date")) {
-                        row[dc] = String::new();
+                    if let Some(d) = t.col("date") {
+                        row[d] = String::new();
                     }
                 }
-                let target = a + row_i;
-                if target < lines.len() {
-                    lines[target] = format!("| {} |", row.join(" | "));
+                if t.row_present {
+                    lines[a + t.row_i] = format!("| {} |", row.join(" | "));
                 }
-            } else if !role.is_empty() {
-                return Err(format!("This record has no '{role}' column"));
             }
+        }
+        if !found {
+            return Err(format!("This record has no '{role}' signature"));
         }
     }
     if !changed {

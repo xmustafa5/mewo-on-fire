@@ -223,6 +223,25 @@ pub fn spawn_visible(folder: &str, prompt: &str, model: Option<&str>, tag: &str,
     Err(format!("No window opened on {HERE} for the session"))
 }
 
+/// A new session in a Mewo Session window, in `folder` (the home folder
+/// when empty), with `prompt` as its first message: what the console's
+/// New session, a flow step, the design notes and the phone open. Mewo
+/// never hands a session to Claude Desktop.
+pub fn open_window(folder: &str, prompt: &str, title: &str) -> Result<u32, String> {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return Err("The first message is empty".to_string());
+    }
+    let folder = match folder.trim() {
+        "" => std::env::var("HOME").unwrap_or_else(|_| "/".to_string()),
+        f => f.to_string(),
+    };
+    let title = if title.trim().is_empty() { "New session" } else { title.trim() };
+    let tag: String = title.chars().take(40).collect();
+    eprintln!("mewo: new session in a Mewo session window ({} chars, in {folder})", prompt.chars().count());
+    spawn_visible(&folder, prompt, None, &tag, serde_json::json!({ "title": title }))
+}
+
 /// The Mewo Session window, when this computer can show it (Linux with
 /// GTK 3 for Python and WebKitGTK for the chat or VTE for the terminal),
 /// started so a restart of the daemon leaves it open. A chat starts its

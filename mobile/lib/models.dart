@@ -862,23 +862,26 @@ class PrList {
 
 // ---- v1.7: the TORCH Agentic Development Policy ----
 
-/// Checklist F (session self-check), as the pull request template lists it.
+/// Checklist F (session self-check), as policy V1.5 lists it.
 const List<String> kSelfCheck = <String>[
   'I read the whole diff, and I can explain every line.',
   'The session\'s "done when" checks pass.',
   'Tests exist for the new behaviour and they test behaviour, not just that the code runs.',
   'The change stays inside the session\'s goal.',
-  'Glare components and variables are used. No hardcoded design values.',
+  'The feature\'s design system\'s components and variables are used (Glare, or the one in DESIGN_SYSTEM.md). No hardcoded design values.',
   'The rule files listed in the session plan were followed.',
   'No secrets, keys or personal data in the code or the commit.',
   'Lint, type check and the full test suite pass locally.',
+  'I merge this pull request myself; nobody else reads it.',
 ];
 
-/// Checklists G and H (reviewer).
+/// The builder's own check before merging: the pull request template's
+/// "Before merging" list, once Checklists G and H. Policy V1.2 removed
+/// the second reader; the signs of slop of section 8.5 are the list.
 const List<String> kReviewCheck = <String>[
   'Does what the session goal says; the PRD items it touches are met.',
   'Follows the architecture and patterns already in the repository.',
-  'Reuses Glare, platform services and existing modules instead of copying them.',
+  'Reuses the design system, platform services and existing modules instead of copying them.',
   'Errors are handled properly and not hidden.',
   'Permissions and data access are checked on the server where they need to be.',
   'The tests would fail if the feature broke. No tests edited only so they pass.',
@@ -1090,9 +1093,15 @@ class TorchPlan {
 
 /// What the flow does next for a feature (v1.8).
 class FlowAction {
-  const FlowAction({required this.kind, required this.step, required this.title, required this.detail, required this.gate, required this.roles, required this.session, required this.auto});
+  const FlowAction({required this.kind, required this.step, required this.title, required this.detail, required this.gate, required this.roles, required this.session, required this.auto, this.code = ''});
   final String kind;
   final int step;
+
+  /// v3.8 (policy V1.5): the step's code: "0" the App Brief, "1b" the
+  /// spec, else the step's number. `mark` actions name what is marked in
+  /// [gate]: `spec_decided` or `aligned`.
+  final String code;
+  String get stepCode => code.isNotEmpty ? code : '$step';
   final String title;
   final String detail;
   final String gate;
@@ -1109,6 +1118,7 @@ class FlowAction {
         roles: _asStringList(j['roles']),
         session: _asInt(j['session']),
         auto: j['auto'] == true,
+        code: _asString(j['code']),
       );
 
   static const empty = FlowAction(kind: '', step: 0, title: '', detail: '', gate: '', roles: <String>[], session: 0, auto: false);
@@ -1279,7 +1289,8 @@ class PlaneTask {
   factory PlaneTask.fromJson(Map<String, dynamic> j) => PlaneTask(id: _asString(j['id']), name: _asString(j['name']), done: j['done'] == true, url: _asString(j['url']), sequenceId: _asInt(j['sequence_id']));
 }
 
-/// A feature of a TORCH workspace and where it stands in the twelve steps.
+/// A feature of a TORCH workspace and where it stands in the steps of
+/// policy V1.5 (step 0, 1, 1b, then 2 to 12).
 class TorchFeature {
   const TorchFeature({
     required this.key,
@@ -1307,9 +1318,66 @@ class TorchFeature {
     this.flow = FlowInfo.empty,
     this.planeParentUrl = '',
     this.planeItems = const <String, PlaneItem>{},
+    this.stepCode = '',
+    this.appOwner = '',
+    this.brief = '',
+    this.briefSigned = false,
+    this.spec = '',
+    this.specSigned = false,
+    this.specDecided = false,
+    this.specNone = '',
+    this.designTrack = '',
   });
 
   final FlowInfo flow;
+
+  /// v3.8 (policy V1.5): the step's code ("0", "1", "1b", "2" … "12"); an
+  /// older daemon sends only [step].
+  final String stepCode;
+
+  /// The app owner the PRD names; they sign PRD V1.0 and spec V1.0.
+  final String appOwner;
+
+  /// The app's Brief (step 0, signed by the product lead).
+  final String brief;
+  final bool briefSigned;
+
+  /// The part spec beside the PRD (step 1b), its decided version, or why
+  /// there is none: `no page`, or `before V1.5`.
+  final String spec;
+  final bool specSigned;
+  final bool specDecided;
+  final String specNone;
+
+  /// The design track the alignment review recorded.
+  final String designTrack;
+
+  /// The place in [flowSteps].
+  int get flowIndex {
+    final code = stepCode.isNotEmpty ? stepCode : '$step';
+    final i = flowSteps.indexWhere((s) => s.$1 == code);
+    return i < 0 ? 1 : i;
+  }
+
+  String get stepName => stepCode.isNotEmpty ? stepCode : '$step';
+
+  /// The whole flow of policy V1.5: (code, label).
+  static const List<(String, String)> flowSteps = <(String, String)>[
+    ('0', 'App Brief'),
+    ('1', 'PRD draft'),
+    ('1b', 'Spec draft'),
+    ('2', 'Estimates'),
+    ('3', 'Alignment review'),
+    ('4', 'Design process'),
+    ('5', 'Design proven · V1.0'),
+    ('6', 'Handoff session'),
+    ('7', 'Handoff intake'),
+    ('8', 'Session planning'),
+    ('9', 'Build sessions'),
+    ('10', 'Staging'),
+    ('11', 'UAT'),
+    ('12', 'Production'),
+  ];
   final String planeParentUrl;
 
   /// Where the PRD came from: `plan`, `feature`, `app`, or `picked` (v2.2).
@@ -1321,12 +1389,13 @@ class TorchFeature {
   /// `gate:<id>`, `prd`, `estimates`, `session:<n>` → the Plane item.
   final Map<String, PlaneItem> planeItems;
 
+  /// The twelve numbered steps (policy V1.5 section 4).
   static const List<String> steps = <String>[
     'PRD draft',
     'Estimates',
-    'Alignment and sign-off',
+    'Alignment review',
     'Design process',
-    'Prototype and test',
+    'Prototype, test and sign-off',
     'Handoff session',
     'Handoff intake',
     'Session planning',
@@ -1389,6 +1458,15 @@ class TorchFeature {
         sessionsTotal: _asInt(j['sessions_total']),
         flow: j['flow'] is Map ? FlowInfo.fromJson(Map<String, dynamic>.from(j['flow'] as Map)) : FlowInfo.empty,
         planeParentUrl: j['plane'] is Map ? _asString((j['plane'] as Map)['parent_url']) : '',
+        stepCode: _asString(j['step_code']),
+        appOwner: _asString(j['app_owner']),
+        brief: _asString(j['brief']),
+        briefSigned: j['brief_signed'] == true,
+        spec: _asString(j['spec']),
+        specSigned: j['spec_signed'] == true,
+        specDecided: j['spec_decided'] == true,
+        specNone: _asString(j['spec_none']),
+        designTrack: _asString(j['design_track']),
         planeItems: {
           if (j['plane'] is Map && (j['plane'] as Map)['items'] is Map)
             for (final e in ((j['plane'] as Map)['items'] as Map).entries)

@@ -466,6 +466,12 @@ main {
 #plist .f { position: relative; margin-bottom: 8px; padding: 12px 14px; border: .5px solid var(--sep); border-radius: var(--r-card); background: var(--bg-raised); cursor: pointer; }
 #plist .f:hover { border-color: var(--sep-2); }
 #plist .f.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+#plist .f.done:not(.on) { opacity: .62; }
+#plist .f.done:hover { opacity: 1; }
+#plist .pfilter { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+#plist .pfilter .seg button { letter-spacing: .02em; }
+#plist .pfilter .seg .n { margin-left: 3px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+#plist .pfilter .c { font: 600 10px/1.4 var(--sans); letter-spacing: .02em; color: var(--text-3); }
 #plist .f .t { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
 #plist .f .m { margin-top: 3px; font: 500 10.5px/1.4 var(--sans); letter-spacing: .02em; color: var(--text-2); }
 .badge { padding: 2px 7px; border-radius: 999px; background: var(--fill); color: var(--ready); font: 600 10px/1.2 var(--sans); letter-spacing: .02em; white-space: nowrap; }
@@ -478,6 +484,12 @@ main {
 #plist .f .st .w { color: var(--waiting); }
 #plist .tools { display: flex; gap: 6px; margin-bottom: 10px; }
 #plist .tools .btn { flex: 1; }
+#plist .appbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+#plist .appbar button { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 4px 12px; border: .5px solid var(--sep); border-radius: 999px; background: var(--fill); color: var(--text-2); font: 600 11px/1 var(--sans); letter-spacing: .03em; cursor: pointer; }
+#plist .appbar button:hover { background: var(--hover); color: var(--text); }
+#plist .appbar button[aria-pressed="true"] { border-color: var(--accent); background: var(--seg-on); color: var(--accent); box-shadow: var(--shadow-sm); }
+#plist .appbar button .n { color: var(--text-3); font-variant-numeric: tabular-nums; }
+#plist .appbar button[aria-pressed="true"] .n { color: var(--accent); }
 #plist .box { display: none; margin-bottom: 10px; padding: 12px; border: .5px solid var(--sep); border-radius: var(--r-card); background: var(--bg-raised); }
 #plist .box.on { display: block; }
 #plist .box .t { margin-bottom: 8px; font: 600 10.5px/1.4 var(--sans); letter-spacing: .02em; color: var(--accent); }
@@ -489,7 +501,7 @@ main {
 .sec, #pdetail .sec { display: flex; justify-content: space-between; gap: 10px; margin: 20px 0 8px; font: 600 10.5px/1.4 var(--sans); letter-spacing: .02em; color: var(--text-2); }
 .warn { margin-bottom: 8px; padding: 8px 10px; border-radius: 8px; background: var(--warn-bg); color: var(--waiting); font-size: 12.5px; }
 /* Twelve steps in one row when there is room, else two rows of six. */
-.stepper { display: grid; grid-template-columns: repeat(auto-fit, minmax(max(56px, calc((100% - 44px) / 12)), 1fr)); gap: 4px; }
+.stepper { display: grid; grid-template-columns: repeat(auto-fit, minmax(max(52px, calc((100% - 52px) / 14)), 1fr)); gap: 4px; }
 .stepper div { min-height: 44px; padding: 6px 3px; border-radius: 6px; background: var(--fill); color: var(--text-3); font: 500 9.5px/1.3 var(--sans); text-align: center; }
 .stepper div.done { background: var(--done-bg); color: var(--done); }
 .stepper div.now { background: var(--ready-bg); color: var(--ready); font-weight: 600; }
@@ -709,9 +721,9 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
 
 <div id="newsess" role="dialog" aria-labelledby="ns-t">
   <div class="t" id="ns-t">New session</div>
-  <div class="m">Claude Desktop starts it with your first message.</div>
+  <div class="m">It opens in a Mewo session window with your first message.</div>
   <label for="ns-project">Project</label>
-  <select id="ns-project"><option value="">Desktop's current project</option></select>
+  <select id="ns-project"><option value="">Home folder</option></select>
   <label for="ns-prompt">First message</label>
   <textarea id="ns-prompt" placeholder="What should Claude do?"></textarea>
   <div class="row"><button class="btn" id="ns-cancel" type="button">Cancel</button><button class="btn go" id="ns-go" type="button" disabled>Start session</button></div>
@@ -1070,6 +1082,7 @@ function render() { for (const f of renderers) f(); }
 let selection = null;
 function setSelection(id) {
   selection = id;
+  try { localStorage.setItem('mewo.selection', id || ''); } catch (e) {}
   // In a narrow window the inspector slides over the content: picking something opens it, and its button says so.
   if (id && matchMedia('(max-width: 1099px)').matches) { document.body.classList.add('ins-open'); syncPanelBtns(); }
   graph.wake(); render();
@@ -1421,7 +1434,7 @@ function newSessionResult(r) {
 window.__newSessionResult = newSessionResult;
 $('ns-go').addEventListener('click', async () => {
   const prompt = ns.prompt.value.trim(); if (!prompt || nsPending) return;
-  const cwd = ns.project.value; ns.go.disabled = true; ns.msg.className = 'msg'; ns.msg.textContent = 'Asking Claude Desktop…';
+  const cwd = ns.project.value; ns.go.disabled = true; ns.msg.className = 'msg'; ns.msg.textContent = 'Opening a Mewo session window…';
   nsPending = { cwd, prompt };
   if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo) {
     window.webkit.messageHandlers.mewo.postMessage({ cmd: 'new_session', cwd, prompt });
@@ -1447,11 +1460,26 @@ function daemon(req) {
 }
 
 // ---------- the pipeline (TORCH Agentic Development Policy) ----------
-const STEPS = ['PRD draft', 'Estimates', 'Alignment', 'Design', 'Prototype', 'Handoff', 'Intake', 'Session plan', 'Build', 'Staging', 'UAT', 'Production'];
+// Policy V1.5: step 0 (the App Brief), 1, 1b (the part spec), then 2 to 12. [code, label]
+const FLOW = [['0', 'App Brief'], ['1', 'PRD draft'], ['1b', 'Spec'], ['2', 'Estimates'], ['3', 'Alignment'], ['4', 'Design'], ['5', 'Proven · V1.0'], ['6', 'Handoff'], ['7', 'Intake'], ['8', 'Session plan'], ['9', 'Build'], ['10', 'Staging'], ['11', 'UAT'], ['12', 'Production']];
+// Where a feature is in FLOW (an older daemon sends only the step number).
+const flowIdx = (f) => { const i = FLOW.findIndex((x) => x[0] === String(f.step_code || f.step)); return i < 0 ? 1 : i; };
+const stepCode = (f) => f.step_code || String(f.step);
 let view = 'net', features = [], picked = null, signerName = '';
 try { signerName = localStorage.getItem('mewo.signer') || ''; } catch (e) {}
+// The Pipeline list's filter: all, not complete (open), in progress, complete (done). Kept between launches.
+const PIPE_FILTERS = [['all', 'ALL'], ['open', 'NOT COMPLETE'], ['progress', 'IN PROGRESS'], ['done', 'COMPLETE']];
+let pipeFilter = 'all';
+// The Pipeline's app filter: '' is every app; else a notebook (chat, sales…). Kept between launches.
+let pipeApp = '';
+try { pipeApp = localStorage.getItem('mewo.pipeApp') || ''; } catch (e) {}
+try { const v = localStorage.getItem('mewo.pipeFilter'); if (PIPE_FILTERS.some(([k]) => k === v)) pipeFilter = v; } catch (e) {}
+// A reload comes back where you were: the view, the feature picked in Pipeline and in Features,
+// and what the Graph had selected.
+const remember = (k, v) => { try { localStorage.setItem('mewo.' + k, v || ''); } catch (e) {} };
+const recall = (k) => { try { return localStorage.getItem('mewo.' + k) || ''; } catch (e) { return ''; } };
 function setView(v) {
-  view = v;
+  view = v; remember('view', v);
   for (const [id, k] of [['v-net', 'net'], ['v-feat', 'feat'], ['v-pipe', 'pipe']]) { $(id).classList.toggle('on', v === k); $(id).setAttribute('aria-selected', String(v === k)); }
   // #net, #graphbar, #zoom, #gempty and #tip show in the Graph view only: the stylesheet keys off data-view,
   // so whatever state they are in comes back with the view.
@@ -1463,13 +1491,15 @@ function setView(v) {
   if (v === 'net') graph.wake();
 }
 $('v-net').addEventListener('click', () => setView('net')); $('v-pipe').addEventListener('click', () => setView('pipe')); $('v-feat').addEventListener('click', () => setView('feat'));
+picked = recall('picked') || null;
 // ---------- the features network (v2.9): one core per feature with sessions, its sessions around it ----------
 const fnet = $('fnet'), fx = fnet.getContext('2d'); let FW = 0, FH = 0, fmouse = { x: -1, y: -1 }, fhover = null, fpicked = null, flast = 0, ftime = 0, fdSig = '';
 function sizeFnet() { const dpr = Math.min(1.5, devicePixelRatio || 1), r = fnet.getBoundingClientRect(); FW = r.width; FH = r.height; fnet.width = FW * dpr; fnet.height = FH * dpr; fx.setTransform(dpr, 0, 0, dpr, 0, 0); }
 addEventListener('resize', () => { if (view === 'feat') sizeFnet(); });
 fnet.addEventListener('mousemove', (e) => { const r = fnet.getBoundingClientRect(); fmouse = { x: e.clientX - r.left, y: e.clientY - r.top }; });
 fnet.addEventListener('mouseleave', () => { fmouse = { x: -1, y: -1 }; });
-fnet.addEventListener('click', () => { if (!fhover) return; if (fhover.kind === 'core') { fpicked = fhover.f.key; fdSig = ''; renderFeatureDetail(); } else openSessionDetail(fhover.f, fhover.s.n); });
+fpicked = recall('fpicked') || null;
+fnet.addEventListener('click', () => { if (!fhover) return; if (fhover.kind === 'core') { fpicked = fhover.f.key; remember('fpicked', fpicked); fdSig = ''; renderFeatureDetail(); } else openSessionDetail(fhover.f, fhover.s.n); });
 const sessColor = (s) => s.effective === 'merged' ? C.ok : s.effective === 'review' ? C.cyan : s.effective === 'progress' ? C.fire : s.effective === 'blocked' ? C.heat : s.effective === 'ready' ? C.amber : C.dim;
 const sessState = (e) => e === 'review' ? 'IN REVIEW' : e === 'progress' ? 'WORKING' : (e || '').toUpperCase();
 const liveOf = (f) => (model.sessions || []).filter((x) => x.feature === f.key);
@@ -1505,7 +1535,7 @@ function drawFnet(now) {
     if (pk) { fx.beginPath(); fx.arc(0, 0, 50, 0, Math.PI * 2); fx.strokeStyle = C.amber; fx.lineWidth = 1; fx.setLineDash([3, 4]); fx.stroke(); fx.setLineDash([]); }
     fx.restore();
     flabel(c.x, c.y + 62, `${f.app} / ${f.slug}`.toUpperCase(), C.text, 11, 700);
-    flabel(c.x, c.y + 77, `STEP ${f.step} · ${merged}/${ss.length} MERGED · ${running} RUNNING · ${review} IN REVIEW`, hot ? C.fire : C.dim, 8.5, 600);
+    flabel(c.x, c.y + 77, `STEP ${stepCode(f)} · ${merged}/${ss.length} MERGED · ${running} RUNNING · ${review} IN REVIEW`, hot ? C.fire : C.dim, 8.5, 600);
     for (const s of c.sats) {
       const col = sessColor(s.s), e = s.s.effective, isH = fhover === s, r = e === 'merged' ? 7 : 11;
       fx.save(); fx.translate(s.x, s.y); fx.globalAlpha = e === 'merged' ? 0.5 : 1;
@@ -1528,24 +1558,34 @@ function renderFeatureDetail() {
   const sig = JSON.stringify([f.step, ss.map((s) => [s.n, s.effective, s.pr_url, Math.round((Date.now() - startOf(s.n)) / 60000)])]);
   if (sig === fdSig && box.classList.contains('on')) return;
   fdSig = sig; box.classList.add('on');
-  box.innerHTML = `<div class="hd"><div><div class="t">${esc(f.app)} / ${esc(f.slug)}</div><div class="m">STEP ${f.step} · ${esc((f.step_label || '').toUpperCase())} · ${ss.filter((s) => s.effective === 'merged').length}/${f.plan ? f.plan.sessions.length : 0} MERGED</div></div><button class="btn" id="fd-pipe" type="button">PIPELINE</button><button class="x" id="fd-close" type="button" aria-label="Close">×</button></div>
+  box.innerHTML = `<div class="hd"><div><div class="t">${esc(f.app)} / ${esc(f.slug)}</div><div class="m">STEP ${esc(stepCode(f))} · ${esc((f.step_label || '').toUpperCase())} · ${ss.filter((s) => s.effective === 'merged').length}/${f.plan ? f.plan.sessions.length : 0} MERGED</div></div><button class="btn" id="fd-pipe" type="button">PIPELINE</button><button class="x" id="fd-close" type="button" aria-label="Close">×</button></div>
     ${ss.length ? ss.map((s) => `<div class="srow fd" data-n="${s.n}"><div class="n">S${s.n}</div><div><div class="g">${esc(s.goal)}</div><div class="i">${esc((s.repo || '').replace(/^code\//, '').toUpperCase())} · TIER ${s.tier || '?'}${startOf(s.n) ? ' · ' + fmtDur((Date.now() - startOf(s.n)) / 1000) + (s.effective === 'progress' ? ' SO FAR' : ' SINCE START') : ''}${s.pr_url ? ' · PR' : ''}</div></div><div class="a"><span class="pill ${esc(s.effective)}">${sessState(s.effective)}</span></div></div>`).join('') : '<div class="lab">NO SESSION OF THIS FEATURE IS ACTIVE</div>'}
     <div class="lab" style="margin-top:8px">CLICK A SESSION FOR WHAT IT DOES NOW, HOW LONG, AND ITS RUN</div>`;
   for (const row of box.querySelectorAll('.srow.fd')) row.onclick = () => openSessionDetail(f, +row.dataset.n);
-  $('fd-close').onclick = () => { fpicked = null; fdSig = ''; box.classList.remove('on'); };
-  $('fd-pipe').onclick = () => { picked = f.key; setView('pipe'); };
+  $('fd-close').onclick = () => { fpicked = null; remember('fpicked', ''); fdSig = ''; box.classList.remove('on'); };
+  $('fd-pipe').onclick = () => { picked = f.key; remember('picked', picked); setView('pipe'); };
 }
-const stepBar = (f) => `<div class="steps">${STEPS.map((_, i) => `<i class="${f.released || i + 1 < f.step ? 'done' : i + 1 === f.step ? 'now' : ''}"></i>`).join('')}</div>`;
+const stepBar = (f) => { const at = flowIdx(f); return `<div class="steps">${FLOW.map((_, i) => `<i class="${f.released || i < at ? 'done' : i === at ? 'now' : ''}"></i>`).join('')}</div>`; };
 let meta = { roles: {}, apps: {}, role_names: [], workspaces: [] };
 let openBox = '';
+// The apps of the features, each a filter: ALL, then every app with its count.
+function appBarHtml(rows) {
+  if (!rows.length) return '';
+  const counts = new Map();
+  for (const f of rows) counts.set(f.app, (counts.get(f.app) || 0) + 1);
+  const apps = [...counts.keys()].sort((a, b) => a.localeCompare(b));
+  const chip = (app, label, n) => `<button type="button" data-app="${esc(app)}" aria-pressed="${pipeApp === app}" title="${app ? 'Only the features of ' + esc(app) : 'Every app'}">${esc(label)} <span class="n">${n}</span></button>`;
+  return `<div class="appbar" role="group" aria-label="App">${chip('', 'ALL APPS', rows.length)}${apps.map((a) => chip(a, a.replace(/-/g, ' ').toUpperCase(), counts.get(a))).join('')}</div>`;
+}
 function toolsHtml() {
   const ws = meta.workspaces[0] || '';
   const apps = (meta.apps[ws] || []);
   const roles = meta.roles[ws] || [];
-  const names = meta.role_names.length ? meta.role_names : ['CEO', 'Product lead', 'Design lead', 'Tech lead', 'FE lead', 'BE lead'];
+  const names = meta.role_names.length ? meta.role_names : ['CEO', 'Product lead', 'App owner', 'Builder', 'Reviewer', 'Design lead', 'Tech lead', 'FE lead', 'BE lead'];
   const pl = meta.plane || {};
   const members = meta.members || [];
-  return `<div class="tools"><button class="btn tool" data-box="new" type="button">+ NEW FEATURE</button><button class="btn tool" data-box="roles" type="button">ROLES</button><button class="btn tool" data-box="plane" type="button" style="${pl.configured ? 'color:var(--phone)' : ''}">PLANE${pl.configured ? ' ✓' : ''}</button></div>
+  // The NEW FEATURE, ROLES and PLANE buttons are gone from the bar; their boxes stay for when they come back.
+  return `
   <div class="box${openBox === 'plane' ? ' on' : ''}" id="box-plane"><div class="t">PLANE · THE BOARD · EVERY FEATURE, SIGN-OFF AND SESSION AS A WORK ITEM</div>
     <div class="form" style="margin-top:0;border:0;padding:0">
       <div><label>API ADDRESS</label><input id="pl-url" value="${esc(pl.base_url || 'https://api.plane.so')}" placeholder="https://api.plane.so or your server"></div>
@@ -1614,27 +1654,44 @@ function wireTools(list) {
 }
 function renderPipeline() {
   const list = $('plist');
-  if (!features.length) { list.innerHTML = toolsHtml() + `<div class="msg" style="padding:10px">NO FEATURES YET · START ONE ABOVE, OR RUN A SESSION INSIDE A TORCH WORKSPACE (app-notebooks/, context/templates/)</div>`; wireTools(list); return; }
+  if (!features.length) { list.innerHTML = toolsHtml() + `<div class="msg" style="padding:10px">NO FEATURES YET · RUN A SESSION INSIDE A TORCH WORKSPACE (app-notebooks/, context/templates/)</div>`; wireTools(list); return; }
   // One row per feature; the PCs that have it as badges (v2.0).
   const byKey = new Map();
   for (const f of features) { if (!byKey.has(f.key)) byKey.set(f.key, []); byKey.get(f.key).push(f); }
-  const rows = [...byKey.values()].map((copies) => { const d = model.daemon || {}; const mine = copies.find((c) => c.pc_id === d.pc_id) || copies[0]; return { ...mine, copies }; });
-  list.innerHTML = toolsHtml() + rows.map((f) => {
-    const running = f.copies.some((c) => c.plan && c.plan.sessions.some((s) => s.running)) || (f.plan && f.plan.sessions.some((s) => s.running));
+  const rows = [...byKey.values()].map((copies) => {
+    const d = model.daemon || {}; const mine = copies.find((c) => c.pc_id === d.pc_id) || copies[0];
+    const running = copies.some((c) => c.plan && c.plan.sessions.some((s) => s.running));
+    // Complete is released; in progress is anything past the PRD draft, or with a session running now.
+    const state = mine.released ? 'done' : running || flowIdx(mine) > 1 ? 'progress' : 'todo';
+    return { ...mine, copies, running, state, updated: Math.max(0, ...copies.map((c) => c.updated || 0)) };
+  });
+  // The latest touched first; the complete ones at the end.
+  rows.sort((a, b) => (a.state === 'done') - (b.state === 'done') || b.updated - a.updated || a.key.localeCompare(b.key));
+  // An app that has no feature any more shows every app.
+  if (pipeApp && !rows.some((f) => f.app === pipeApp)) pipeApp = '';
+  const ofApp = rows.filter((f) => !pipeApp || f.app === pipeApp);
+  const counts = { all: ofApp.length, open: ofApp.filter((f) => f.state !== 'done').length, progress: ofApp.filter((f) => f.state === 'progress').length, done: ofApp.filter((f) => f.state === 'done').length };
+  const shown = ofApp.filter((f) => pipeFilter === 'all' || (pipeFilter === 'open' ? f.state !== 'done' : f.state === pipeFilter));
+  const bar = `<div class="pfilter"><div class="seg small" role="group" aria-label="Show">${PIPE_FILTERS.map(([k, label]) => `<button type="button" data-pf="${k}" aria-pressed="${pipeFilter === k}">${label} <span class="n">${counts[k]}</span></button>`).join('')}</div><span class="c">NEWEST FIRST · COMPLETE LAST</span></div>`;
+  list.innerHTML = toolsHtml() + appBarHtml(rows) + bar + (shown.length ? '' : `<div class="msg" style="padding:10px">NOTHING ${PIPE_FILTERS.find(([k]) => k === pipeFilter)[1]} HERE${pipeApp ? ' IN ' + esc(pipeApp.replace(/-/g, ' ').toUpperCase()) : ''}</div>`) + shown.map((f) => {
+    const running = f.running;
     const warn = (f.warnings || []).length + (f.plan ? f.plan.sessions.reduce((a, s) => a + (s.warnings || []).length, 0) : 0);
-    return `<div class="f${picked === f.key ? ' on' : ''}" data-key="${esc(f.key)}">
-      <div class="t">${esc(f.app)} / ${esc(f.slug)}${f.light ? '<span class="badge">LIGHT PATH</span>' : ''}${running ? '<span class="badge" style="color:var(--fire)">RUNNING</span>' : ''}</div>
+    return `<div class="f${picked === f.key ? ' on' : ''}${f.state === 'done' ? ' done' : ''}" data-key="${esc(f.key)}">
+      <div class="t">${esc(f.app)} / ${esc(f.slug)}${f.light ? '<span class="badge">LIGHT PATH</span>' : ''}${running ? '<span class="badge" style="color:var(--fire)">RUNNING</span>' : ''}${f.state === 'done' ? '<span class="badge" style="color:var(--done)">COMPLETE</span>' : ''}</div>
       <div class="m">${esc(f.branch)}${f.copies.length > 1 || (f.copies[0] && f.copies[0].pc_id !== (model.daemon || {}).pc_id) ? ' · ON ' + f.copies.map((c) => esc((c.pc_name || '').toUpperCase())).join(', ') : ''}</div>
       ${f.light ? '' : stepBar(f)}
-      <div class="st"><span>${f.released ? 'RELEASED' : `STEP ${f.step} · ${esc((f.step_label || '').toUpperCase())}`}</span><span>${f.sessions_total ? `${f.sessions_merged}/${f.sessions_total} MERGED` : ''}${f.open_questions ? ` · ${f.open_questions} OPEN Q` : ''}${warn ? ` · <span class="w">${warn} WARNING${warn > 1 ? 'S' : ''}</span>` : ''}</span></div>
+      <div class="st"><span>${f.released ? 'RELEASED' : `STEP ${esc(stepCode(f))} · ${esc((f.step_label || '').toUpperCase())}`}</span><span>${f.sessions_total ? `${f.sessions_merged}/${f.sessions_total} MERGED` : ''}${f.open_questions ? ` · ${f.open_questions} OPEN Q` : ''}${warn ? ` · <span class="w">${warn} WARNING${warn > 1 ? 'S' : ''}</span>` : ''}</span></div>
     </div>`;
   }).join('');
-  for (const el of list.querySelectorAll('.f')) el.onclick = () => { picked = el.dataset.key; renderPipeline(); renderFeature(); };
+  for (const el of list.querySelectorAll('.f')) el.onclick = () => { picked = el.dataset.key; remember('picked', picked); renderPipeline(); renderFeature(); };
+  for (const b of list.querySelectorAll('[data-pf]')) b.onclick = () => { pipeFilter = b.dataset.pf; try { localStorage.setItem('mewo.pipeFilter', pipeFilter); } catch (e) {} renderPipeline(); };
+  for (const b of list.querySelectorAll('[data-app]')) b.onclick = () => { pipeApp = b.dataset.app; try { localStorage.setItem('mewo.pipeApp', pipeApp); } catch (e) {} list.scrollTop = 0; renderPipeline(); };
   wireTools(list);
   if (picked) renderFeature();
 }
 // The flow card: where the feature stands, what Mewo does next, autopilot.
-const REDO = { 1: 'DRAFT THE PRD AGAIN', 2: 'ESTIMATES INTO THE PRD AGAIN', 4: 'REDO THE DESIGN', 7: 'REDO THE INTAKE', 8: 'REDO THE SESSION PLAN' };
+const REDO = { '0': 'WORK ON THE BRIEF AGAIN', '1': 'DRAFT THE PRD AGAIN', '1b': 'WORK ON THE SPEC AGAIN', '2': 'ESTIMATES INTO THE PRD AGAIN', '4': 'REDO THE DESIGN', '7': 'REDO THE INTAKE', '8': 'REDO THE SESSION PLAN' };
+const actCode = (a) => a.code || String(a.step || '');
 // The build map: the plan's sessions in waves (what can run together), their dependencies, what can start now.
 function waves(sessions) {
   const by = new Map(sessions.map((s) => [s.n, s])); const w = new Map();
@@ -1748,7 +1805,7 @@ async function refreshSessionDetail() {
         <div class="row"><span>STARTED</span><span>${fmtAt(t.started_at)}</span></div>
         <div class="row"><span>IN REVIEW</span><span>${fmtAt(t.in_review_at)}</span></div>
         <div class="row"><span>MERGED</span><span>${fmtAt(t.merged_at)}</span></div>
-        ${run ? `<div class="row"><span>RUN</span><span>${run.headless ? `headless · pid ${run.pid} · ${run.alive ? 'alive' : 'ended' + (run.exit !== null && run.exit !== undefined ? ' · exit ' + run.exit : '')}` : 'in Claude Desktop'}</span></div>` : ''}
+        ${run ? `<div class="row"><span>RUN</span><span>${run.headless ? `headless · pid ${run.pid} · ${run.alive ? 'alive' : 'ended' + (run.exit !== null && run.exit !== undefined ? ' · exit ' + run.exit : '')}` : 'interactive'}</span></div>` : ''}
         <div class="acts">${s.pr_url ? `<button class="btn" type="button" data-url="${esc(s.pr_url)}">OPEN THE PULL REQUEST</button>` : ''}${now && windowOf(now.id) ? `<button class="btn" type="button" data-win="${windowOf(now.id)}">SHOW THE SESSION</button>` : ''}${now && now.desktop ? `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(now.desktop)}">OPEN IN DESKTOP</button>` : ''}${running || reviewing ? '<button class="btn" id="sd-stop" type="button" style="border-color:var(--heat);color:var(--heat)">STOP THIS RUN</button>' : ''}</div>
       </div>
     </div>
@@ -1766,13 +1823,15 @@ addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('sdetail').clas
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('bigmap').classList.contains('on')) { $('bigmap').classList.remove('on'); e.preventDefault(); } });
 function flowHtml(f) {
   const fl = f.flow || {}; const a = fl.action || {};
-  const btn = { run: 'START THE SESSION', ask: 'ASK FOR THE SIGNATURE' + (a.roles && a.roles.length > 1 ? 'S' : ''), estimates: 'ASK THE LEADS', export: 'EXPORT TO HANDOFF', start: `START SESSION ${a.session || ''}`, release: 'RECORD THE RELEASE', close: 'MERGE AND CLOSE THE BRANCHES' }[a.kind];
+  const btn = { run: 'START THE SESSION', ask: 'ASK FOR THE SIGNATURE' + (a.roles && a.roles.length > 1 ? 'S' : ''), estimates: 'ASK THE LEADS', export: 'EXPORT TO HANDOFF', start: `START SESSION ${a.session || ''}`, release: 'RECORD THE RELEASE', close: 'MERGE AND CLOSE THE BRANCHES', mark: a.gate === 'aligned' ? 'THE ALIGNMENT REVIEW WAS HELD' : 'THE DECIDED VERSION IS SAVED' }[a.kind];
+  // Policy V1.5 step 1b: a part that adds or changes no page has no spec.
+  const noPage = actCode(a) === '1b' && !f.spec_none ? '<button class="btn" id="fl-nopage" type="button" title="The part adds or changes no page: it has no spec, and its PRD V1.0 is signed at the alignment review">NO PAGE · NO SPEC</button>' : '';
   const log = (fl.log || []).slice(-4).reverse().map((e) => `<div>${hm(e.ts)} · ${esc(e.text)}</div>`).join('');
   const est = (fl.estimates || []).map((e) => `${esc(e.role)}: ${e.days} d`).join(' · ');
-  return `<div class="flow"><div class="h"><span class="k">THE FLOW · ${a.step ? 'STEP ' + a.step : ''}</span><label><input type="checkbox" id="fl-auto" ${fl.autopilot ? 'checked' : ''}> AUTOPILOT</label></div>
+  return `<div class="flow"><div class="h"><span class="k">THE FLOW · ${actCode(a) ? 'STEP ' + esc(actCode(a)) : ''}${f.design_track ? ' · DESIGN TRACK ' + esc(f.design_track.toUpperCase()) : ''}</span><label><input type="checkbox" id="fl-auto" ${fl.autopilot ? 'checked' : ''}> AUTOPILOT</label></div>
     <div class="t">${esc(a.title || '')}</div><div class="d">${esc(a.detail || '')}${a.roles && a.roles.length && a.kind !== 'estimates' ? ` · ${esc(a.roles.join(', '))}` : ''}</div>
     ${est ? `<div class="d">ESTIMATES · ${est}${fl.estimates_done ? ' · IN THE PRD' : ''}</div>` : ''}
-    <div class="a">${btn ? `<button class="btn go" id="fl-go" type="button">${btn}</button>` : ''}${a.kind === 'estimates' || (a.step === 2 && !fl.estimates_done) ? '<button class="btn" id="fl-est" type="button">ADD AN ESTIMATE</button>' : ''}${a.step === 2 && !fl.estimates_done && (fl.estimates || []).length >= 3 ? '<button class="btn" id="fl-estdone" type="button">ESTIMATES ARE IN THE PRD</button>' : ''}${a.step >= 11 || a.gate === 'uat' ? '<button class="btn" id="fl-uat" type="button">ADD A UAT USER</button>' : ''}${a.kind === 'ask' && a.gate ? '<button class="btn" id="fl-sign" type="button" title="Open this gate\'s signature form here">SIGN IT MYSELF</button>' : ''}${REDO[a.step] && a.kind !== 'run' ? `<button class="btn" id="fl-redo" type="button" title="A new session with the step's prompt as it stands now">${REDO[a.step]}</button>` : ''}</div>
+    <div class="a">${btn ? `<button class="btn go" id="fl-go" type="button">${btn}</button>` : ''}${a.kind === 'estimates' || (a.step === 2 && !fl.estimates_done) ? '<button class="btn" id="fl-est" type="button">ADD AN ESTIMATE</button>' : ''}${a.step === 2 && !fl.estimates_done && (fl.estimates || []).length >= 3 ? '<button class="btn" id="fl-estdone" type="button">ESTIMATES ARE IN THE PRD</button>' : ''}${a.step >= 11 || a.gate === 'uat' ? '<button class="btn" id="fl-uat" type="button">ADD A UAT USER</button>' : ''}${a.kind === 'ask' && a.gate ? '<button class="btn" id="fl-sign" type="button" title="Open this gate\'s signature form here">SIGN IT MYSELF</button>' : ''}${noPage}${REDO[actCode(a)] && a.kind !== 'run' ? `<button class="btn" id="fl-redo" type="button" title="A new session with the step's prompt as it stands now">${REDO[actCode(a)]}</button>` : ''}</div>
     ${f.plan && (f.plan.sessions || []).length && a.step >= 8 && !f.released ? buildBlock(f, fl) : ''}
     <div class="form" id="fl-estform" style="display:none"><div><label>ROLE</label><select id="es-role"><option>Design lead</option><option>FE lead</option><option>BE lead</option></select></div><div><label>PERSON-DAYS</label><input id="es-days" type="number" min="0" step="0.5"></div><div class="full"><label>ASSUMPTIONS</label><input id="es-ass" placeholder="What the estimate assumes"></div><div class="full"><button class="btn go" id="es-go" type="button">RECORD MY ESTIMATE</button></div><div class="msg" id="es-msg"></div></div>
     <div class="form" id="fl-uatform" style="display:none"><div><label>USER</label><input id="ua-user"></div><div><label>THEIR ROLE</label><input id="ua-role"></div><div class="full"><label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="ua-ok" style="width:auto"> COMPLETED THE CORE FLOWS UNAIDED</label></div><div class="full"><label>NOTES</label><input id="ua-notes"></div><div class="full"><button class="btn go" id="ua-go" type="button">RECORD</button></div><div class="msg" id="ua-msg"></div></div>
@@ -1804,8 +1863,8 @@ function wireFlow(box, f) {
     const parSel = box.querySelector('#bd-par'), revSel = box.querySelector('#bd-rev');
     const par = parSel ? +parSel.value : (b0.parallel || 2), rev = revSel ? revSel.checked : b0.review !== false;
     if (!parSel && !confirm('Resume the build now?')) return;
-    if (parSel && !attended && !confirm(`Build everything? Every session of the plan starts by itself, ${par} at a time, in dependency order${rev ? ', and Claude reviews and merges each pull request' : ''}. The sessions run headless: where the plan says to ask, each decides by itself and writes the choice into OPEN_QUESTIONS.md. You can pause or stop it any time.`)) return;
-    if (parSel && attended && !confirm(`Build with me? The same build, ${par} at a time, in dependency order${rev ? ', and Claude reviews and merges each pull request' : ''}, but every session opens in a Mewo session window of its own on this computer. You watch it work, and where the plan says to ask, it asks you and waits: answer in its window, or on your phone. Leave each window open until its session has opened its pull request.`)) return;
+    if (parSel && !attended && !confirm(`Build everything? Every session of the plan starts by itself, ${par} at a time, in dependency order${rev ? ', and Claude checks each pull request for the builder (Checklist F, no second reader) and merges it' : ''}. The sessions run headless: where the plan says to ask, each decides by itself and writes the choice into OPEN_QUESTIONS.md. You can pause or stop it any time.`)) return;
+    if (parSel && attended && !confirm(`Build with me? The same build, ${par} at a time, in dependency order${rev ? ', and Claude checks each pull request for the builder (Checklist F, no second reader) and merges it' : ''}, but every session opens in a Mewo session window of its own on this computer. You watch it work, and where the plan says to ask, it asks you and waits: answer in its window, or on your phone. Leave each window open until its session has opened its pull request.`)) return;
     btn.disabled = true; btn.textContent = 'STARTING…';
     const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, on: true, parallel: par, review: rev, ...(parSel ? { attended } : {}), ...pcArg(f) });
     if (!r.ok) alert(r.error || 'Could not start it'); setTimeout(refreshFeatures, 800);
@@ -1837,8 +1896,15 @@ function wireFlow(box, f) {
   const go = box.querySelector('#fl-go'); if (go) go.onclick = async () => {
     const a = (f.flow || {}).action || {};
     if (a.kind === 'close' && !confirm(`Merge ${f.branch} into main in torch-main and every code repository on it, push, and delete the branch?`)) return;
+    // Policy V1.5: the spec's decided version (1b) and the alignment review (3) are marked by a person.
+    let mark = null;
+    if (a.kind === 'mark') {
+      mark = { mark: a.gate };
+      if (a.gate === 'aligned') { const t = prompt('The alignment review was held: the estimates went through and the PRD draft and the decided spec are the basis for design. The design track the design lead picked (optional):', f.design_track || ''); if (t === null) return; mark.track = t.trim(); }
+      else if (!confirm('The spec\'s decided version is saved: every question that blocks build or the pilot decided or waiting on a named person with a due date, and the independent check clean?')) return;
+    }
     go.disabled = true; go.textContent = 'WORKING…';
-    const r = await daemon({ cmd: 'flow_next', feature: f.key, workspace: f.workspace, name: signerName });
+    const r = mark ? await daemon({ cmd: 'flow_set', feature: f.key, workspace: f.workspace, ...mark }) : await daemon({ cmd: 'flow_next', feature: f.key, workspace: f.workspace, name: signerName });
     go.textContent = r.ok ? 'DONE' : 'FAILED'; if (!r.ok) alert(r.error || 'Could not do it'); setTimeout(refreshFeatures, 800);
   };
   const signMe = box.querySelector('#fl-sign'); if (signMe) signMe.onclick = () => {
@@ -1847,11 +1913,16 @@ function wireFlow(box, f) {
     gate.scrollIntoView({ behavior: 'smooth', block: 'center' });
     const sb = gate.querySelector('button.sign'); if (sb) sb.click(); else alert('This gate is already signed');
   };
+  const nopage = box.querySelector('#fl-nopage'); if (nopage) nopage.onclick = async () => {
+    if (!confirm('This part adds or changes no page? It then has no spec and no design to prove; its PRD V1.0 is signed at the alignment review.')) return;
+    nopage.disabled = true; const r = await daemon({ cmd: 'flow_set', feature: f.key, workspace: f.workspace, mark: 'no_page' });
+    if (!r.ok) alert(r.error || 'Could not mark it'); setTimeout(refreshFeatures, 500);
+  };
   const redo = box.querySelector('#fl-redo'); if (redo) redo.onclick = async () => {
-    const a = (f.flow || {}).action || {};
-    if (!confirm(a.step === 4 ? 'Start a new design session? The boards made so far stop counting; the export takes the new ones.' : `Run step ${a.step} again in a new session?`)) return;
+    const a = (f.flow || {}).action || {}; const code = actCode(a);
+    if (!confirm(code === '4' ? 'Start a new design session? The boards made so far stop counting; the export takes the new ones.' : `Run step ${code} again in a new session?`)) return;
     redo.disabled = true; redo.textContent = 'STARTING…';
-    const r = await daemon({ cmd: 'flow_redo', feature: f.key, workspace: f.workspace, step: a.step, name: signerName });
+    const r = await daemon({ cmd: 'flow_redo', feature: f.key, workspace: f.workspace, code, step: a.step, name: signerName });
     redo.textContent = r.ok ? 'STARTED' : 'FAILED'; if (!r.ok) alert(r.error || 'Could not start it'); setTimeout(refreshFeatures, 800);
   };
   const est = box.querySelector('#fl-est'); if (est) est.onclick = () => { const fm = box.querySelector('#fl-estform'); fm.style.display = fm.style.display === 'none' ? 'grid' : 'none'; };
@@ -1870,11 +1941,11 @@ function wireFlow(box, f) {
   };
 }
 function gateHtml(f, g) {
-  const sigs = (g.signatures || []).map((s) => `<b>${esc(s.name)}</b> (${esc(s.role)}) <button class="btn unsign" type="button" data-role="${esc(g.id === 'prd' ? '' : s.role)}" title="${g.id === 'prd' ? 'Withdraw the V1.0 file and its Register row' : 'Remove this signature'}" style="padding:2px 7px;min-height:20px;font-size:10px">${g.id === 'prd' ? 'ROLL BACK · WITHDRAW V1.0' : 'ROLL BACK'}</button>`).join(', ');
+  const sigs = (g.signatures || []).map((s) => `<b>${esc(s.name)}</b> (${esc(s.role)}) <button class="btn unsign" type="button" data-role="${esc(g.id === 'prd' || g.id === 'brief' ? '' : s.role)}" title="${g.id === 'prd' || g.id === 'brief' ? 'Withdraw the V1.0 file' + (g.spec ? 's' : '') : 'Remove this signature'}" style="padding:2px 7px;min-height:20px;font-size:10px">${g.id === 'prd' || g.id === 'brief' ? 'ROLL BACK · WITHDRAW V1.0' : 'ROLL BACK'}</button>`).join(', ');
   const open = (g.roles || []).filter((r) => !(g.signatures || []).some((s) => s.role === r));
   const items = g.items || [];
   return `<div class="gate" data-gate="${esc(g.id)}">
-    <div class="h"><span class="k">${g.checklist ? 'CHECKLIST ' + esc(g.checklist) : 'REVIEW'}</span><span class="t">${esc(g.title)} ${(f.plane && f.plane.items && f.plane.items[g.id === 'prd' ? 'prd' : 'gate:' + g.id]) ? `<button class="plink" type="button" data-url="${esc(f.plane.items[g.id === 'prd' ? 'prd' : 'gate:' + g.id].url)}">PLANE${f.plane.items[g.id === 'prd' ? 'prd' : 'gate:' + g.id].sequence_id ? ' #' + f.plane.items[g.id === 'prd' ? 'prd' : 'gate:' + g.id].sequence_id : ''}</button>` : ''}</span>${g.signed ? '<span class="ok">SIGNED</span>' : g.waived ? '<span class="ok" title="Waived, not signed: the flow passes it">WAIVED</span>' : g.present ? `<button class="btn sign" type="button">SIGN…</button><button class="btn ask" type="button" title="Notify the phones">ASK</button>` : '<span class="k" style="color:var(--dim2)">NO RECORD FILE</span>'}</div>
+    <div class="h"><span class="k">${g.checklist ? 'CHECKLIST ' + esc(g.checklist) : 'REVIEW'}</span><span class="t">${esc(g.title)} ${(f.plane && f.plane.items && f.plane.items[g.id === 'prd' || g.id === 'brief' ? g.id : 'gate:' + g.id]) ? `<button class="plink" type="button" data-url="${esc(f.plane.items[g.id === 'prd' || g.id === 'brief' ? g.id : 'gate:' + g.id].url)}">PLANE${f.plane.items[g.id === 'prd' || g.id === 'brief' ? g.id : 'gate:' + g.id].sequence_id ? ' #' + f.plane.items[g.id === 'prd' || g.id === 'brief' ? g.id : 'gate:' + g.id].sequence_id : ''}</button>` : ''}</span>${g.signed ? '<span class="ok">SIGNED</span>' : g.waived ? '<span class="ok" title="Waived, not signed: the flow passes it">WAIVED</span>' : g.present ? `<button class="btn sign" type="button">SIGN…</button><button class="btn ask" type="button" title="Notify the phones">ASK</button>` : '<span class="k" style="color:var(--dim2)">NO RECORD FILE</span>'}</div>
     ${items.length ? `<div class="sig">${items.filter((i) => i.checked).length}/${items.length} ITEMS TICKED${g.roles && g.roles.length ? ' · ' : ''}${(g.roles || []).join(' · ').toUpperCase()}</div>` : ''}
     ${g.waived && !g.signed ? `<div class="sig">WAIVED${g.waived_note ? ' · ' + esc(g.waived_note) : ''}</div>` : ''}
     ${sigs ? `<div class="sig">SIGNED BY ${sigs}${g.date ? ' · ' + esc(g.date) : ''}</div>` : g.signed && items.length ? `<div class="sig">ALL ITEMS TICKED <button class="btn unsign" type="button" data-role="" style="padding:2px 7px;min-height:20px;font-size:10px">UNTICK</button></div>` : ''}
@@ -1906,11 +1977,11 @@ function renderFeature() {
   const h = [];
   const plItem = (k) => (f.plane && f.plane.items && f.plane.items[k]) || null;
   const plLink = (k) => { const it = plItem(k); return it ? `<button class="plink" type="button" data-url="${esc(it.url)}" title="Open in Plane">PLANE${it.sequence_id ? ' #' + it.sequence_id : ''}${it.assignees && it.assignees.length ? ' · ASSIGNED' : ''}</button>` : ''; };
-  h.push(`<div class="hd"><div><div class="t">${esc(f.app)} / ${esc(f.slug)}</div><div class="m">${esc(f.branch)} · ${f.light ? 'LIGHT PATH' : `STEP ${f.step} OF 12 · ${esc((f.step_label || '').toUpperCase())}`}${f.prd ? ` · PRD ${f.prd_signed ? 'SIGNED' : 'DRAFT'}${f.prd_source === 'picked' ? ' · PICKED' : ''}` : ' · NO PRD FOUND'} <button class="btn pickprd" type="button" title="${esc(f.prd || 'No PRD file matched')}" style="padding:2px 7px;min-height:20px;font-size:10px;margin-left:6px">PRD…</button><button class="btn design" type="button" title="${esc((f.design || {}).repo || 'The design system the feature follows')}" style="padding:2px 7px;min-height:20px;font-size:10px;margin-left:6px;${(f.design || {}).checked_out === false ? 'border-color:var(--amber);color:var(--amber)' : ''}">DESIGN · ${esc(((f.design || {}).name || 'Glare').toUpperCase())}</button></div></div>${f.plane && f.plane.parent_url ? `<button class="plink" type="button" data-url="${esc(f.plane.parent_url)}">ON PLANE</button>` : ''}${f.open_questions ? `<span class="badge">${f.open_questions} OPEN QUESTION${f.open_questions > 1 ? 'S' : ''}</span>` : ''}</div>`);
+  h.push(`<div class="hd"><div><div class="t">${esc(f.app)} / ${esc(f.slug)}</div><div class="m">${esc(f.branch)} · ${f.light ? 'LIGHT PATH' : `STEP ${esc(stepCode(f))} OF 12 · ${esc((f.step_label || '').toUpperCase())}`}${f.prd ? ` · PRD ${f.prd_signed ? 'SIGNED' : 'DRAFT'}${f.spec ? ` · SPEC ${f.spec_signed ? 'SIGNED' : f.spec_decided ? 'DECIDED' : 'DRAFT'}` : ''}${f.app_owner ? ' · OWNER ' + esc(f.app_owner.toUpperCase()) : ''}${f.prd_source === 'picked' ? ' · PICKED' : ''}` : ' · NO PRD FOUND'} <button class="btn pickprd" type="button" title="${esc(f.prd || 'No PRD file matched')}" style="padding:2px 7px;min-height:20px;font-size:10px;margin-left:6px">PRD…</button><button class="btn design" type="button" title="${esc((f.design || {}).repo || 'The design system the feature follows')}" style="padding:2px 7px;min-height:20px;font-size:10px;margin-left:6px;${(f.design || {}).checked_out === false ? 'border-color:var(--amber);color:var(--amber)' : ''}">DESIGN · ${esc(((f.design || {}).name || 'Glare').toUpperCase())}</button></div></div>${f.plane && f.plane.parent_url ? `<button class="plink" type="button" data-url="${esc(f.plane.parent_url)}">ON PLANE</button>` : ''}${f.open_questions ? `<span class="badge">${f.open_questions} OPEN QUESTION${f.open_questions > 1 ? 'S' : ''}</span>` : ''}</div>`);
   for (const w of (f.warnings || [])) h.push(`<div class="warn" style="margin-top:10px">${esc(w)}</div>`);
   if (pcs.length) h.push(`<div class="sec" style="margin-top:12px"><span>ON THE NETWORK</span></div><div class="files">${pcs.map((p) => `<span class="pill ${p.ready ? 'merged' : 'waiting'}" title="${esc(p.name)}">${esc((p.name || '').toUpperCase())}${p.sync.remote ? ` · ↑${p.sync.ahead || 0} ↓${p.sync.behind || 0}` : p.sync.local ? ' · NO REMOTE' : ' · NO BRANCH'}${p.ready ? '' : ' · REPO NOT FETCHED'}</span>`).join('')}</div>`);
   h.push(flowHtml(f));
-  if (!f.light) h.push(`<div class="sec"><span>THE TWELVE STEPS</span></div><div class="stepper">${STEPS.map((s, i) => `<div class="${f.released || i + 1 < f.step ? 'done' : i + 1 === f.step ? 'now' : ''}">${i + 1}<br>${esc(s)}</div>`).join('')}</div>`);
+  if (!f.light) { const at = flowIdx(f); h.push(`<div class="sec"><span>THE STEPS · POLICY V1.5</span>${f.spec_none ? `<span>${f.spec_none === 'no page' ? 'NO PAGE · NO SPEC' : 'SIGNED BEFORE V1.5 · NO SPEC'}</span>` : ''}</div><div class="stepper">${FLOW.map(([c, s], i) => `<div class="${f.released || i < at ? 'done' : i === at ? 'now' : ''}">${esc(c)}<br>${esc(s)}</div>`).join('')}</div>`); }
   if (plan) {
     h.push(`<div class="sec"><span>SESSION PLAN · ${esc(plan.file)}</span><span>${plan.reviewed_by ? 'REVIEWED BY ' + esc(plan.reviewed_by.toUpperCase()) : 'NOT REVIEWED YET'}</span></div>`);
     for (const r of (plan.revised || [])) h.push(`<div class="warn" style="background:var(--ready-bg);color:var(--ready)">REVISED ${esc(r)}</div>`);
@@ -1963,7 +2034,7 @@ function renderFeature() {
     const form = gate.querySelector('form'); const id = gate.dataset.gate; const g = f.gates.find((x) => x.id === id);
     const signBtn = gate.querySelector('button.sign'); if (signBtn) signBtn.onclick = () => { form.classList.add('on'); form.querySelector('.name').focus(); };
     for (const ub of gate.querySelectorAll('button.unsign')) ub.onclick = async () => {
-      if (!confirm(id === 'prd' ? 'Withdraw the PRD V1.0? The file and its Register row are removed in one commit; History can revert it.' : `Remove ${ub.dataset.role ? 'the signature of ' + ub.dataset.role : 'the ticks'} from ${g.title}?`)) return;
+      if (!confirm(id === 'prd' ? `Withdraw ${g.spec ? 'PRD V1.0 and spec V1.0' : 'the PRD V1.0'}? Mewo's signing commit is reverted (History can redo it); a V1.0 signed by hand is removed in one commit.` : id === 'brief' ? 'Withdraw the App Brief V1.0? Mewo\'s signing commit is reverted.' : `Remove ${ub.dataset.role ? 'the signature of ' + ub.dataset.role : 'the ticks'} from ${g.title}?`)) return;
       ub.disabled = true;
       const r = await daemon({ cmd: 'unsign', feature: f.key, workspace: f.workspace, gate: id, role: ub.dataset.role });
       if (!r.ok) { alert(r.error || 'Could not remove it'); ub.disabled = false; }
@@ -2735,7 +2806,7 @@ function featureHtml(key, now) {
   if (f) {
     const plan = (f.plan && f.plan.sessions) || [];
     const total = f.sessions_total || plan.length, merged = f.sessions_merged != null ? f.sessions_merged : plan.filter((s) => s.effective === 'merged').length;
-    h.push(kv('Step', f.released ? 'Released' : f.light ? 'Light path' : `${esc(f.step)} of 12${f.step_label ? ' · ' + esc(f.step_label) : ''}`));
+    h.push(kv('Step', f.released ? 'Released' : f.light ? 'Light path' : `${esc(stepCode(f))} of 12${f.step_label ? ' · ' + esc(f.step_label) : ''}`));
     h.push(kv('Plan sessions merged', total ? `${esc(merged)} of ${esc(total)}` : '—'));
   }
   h.push(kv('Live sessions', live.length ? `${live.filter((s) => s.state === 'working').length} working of ${live.length}` : 'None'));
@@ -2789,8 +2860,8 @@ insBody.addEventListener('click', (e) => {
   else if (ds.unhide) unhideSessions([ds.unhide]);
   else if (ds.filterProject) toggleFilter('projects', ds.filterProject);
   else if (ds.removePc) removePc(ds.removePc);
-  else if (ds.openFeature) { fpicked = ds.openFeature; fdSig = ''; setView('feat'); }
-  else if (ds.openPipeline) { picked = ds.openPipeline; setView('pipe'); }
+  else if (ds.openFeature) { fpicked = ds.openFeature; remember('fpicked', fpicked); fdSig = ''; setView('feat'); }
+  else if (ds.openPipeline) { picked = ds.openPipeline; remember('picked', picked); setView('pipe'); }
   else if (ds.art !== undefined) { const a = insArts[+ds.art]; if (a) { if (a.local && a.id && !insArtsPeer) preview(a); else if (a.url) openUrl(a.url); } }
   else if (ds.url) openUrl(ds.url);
 });
@@ -2872,7 +2943,11 @@ function apply(s) {
   const live = d.connected || 0;
   setPcState('var(--done)', `Online · ${live} phone${live === 1 ? '' : 's'} live`);
   // Console settings (hidden sessions, filters) load once the daemon answers; the prefs section defines loadPrefs.
-  if (firstState) { firstState = false; if (typeof loadPrefs === 'function') loadPrefs(); }
+  if (firstState) {
+    firstState = false; if (typeof loadPrefs === 'function') loadPrefs();
+    let sel = ''; try { sel = localStorage.getItem('mewo.selection') || ''; } catch (e) {}
+    if (sel && !selection) selection = sel;
+  }
   render();
 }
 async function poll() {
@@ -2939,6 +3014,7 @@ syncPanelBtns();
 $('fl-add').addEventListener('click', openAddPc);
 // The Mac app sets mewoHost: its traffic lights sit over the toolbar's left end.
 if (window.mewoHost === 'mac') document.body.classList.add('mac');
+{ const v = recall('view'); if (v === 'pipe' || v === 'feat') setView(v); }
 // Inside the Mac app (pc/console) the page gets its state pushed instead of polling.
 const native = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo);
 window.__apply = apply;

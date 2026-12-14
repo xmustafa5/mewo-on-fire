@@ -142,7 +142,7 @@ class _FeatureCard extends StatelessWidget {
                           ? 'Light path · ${f.released ? 'released' : f.stepLabel}'
                           : f.released
                               ? 'Released'
-                              : 'Step ${f.step} of 12 · ${f.stepLabel}',
+                              : 'Step ${f.stepName} of 12 · ${f.stepLabel}',
                       style: t.labelSmall?.copyWith(color: Ember.text3),
                     ),
                   ],
@@ -156,21 +156,21 @@ class _FeatureCard extends StatelessWidget {
             const SizedBox(height: 10),
             Row(
               children: [
-                for (var i = 1; i <= 12; i++) ...[
+                for (var i = 0; i < TorchFeature.flowSteps.length; i++) ...[
                   Expanded(
                     child: Container(
                       height: 4,
                       decoration: BoxDecoration(
-                        color: f.released || i < f.step
+                        color: f.released || i < f.flowIndex
                             ? Ember.ok
-                            : i == f.step
+                            : i == f.flowIndex
                                 ? Ember.amber
                                 : Ember.line,
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
                   ),
-                  if (i < 12) const SizedBox(width: 2),
+                  if (i < TorchFeature.flowSteps.length - 1) const SizedBox(width: 2),
                 ],
               ],
             ),

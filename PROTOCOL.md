@@ -530,12 +530,11 @@ on a session's card.
 - PC → phone: `{"type":"new_session_result","client_id":"…","ok":true|false,"error":"…"}`.
 - Control socket: `{"cmd":"new_session","cwd","prompt"}` → `{"ok", "error"}`.
 
-The daemon opens `claude://code/new?q=<prompt>&folder=<cwd>&source=mewo` with
-`open`; Claude Desktop creates the session and sends the prompt itself. The
-session then reaches the phone through the hooks like any other, a few
-seconds later. macOS with Claude Desktop only; a Linux PC answers with an
-error. Whether Desktop honours `folder` is its own business: when it does
-not, the session opens in the project Desktop has in front.
+The daemon opens the session in a Mewo Session window (`runner::open_window`)
+in `cwd` (the home folder when empty), with the prompt as its first message;
+on macOS a terminal app in the console's colours. Mewo never hands a session
+to Claude Desktop. The session then reaches the phone through the hooks like
+any other, a few seconds later, and its window shows under Windows.
 
 ## Artifact files (v1.6)
 
@@ -591,9 +590,12 @@ matches), `checks` (the owner's self-check, Checklist F).
   confirmed items and writes the name and date into the record's
   signature table; commits when the workspace is on the feature branch.
 - `plan_status {feature, n, status, pr}` → `plan_status_result`.
-- `start_session {feature, n}` → `start_session_result`: Claude Desktop
-  starts the plan's session with its prompt in its repository, and the
-  plan's table says "In progress".
+- `start_session {feature, n}` → `start_session_result`: the plan's
+  session starts the way "Build with me" starts one: its repository on the
+  feature branch, its own worktree, a Mewo Session window you watch (never
+  Claude Desktop); the plan's table says "In progress" and the run is
+  remembered with its pid. The flow's own "Start session N" step does the
+  same.
 - `request_sign {feature, gate, role, name}` → `request_sign_result`,
   and a `signoff` event to every phone.
 - `get_scan {session_id}` → `scan_result {ok, base, files, additions,
@@ -635,7 +637,7 @@ answers with the last known records and `warning` says so.
 ## The flow runner (v1.8)
 
 The daemon drives a feature through the policy's twelve steps: Claude's
-work runs as Claude Desktop sessions it starts with the right prompt and
+work runs as Mewo Session windows it starts with the right prompt and
 skill (prd-writer, the design, handoff-intake, session-plan, the
 planned build sessions), people's decisions come back as signatures.
 Per feature, `flow.json` in the state folder keeps `autopilot`, the
@@ -1264,3 +1266,122 @@ same instructions, for at most 120 seconds. The phone keeps one
 translation per request and asks again only after a failure ("حاول مرة
 أخرى"). A PC on an older daemon does not answer; the phone gives up after
 130 seconds.
+
+# v3.8 — the flow follows policy V1.5
+
+The flow, its signers, its checklists and the prompts of its sessions follow
+the TORCH Agentic Development Policy V1.5 (torch-product/Policy/). What
+changed against v1.7–v2.4:
+
+## The steps
+
+Step 0 (the App Brief, once for each app), step 1, step 1b (the part
+spec, up to its decided version), then steps 2 to 12. A feature carries,
+besides `step` (the policy's number, 0..12) and `step_label`:
+
+- `step_code`: `"0"`, `"1"`, `"1b"`, `"2"` … `"12"`; `step_index`: its
+  place in that list of 14.
+- `app_owner` (the PRD header's App owner), `brief`, `brief_signed`,
+  `spec`, `spec_signed`, `spec_decided`, `spec_none` (`""`, `"no page"`
+  when the part adds or changes no page, `"before V1.5"` when the PRD was
+  signed with no spec, or the plan's Spec row says none), `estimates_done`,
+  `aligned`, `design_track`.
+
+A feature whose PRD was signed before V1.5 keeps its flow: no Brief gate,
+no spec. A feature with a session plan is at the build whatever came
+before.
+
+## Signers
+
+| Gate | Checklist | Signs |
+|---|---|---|
+| `brief` | M | Product lead |
+| `prd` (PRD V1.0 with spec V1.0) | N | App owner |
+| `handoff1` (design proven) | D part 1 | Builder, Reviewer |
+| `handoff2` (handoff session) | D part 2 | Builder, Reviewer |
+| `intake` | E | FE lead, BE lead |
+| `staging` | I | Reviewer |
+| `uat` | J | Reviewer |
+| `production` | K | App owner |
+| `light` | L | App owner, Tech lead |
+
+There is no `plan` gate: a committed `SESSION_PLAN.md` ends step 8. The
+CEO signs nothing in the flow. A record whose signature table still names
+the old signers counts as signed once any of its tables is complete; a
+signature from Mewo goes into the V1.5 roles (a blank old table is
+rewritten, a partly signed one gets a V1.5 table beside it).
+
+`role_names` is `CEO, Product lead, App owner, Builder, Reviewer, Design
+lead, Tech lead, FE lead, BE lead`. A signature asked of the App owner
+reaches the `context/roles.md` row "App owner", else the row whose name is
+the PRD's app owner.
+
+## Signing
+
+- `sign {gate: "prd" | "spec"}`: after `handoff1` is signed (or for a part
+  with no page, at the alignment review), the newest PRD draft becomes
+  `…_PRD_V1.0.md` and the newest spec `…_SPEC_V1.0.md`, in one commit,
+  each with status Signed and a changelog row naming the app owner. The
+  Portfolio Decision Register is not written (it holds decisions only).
+  Journal kind `prd`.
+- `sign {gate: "brief"}`: the newest `{App}_Brief_V….md` becomes V1.0 (the
+  product lead); the answer's `note` says to edit the Apps Catalog in the
+  same session. Journal kind `brief`.
+- `unsign {gate: "prd" | "brief"}` reverts Mewo's signing commit; a PRD
+  V1.0 signed by hand is removed in one commit.
+- `release {name}` writes the app owner into the changelog row; the
+  Register gets no "Released on".
+
+## Marks
+
+An action of kind `mark` is a fact a person records; `gate` names it:
+`spec_decided` (step 1b) or `aligned` (step 3). Nothing is signed.
+
+`flow_set {feature, workspace, mark, on, track}` (phone frame and control
+command) → `{ok, spec_decided, no_page, aligned_at, design_track}`. `mark`
+is `spec_decided`, `no_page` (the part has no spec) or `aligned` (with the
+design track the design lead picked); `on: false` clears it. Journal kind
+`mark`; a rollback puts back what was there. `flow_set` without `mark` is
+the autopilot switch as before.
+
+## A step's session again
+
+`flow_redo {code}`: `"0"` the Brief (app-brief skill), `"1"` the PRD
+draft, `"1b"` the spec (spec-writer skill), `"2"`, `"4"`, `"7"`, `"8"`.
+`step` alone is still read for an older client. An action carries `code`
+beside `step`.
+
+## The flow autopilot does not build
+
+The flow autopilot (`flow_set {autopilot}`) does the flow's own steps (its
+sessions before the build, asking for signatures, the export, the release
+record) but never starts a planned build session: a `start` action has
+`auto: false`. Sessions start from the build autopilot ("Build everything"
+/ "Build with me", `build_set`) or from START.
+
+## The build's check
+
+The policy has no second reader since V1.2: the builder reads the whole
+diff, runs Checklist F and the pull request template's "Before merging"
+list, and merges. The build autopilot's review session does that check
+for the builder (PASS or BLOCKED as before). `self_check` gained the line
+"I merge this pull request myself; nobody else reads it".
+
+# v3.9 — one translator, quicker and clearer
+
+The frames do not change: `translate` → `translate_result`, each question
+with `question`, `explain`, `options` (`label`, `description`), `best`, `why`.
+
+- One translator for the phone and the Mewo Session window: the window runs
+  `mewo translate` (the questions as a JSON list on stdin; `{"questions": [...]}`
+  or `{"error": "..."}` on stdout).
+- Each question goes to its own one-shot Claude Code (Sonnet), all at once, so
+  several questions take as long as one.
+- The daemon translates a question when it arrives and keeps the answer, so
+  the phone's `translate` is answered at once; the window asks when the
+  question card appears.
+- The Arabic is simple, with Iraqi expressions; identifiers stay in English.
+  `explain` gives the decision behind the question; an option's `description`
+  says what picking it does; an option the original marks Recommended keeps
+  that in its label. `best` is the translator's own choice and may be `[]`
+  when there is not enough to recommend; `why` then says so.

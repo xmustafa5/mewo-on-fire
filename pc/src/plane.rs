@@ -365,8 +365,9 @@ fn parent_state(c: &PlaneConfig, f: &Feature) -> String {
     if f.released {
         return c.states.get("completed").cloned().unwrap_or_default();
     }
+    // Policy V1.5: step 0 (the App Brief) and 1b (the spec) come before design.
     let hint = match f.step {
-        1..=3 => "prd",
+        0..=3 => "prd",
         4..=9 => "build",
         10 => "staging",
         11 => "uat",
@@ -387,7 +388,7 @@ fn parent_state(c: &PlaneConfig, f: &Feature) -> String {
 fn state_for(c: &PlaneConfig, item_key: &str, group: &str) -> String {
     let hint: Option<&str> = match (item_key, group) {
         (_, "completed") | (_, "backlog") | (_, "unstarted") => None,
-        ("prd", _) | ("estimates", _) => Some("prd"),
+        ("prd", _) | ("brief", _) | ("estimates", _) => Some("prd"),
         (k, _) if k.starts_with("session:") => Some("build"),
         ("gate:staging", _) => Some("staging"),
         ("gate:uat", _) => Some("uat"),
@@ -584,8 +585,24 @@ fn desired(ws: &Path, f: &Feature, st: &flow::FlowState) -> Vec<(String, String,
         out.push((format!("gate:{}", g.id), name, format!("{} / {} · {} · recorded in {}", f.app, f.slug, g.title, g.file), group.to_string(), role));
     }
     if !f.light {
-        let prd_group = if f.prd_signed { "completed" } else if f.step == 3 && asked("prd") { "started" } else if f.step == 3 { "unstarted" } else { "backlog" };
-        out.push(("prd".to_string(), "Sign-off: PRD V1.0 (Checklist A)".to_string(), format!("{} / {} · the CEO's signature makes the PRD V1.0", f.app, f.slug), prd_group.to_string(), "CEO".to_string()));
+        // Policy V1.5: the product lead signs the App Brief (step 0); the
+        // app owner signs PRD V1.0 with spec V1.0 once design is proven
+        // (step 5), or at the alignment review for a part with no page.
+        if !f.brief.is_empty() || !f.prd_signed {
+            let brief_group = if f.brief_signed { "completed" } else if f.step_code == "0" && asked("brief") { "started" } else if f.step_code == "0" { "unstarted" } else { "backlog" };
+            out.push(("brief".to_string(), "Sign-off: App Brief V1.0 (Checklist M)".to_string(), format!("{} · the product lead signs the app's Brief and edits the Apps Catalog in the same session", f.app), brief_group.to_string(), "Product lead".to_string()));
+        }
+        let pageless = f.spec_none == "no page";
+        let prd_done = f.prd_signed && (f.spec_signed || !f.spec_none.is_empty());
+        let prd_step = if pageless { 3 } else { 5 };
+        let prd_group = if prd_done { "completed" } else if f.step == prd_step && asked("prd") { "started" } else if f.step == prd_step { "unstarted" } else { "backlog" };
+        let (prd_name, prd_desc) = if pageless || f.spec_none == "before V1.5" {
+            ("Sign-off: PRD V1.0".to_string(), format!("{} / {} · the app owner's signature makes the PRD V1.0", f.app, f.slug))
+        } else {
+            ("Sign-off: PRD V1.0 and spec V1.0 (Checklist N)".to_string(), format!("{} / {} · the app owner signs PRD V1.0 and spec V1.0 in the same session, after design is proven", f.app, f.slug))
+        };
+        let owner = if f.app_owner.is_empty() { "App owner".to_string() } else { f.app_owner.clone() };
+        out.push(("prd".to_string(), prd_name, prd_desc, prd_group.to_string(), owner));
         let est_group = if st.estimates_done { "completed" } else if f.step == 2 { "started" } else { "backlog" };
         out.push(("estimates".to_string(), "Estimates (policy step 2)".to_string(), format!("{} / {} · design, FE and BE leads give person-days and assumptions", f.app, f.slug), est_group.to_string(), "Product lead".to_string()));
     }

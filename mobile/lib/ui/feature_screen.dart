@@ -53,12 +53,59 @@ class _FeatureScreenState extends State<FeatureScreen> {
       await showEstimateSheet(context, pcId: widget.pcId, feature: f);
       return;
     }
+    if (a.kind == 'mark') {
+      await _doMark(f, a.gate);
+      return;
+    }
     HapticFeedback.mediumImpact();
     setState(() => _flowBusy = true);
     final error = await _state.flowNext(widget.pcId, f);
     if (!mounted) return;
     setState(() => _flowBusy = false);
     _toast(error.isEmpty ? 'Done: ${a.title}' : error);
+  }
+
+  /// v3.8 (policy V1.5): what a person marks: the spec's decided version
+  /// (step 1b), a part with no page (no spec), the alignment review held
+  /// (step 3) with the design track the design lead picked.
+  Future<void> _doMark(TorchFeature f, String mark) async {
+    if (_flowBusy) return;
+    final track = TextEditingController(text: f.designTrack);
+    final (title, body) = switch (mark) {
+      'aligned' => ('The alignment review was held?', 'The estimates went through, open questions are closed or have an owner, and the PRD draft and the decided spec are the basis for design. Nothing is signed at this step.'),
+      'no_page' => ('This part adds or changes no page?', 'It then has no spec and no design to prove; the app owner signs its PRD V1.0 at the alignment review.'),
+      _ => ('The spec\'s decided version is saved?', 'Every question that blocks build or the pilot is decided or waits on a named person with a due date, and the independent check found nothing left to fix.'),
+    };
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(body),
+            if (mark == 'aligned') ...[
+              const SizedBox(height: 12),
+              TextField(controller: track, decoration: const InputDecoration(labelText: 'Design track (optional)')),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Mark it')),
+        ],
+      ),
+    );
+    final trackText = track.text.trim();
+    track.dispose();
+    if (yes != true || !mounted) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _flowBusy = true);
+    final error = await _state.flowMark(widget.pcId, f, mark, track: trackText);
+    if (!mounted) return;
+    setState(() => _flowBusy = false);
+    _toast(error.isEmpty ? 'Marked' : error);
   }
 
   /// The build autopilot button, when the plan exists and is not all merged.
@@ -109,7 +156,7 @@ class _FeatureScreenState extends State<FeatureScreen> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Build everything?'),
-          content: Text('Every session of the plan starts by itself on the PC, ${f.flow.buildParallel} at a time, in dependency order. Claude reviews and merges each pull request. A session that needs you reaches this phone. You can stop it any time.'),
+          content: Text('Every session of the plan starts by itself on the PC, ${f.flow.buildParallel} at a time, in dependency order. Claude checks each pull request for the builder (Checklist F, no second reader) and merges it. A session that needs you reaches this phone. You can stop it any time.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
             TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Build everything')),
@@ -142,8 +189,8 @@ class _FeatureScreenState extends State<FeatureScreen> {
     final yes = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(_FlowCard.redoLabels[a.step] ?? 'Run the step again?'),
-        content: Text(a.step == 4 ? 'A new design session starts on the PC. The boards made so far stop counting; the export takes the new ones.' : 'A new session starts on the PC with the step\'s prompt as it stands now.'),
+        title: Text(_FlowCard.redoLabels[a.stepCode] ?? 'Run the step again?'),
+        content: Text(a.stepCode == '4' ? 'A new design session starts on the PC. The boards made so far stop counting; the export takes the new ones.' : 'A new session starts on the PC with the step\'s prompt as it stands now.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Start')),
@@ -153,10 +200,10 @@ class _FeatureScreenState extends State<FeatureScreen> {
     if (yes != true || !mounted) return;
     HapticFeedback.mediumImpact();
     setState(() => _flowBusy = true);
-    final error = await _state.flowRedo(widget.pcId, f, a.step);
+    final error = await _state.flowRedo(widget.pcId, f, a.stepCode, a.step);
     if (!mounted) return;
     setState(() => _flowBusy = false);
-    _toast(error.isEmpty ? 'Started: ${_FlowCard.redoLabels[a.step] ?? 'the step'}' : error);
+    _toast(error.isEmpty ? 'Started: ${_FlowCard.redoLabels[a.stepCode] ?? 'the step'}' : error);
   }
 
   TorchFeature? get _feature => _state.featuresOf(widget.pcId)?.features.where((f) => f.key == widget.featureKey).firstOrNull;
@@ -202,9 +249,9 @@ class _FeatureScreenState extends State<FeatureScreen> {
     final yes = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(g.id == 'prd' ? 'Withdraw the PRD V1.0?' : all ? 'Remove every signature?' : role.isEmpty ? 'Untick the items?' : 'Remove the signature?'),
-        content: Text(g.id == 'prd'
-            ? 'The V1.0 file and its Register row are removed in one commit, so the feature goes back to the latest draft. History can revert it.'
+        title: Text(g.id == 'prd' ? (f.spec.isEmpty ? 'Withdraw the PRD V1.0?' : 'Withdraw PRD V1.0 and spec V1.0?') : g.id == 'brief' ? 'Withdraw the App Brief V1.0?' : all ? 'Remove every signature?' : role.isEmpty ? 'Untick the items?' : 'Remove the signature?'),
+        content: Text(g.id == 'prd' || g.id == 'brief'
+            ? 'Mewo\'s signing commit is reverted (a V1.0 signed by hand is removed in one commit), so the feature goes back to the latest draft. History can redo it.'
             : all
                 ? 'The signatures of ${g.signatures.keys.join(', ')} come out of ${g.title}; the items they ticked go back to open.'
                 : role.isEmpty
@@ -221,11 +268,11 @@ class _FeatureScreenState extends State<FeatureScreen> {
     final roles = all ? g.signatures.keys.toList() : <String>[role];
     var error = '';
     for (final r in roles) {
-      error = await _state.unsign(widget.pcId, f, g, g.id == 'prd' ? '' : r);
+      error = await _state.unsign(widget.pcId, f, g, g.id == 'prd' || g.id == 'brief' ? '' : r);
       if (error.isNotEmpty) break;
     }
     if (!mounted) return;
-    _toast(error.isEmpty ? (g.id == 'prd' ? 'PRD V1.0 withdrawn' : role.isEmpty && !all ? 'Items unticked' : 'Signature${roles.length > 1 ? 's' : ''} removed') : error);
+    _toast(error.isEmpty ? (g.id == 'prd' || g.id == 'brief' ? 'V1.0 withdrawn' : role.isEmpty && !all ? 'Items unticked' : 'Signature${roles.length > 1 ? 's' : ''} removed') : error);
   }
 
   Future<void> _ask(TorchFeature f, TorchGate g) async {
@@ -275,7 +322,7 @@ class _FeatureScreenState extends State<FeatureScreen> {
                 ? 'Light path · ${f.released ? 'released' : f.stepLabel}'
                 : f.released
                     ? 'Released'
-                    : 'Step ${f.step} of 12 · ${f.stepLabel}';
+                    : 'Step ${f.stepName} of 12 · ${f.stepLabel}';
         return Scaffold(
           backgroundColor: Colors.transparent,
           extendBodyBehindAppBar: true,
@@ -348,6 +395,7 @@ class _FeatureScreenState extends State<FeatureScreen> {
       busy: _flowBusy,
       onNext: () => _doNext(f),
       onRedo: () => _doRedo(f),
+      onNoPage: f.flow.action.stepCode == '1b' && f.specNone.isEmpty ? () => _doMark(f, 'no_page') : null,
       onSign: _signFromFlow(f),
       onBuild: _buildFromFlow(f),
       onAutopilot: (v) async {
@@ -421,7 +469,7 @@ class _FeatureScreenState extends State<FeatureScreen> {
     // Sign-offs.
     out.add(enter(const SectionLabel('Sign-offs')));
     for (final g in f.gates) {
-      final gi = f.planeItems[g.id == 'prd' ? 'prd' : 'gate:${g.id}'];
+      final gi = f.planeItems[g.id == 'prd' || g.id == 'brief' ? g.id : 'gate:${g.id}'];
       out.add(enter(_GateCard(
         gate: g,
         onSign: g.signed || g.waived || !g.present ? null : () => showSignSheet(context, pcId: widget.pcId, feature: f, gate: g),
@@ -506,7 +554,7 @@ class _FeatureScreenState extends State<FeatureScreen> {
   }
 }
 
-/// The twelve steps as a strip: done, current, to come.
+/// The steps of policy V1.5 as a strip (0, 1, 1b, 2 … 12): done, current, to come.
 class _StepStrip extends StatelessWidget {
   const _StepStrip({required this.feature});
 
@@ -525,23 +573,23 @@ class _StepStrip extends StatelessWidget {
         children: [
           Row(
             children: [
-              for (var i = 1; i <= 12; i++) ...[
+              for (var i = 0; i < TorchFeature.flowSteps.length; i++) ...[
                 Expanded(
                   child: AnimatedContainer(
                     duration: Motion.base,
                     height: 6,
                     decoration: BoxDecoration(
-                      color: f.released || i < f.step
+                      color: f.released || i < f.flowIndex
                           ? Ember.ok
-                          : i == f.step
+                          : i == f.flowIndex
                               ? Ember.amber
                               : Ember.line,
                       borderRadius: BorderRadius.circular(3),
-                      boxShadow: i == f.step && !f.released ? [BoxShadow(color: Ember.amber.withValues(alpha: 0.6), blurRadius: 8)] : null,
+                      boxShadow: i == f.flowIndex && !f.released ? [BoxShadow(color: Ember.amber.withValues(alpha: 0.6), blurRadius: 8)] : null,
                     ),
                   ),
                 ),
-                if (i < 12) const SizedBox(width: 3),
+                if (i < TorchFeature.flowSteps.length - 1) const SizedBox(width: 3),
               ],
             ],
           ),
@@ -550,12 +598,12 @@ class _StepStrip extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  f.released ? 'Released. Every gate is signed.' : 'Step ${f.step}: ${f.stepLabel}',
+                  f.released ? 'Released. Every gate is signed.' : 'Step ${f.stepName}: ${f.stepLabel}${f.specNone == 'no page' ? ' · no page, no spec' : ''}',
                   style: t.bodySmall?.copyWith(color: Ember.text),
                 ),
               ),
-              if (!f.released && f.step < 12)
-                Text('Next: ${TorchFeature.steps[f.step]}', style: t.labelSmall?.copyWith(color: Ember.text3)),
+              if (!f.released && f.flowIndex < TorchFeature.flowSteps.length - 1)
+                Text('Next: ${TorchFeature.flowSteps[f.flowIndex + 1].$2}', style: t.labelSmall?.copyWith(color: Ember.text3)),
             ],
           ),
         ],
@@ -820,7 +868,7 @@ class _GateCard extends StatelessWidget {
                   Padding(
                     padding: const EdgeInsets.only(top: 10),
                     child: EmberButton(
-                      label: g.id == 'prd' ? 'Roll back: withdraw V1.0' : 'Roll back the signature${g.signatures.length > 1 ? 's' : ''}',
+                      label: g.id == 'prd' || g.id == 'brief' ? 'Roll back: withdraw V1.0' : 'Roll back the signature${g.signatures.length > 1 ? 's' : ''}',
                       icon: Icons.undo_rounded,
                       small: true,
                       style: EmberButtonStyle.danger,
@@ -876,6 +924,7 @@ class _FlowCard extends StatelessWidget {
     required this.busy,
     required this.onNext,
     required this.onRedo,
+    this.onNoPage,
     required this.onSign,
     required this.onBuild,
     required this.onAutopilot,
@@ -889,6 +938,9 @@ class _FlowCard extends StatelessWidget {
   final VoidCallback onNext;
   final VoidCallback onRedo;
 
+  /// Policy V1.5 step 1b: the part adds or changes no page, so no spec.
+  final VoidCallback? onNoPage;
+
   /// Sign the gate the step asks for yourself (null when there is none to sign).
   final VoidCallback? onSign;
 
@@ -899,7 +951,7 @@ class _FlowCard extends StatelessWidget {
   final VoidCallback onEstimatesDone;
   final VoidCallback onUat;
 
-  static const Map<int, String> redoLabels = <int, String>{1: 'Draft the PRD again', 2: 'Estimates into the PRD again', 4: 'Redo the design', 7: 'Redo the intake', 8: 'Redo the session plan'};
+  static const Map<String, String> redoLabels = <String, String>{'0': 'Work on the Brief again', '1': 'Draft the PRD again', '1b': 'Work on the spec again', '2': 'Estimates into the PRD again', '4': 'Redo the design', '7': 'Redo the intake', '8': 'Redo the session plan'};
 
   static String buttonFor(FlowAction a) {
     switch (a.kind) {
@@ -917,6 +969,8 @@ class _FlowCard extends StatelessWidget {
         return 'Record the release';
       case 'close':
         return 'Merge and close the branches';
+      case 'mark':
+        return a.gate == 'aligned' ? 'The alignment review was held' : 'The decided version is saved';
       default:
         return '';
     }
@@ -943,7 +997,7 @@ class _FlowCard extends StatelessWidget {
             children: [
               Icon(fl.autopilot ? Icons.auto_mode_rounded : Icons.route_rounded, size: 18, color: Ember.amber),
               const SizedBox(width: 8),
-              Expanded(child: Text('THE FLOW${a.step > 0 ? ' · STEP ${a.step}' : ''}', style: t.labelSmall?.copyWith(color: Ember.amber, letterSpacing: 1.4))),
+              Expanded(child: Text('THE FLOW${a.kind.isNotEmpty ? ' · STEP ${a.stepCode}' : ''}${feature.designTrack.isNotEmpty ? ' · ${feature.designTrack.toUpperCase()}' : ''}', style: t.labelSmall?.copyWith(color: Ember.amber, letterSpacing: 1.4))),
               Text('Autopilot', style: t.labelSmall?.copyWith(color: Ember.text3)),
               const SizedBox(width: 8),
               EmberSwitch(value: fl.autopilot, onChanged: onAutopilot),
@@ -984,7 +1038,8 @@ class _FlowCard extends StatelessWidget {
                 if (estimatesPhase && a.kind != 'estimates') EmberButton(label: 'Add my estimate', icon: Icons.timelapse_rounded, small: true, style: EmberButtonStyle.secondary, onPressed: onEstimate),
                 if (a.kind == 'ask' && onSign != null) EmberButton(label: 'Sign it myself', icon: Icons.draw_rounded, small: true, style: EmberButtonStyle.secondary, onPressed: busy ? null : onSign),
                 if (onBuild != null) EmberButton(label: fl.buildOn ? (fl.withinHours ? 'Building · pause' : 'After hours · pause') : fl.buildResumeAt > 0 ? 'Paused · resume now' : 'Build everything', icon: fl.buildOn ? Icons.pause_circle_outline_rounded : Icons.rocket_launch_rounded, small: true, style: fl.buildOn ? EmberButtonStyle.ghost : EmberButtonStyle.primary, onPressed: busy ? null : onBuild),
-                if (redoLabels.containsKey(a.step) && a.kind != 'run') EmberButton(label: redoLabels[a.step]!, icon: Icons.replay_rounded, small: true, style: EmberButtonStyle.ghost, onPressed: busy ? null : onRedo),
+                if (onNoPage != null) EmberButton(label: 'No page · no spec', icon: Icons.do_not_disturb_alt_rounded, small: true, style: EmberButtonStyle.ghost, onPressed: busy ? null : onNoPage),
+                if (redoLabels.containsKey(a.stepCode) && a.kind != 'run') EmberButton(label: redoLabels[a.stepCode]!, icon: Icons.replay_rounded, small: true, style: EmberButtonStyle.ghost, onPressed: busy ? null : onRedo),
                 if (estimatesPhase && fl.estimates.length >= 3) EmberButton(label: 'Estimates are in the PRD', small: true, style: EmberButtonStyle.ghost, onPressed: onEstimatesDone),
                 if (a.gate == 'uat' || a.step >= 11 && a.step <= 12 && !feature.released) EmberButton(label: 'Add a UAT user', icon: Icons.groups_rounded, small: true, style: EmberButtonStyle.secondary, onPressed: onUat),
               ],

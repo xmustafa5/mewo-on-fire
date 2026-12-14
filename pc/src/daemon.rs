@@ -20,7 +20,6 @@ use crate::transcript::{self, ChatItem};
 use crate::peers;
 use crate::plane;
 use crate::policy;
-use crate::desktop;
 use crate::flow;
 use crate::runner;
 use crate::{control, mdns, net, paths, prs, relay, server, uploads};
@@ -164,21 +163,35 @@ impl AppState {
         let action = flow::next_action(ws, f, &st, sessions);
         let mut v = serde_json::to_value(f).unwrap_or(Value::Null);
         if let Some(o) = v.as_object_mut() {
-            // Estimates (step 2) sit between the draft and the signature.
-            if action.step == 2 && !f.light && !f.released {
-                o.insert("step".to_string(), json!(2));
-                o.insert("step_label".to_string(), json!(policy::STEPS[1]));
-            }
-            // The PRD's signature as a gate of its own (v1.8).
+            // v3.8 (policy V1.5): the App Brief's signature (step 0, the
+            // product lead, Checklist M) and the app owner's signature of
+            // PRD V1.0 with spec V1.0 (step 5, Checklist N; at the
+            // alignment review for a part with no page), as gates of their
+            // own. The Register holds no signatures (V1.3).
             if !f.light {
+                let pageless = f.spec_none == "no page";
+                let owner = if f.app_owner.is_empty() { "signed".to_string() } else { f.app_owner.clone() };
+                let prd_done = f.prd_signed && (f.spec_signed || !f.spec_none.is_empty());
+                let brief_gate = json!({
+                    "id": "brief", "checklist": "M", "title": "App Brief signed", "step": 0, "code": "0",
+                    "file": f.brief, "items": [], "roles": policy::signers("brief"),
+                    "signatures": if f.brief_signed { json!([{"role": "Product lead", "name": "signed"}]) } else { json!([]) },
+                    "date": "", "signed": f.brief_signed, "present": !f.brief.is_empty(),
+                });
                 let prd_gate = json!({
-                    "id": "prd", "checklist": "A", "title": "PRD signed", "step": 3,
-                    "file": f.prd, "items": [], "roles": ["CEO"],
-                    "signatures": if f.prd_signed { json!([{"role": "CEO", "name": "signed"}]) } else { json!([]) },
-                    "date": "", "signed": f.prd_signed, "present": !f.prd.is_empty(),
+                    "id": "prd", "checklist": if pageless { "A" } else { "N" },
+                    "title": if pageless || f.spec.is_empty() { "PRD V1.0 signed" } else { "PRD and spec V1.0 signed" },
+                    "step": if pageless { 3 } else { 5 }, "code": if pageless { "3" } else { "5" },
+                    "file": f.prd, "spec": f.spec, "spec_none": f.spec_none, "items": [], "roles": policy::signers("prd"),
+                    "signatures": if prd_done { json!([{"role": "App owner", "name": owner}]) } else { json!([]) },
+                    "date": "", "signed": prd_done, "present": !f.prd.is_empty(),
                 });
                 if let Some(gates) = o.get_mut("gates").and_then(Value::as_array_mut) {
                     gates.insert(0, prd_gate);
+                    // A PRD signed before V1.5 had no Brief: no gate for it then.
+                    if !f.brief.is_empty() || !f.prd_signed {
+                        gates.insert(0, brief_gate);
+                    }
                 }
             }
             let pc = plane::load();
@@ -249,19 +262,29 @@ impl AppState {
 
     /// v1.8: asks a role (its phone, or every phone) to sign a gate.
     pub fn ask_signature(&self, ws: &Path, f: &policy::Feature, gate: &str, role: &str, by: &str) -> Value {
-        let title = if gate == "prd" {
-            "PRD signature".to_string()
-        } else {
-            f.gates.iter().find(|g| g.id == gate).map(|g| g.title.clone()).unwrap_or_else(|| gate.to_string())
+        let title = match gate {
+            "prd" if f.spec.is_empty() => "PRD V1.0 signature".to_string(),
+            "prd" => "PRD and spec V1.0 signature".to_string(),
+            "brief" => "App Brief signature".to_string(),
+            _ => f.gates.iter().find(|g| g.id == gate).map(|g| g.title.clone()).unwrap_or_else(|| gate.to_string()),
         };
-        let who = flow::role_named(ws, role);
+        // The app owner is a person of the app (policy V1.5 section 2): the
+        // PRD names them, so the roles file's "App owner", else whoever in
+        // it has that name.
+        let who = flow::role_named(ws, role).filter(|r| !r.phone.is_empty() || !r.name.is_empty()).or_else(|| {
+            if role.eq_ignore_ascii_case("App owner") && !f.app_owner.is_empty() {
+                flow::roles(ws).into_iter().find(|r| !r.name.is_empty() && (r.name.eq_ignore_ascii_case(&f.app_owner) || f.app_owner.to_ascii_lowercase().starts_with(&r.name.to_ascii_lowercase())))
+            } else {
+                None
+            }
+        });
         let mut to = who.as_ref().map(|r| r.phone.clone()).unwrap_or_default();
         let mut name = who.as_ref().map(|r| r.name.clone()).filter(|n| !n.is_empty());
         // v2.1: whoever holds the item in Plane is who gets asked.
         let pc = plane::load();
         if pc.configured() {
             let items = plane::feature_items(&pc, ws, &f.key);
-            let item_key = if gate == "prd" { "prd".to_string() } else { format!("gate:{gate}") };
+            let item_key = if matches!(gate, "prd" | "brief") { gate.to_string() } else { format!("gate:{gate}") };
             if let Some(assignee) = items.get("items").and_then(|i| i.get(&item_key)).and_then(|i| i.get("assignees")).and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str) {
                 if let Some(phone) = plane::phone_for_plane(assignee) {
                     to = phone;
@@ -281,6 +304,7 @@ impl AppState {
                 f.slug,
                 match (&name, role.is_empty()) {
                     (Some(n), _) => format!("{n} ({role})"),
+                    (None, false) if role.eq_ignore_ascii_case("App owner") && !f.app_owner.is_empty() => format!("{} (App owner)", f.app_owner),
                     (None, false) => role.to_string(),
                     (None, true) => "a lead".to_string(),
                 },
@@ -350,21 +374,22 @@ impl AppState {
                         flow::update(ws, &f.key, |st| st.note(format!("Created the branch {} in torch-main", f.branch)));
                     }
                 }
-                if a.kind == "start" && a.folder != ws_s {
-                    match policy::prepare_repo(Path::new(&a.folder), &f.branch) {
-                        Ok(done) if done != "already on the branch" => {
-                            flow::update(ws, &f.key, |st| st.note(format!("{}: {done}", a.folder.rsplit('/').next().unwrap_or(""))));
-                        }
-                        Ok(_) => {}
-                        Err(e) => return json!({"ok": false, "error": e}),
-                    }
+                if a.kind == "start" {
+                    // A session of the plan opens the way "Build with me" opens one: the repository on the
+                    // feature branch, its own worktree, a Mewo session window. Never Claude Desktop.
+                    let Some(ps) = f.plan.as_ref().and_then(|p| p.sessions.iter().find(|x| x.n == a.session).cloned()) else {
+                        return json!({"ok": false, "error": format!("The plan has no session {}", a.session)});
+                    };
+                    let title = format!("Start session {}", ps.n);
+                    return match tokio::runtime::Handle::current().block_on(start_build_session(self, ws, f, &ps, &ps.prompt, ps.tier, &title, true)) {
+                        Ok(_) => json!({"ok": true, "did": "start", "title": a.title}),
+                        Err(e) => json!({"ok": false, "error": e}),
+                    };
                 }
-                match desktop::open_new_session(&a.folder, &a.prompt) {
-                    Ok(()) => {
-                        if a.kind == "start" {
-                            let _ = policy::set_plan_status(ws, &f.key, a.session, "In progress", "");
-                        }
-                        let note = if a.kind == "start" { a.session.to_string() } else { f.prd.clone() };
+                match runner::open_window(&a.folder, &a.prompt, &format!("{} · {}", a.title, f.slug)) {
+                    Ok(_) => {
+                        // The spec's run (step 1b) is a step-1 run noted "spec".
+                        let note = if a.code == "1b" { format!("spec {}", f.spec) } else { f.prd.clone() };
                         let started = now_ms();
                         flow::update(ws, &f.key, |st| {
                             st.runs.push(flow::Run { step: a.step, started, note, pid: 0, folder: a.folder.clone() });
@@ -416,7 +441,12 @@ impl AppState {
                 Err(e) => json!({"ok": false, "error": e}),
             },
             "release" => {
-                let name = if by.is_empty() { flow::role_named(ws, "CEO").map(|r| r.name).unwrap_or_else(|| "CEO".to_string()) } else { by.to_string() };
+                // Checklist K is the app owner's (policy V1.5).
+                let name = if by.is_empty() {
+                    flow::role_named(ws, "App owner").map(|r| r.name).filter(|n| !n.is_empty()).or_else(|| Some(f.app_owner.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| "App owner".to_string())
+                } else {
+                    by.to_string()
+                };
                 match flow::release(ws, f, &name) {
                     Ok(v) => v,
                     Err(e) => json!({"ok": false, "error": e}),
@@ -457,10 +487,19 @@ impl AppState {
                 }
             };
             for f in &mut feats {
+                // Only a plan that is still building needs its pull requests
+                // from GitHub; a feature with no plan, or released, reads
+                // what is cached (no call). Asking for every feature's
+                // branches every time burned the account's API limit.
+                let live = f.plan.as_ref().map(|p| !p.sessions.is_empty()).unwrap_or(false) && !f.released;
                 let mut prs: Vec<Value> = Vec::new();
                 for repo in &f.fetched_repos {
                     let dir = ws.join(repo).to_string_lossy().into_owned();
-                    prs.extend(self.prs.list_base(&dir, &f.branch).await);
+                    if live {
+                        prs.extend(self.prs.list_base(&dir, &f.branch).await);
+                    } else {
+                        prs.extend(self.prs.cached_base(&dir, &f.branch));
+                    }
                 }
                 policy::enrich(f, &sessions, &prs);
                 all.push(self.feature_json(&ws, f, &sessions));
@@ -547,6 +586,8 @@ impl AppState {
         }
         request.id = id.clone();
         request.ts = now_ms();
+        // The Arabic is ready by the time the phone asks for it.
+        crate::translate::early(&request.questions);
         let _ = self.tx.send(Push::Request(request.clone()));
         let session = request.session.clone();
         let reply_rx = requests.insert(request, agent_id);
@@ -1155,8 +1196,10 @@ async fn flow_loop(state: Arc<AppState>) {
                     continue;
                 }
                 let a = flow::next_action(&ws, &f, &st, &sessions);
-                if a.kind == "start" && st.build_auto {
-                    // The build autopilot starts the sessions, in parallel.
+                if a.kind == "start" {
+                    // The flow's autopilot never starts a build session: only
+                    // "Build everything" / "Build with me" (the build
+                    // autopilot) or a START you click does.
                     continue;
                 }
                 if !a.auto {
@@ -1345,6 +1388,10 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
     // Pull requests open: a reviewer session for each, that merges.
     if !st.build_no_review {
         for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty()) {
+            // Its own session is still at work: it merges the pull request itself.
+            if sessions.iter().any(|x| x.feature == f.key && x.plan_session == s.n && x.state == "working") {
+                continue;
+            }
             let started = st.reviews.get(&s.n).copied().unwrap_or(0);
             if started > 0 && now.saturating_sub(started) < 3 * 60 * min {
                 continue;
@@ -1478,7 +1525,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
 /// `attended` ("Build with me"), in a terminal window you watch: the plan
 /// says In progress, the run is remembered with its pid, History gets the
 /// start.
-async fn start_build_session(state: &Arc<AppState>, ws: &Path, f: &policy::Feature, s: &policy::PlanSession, prompt: &str, tier: u8, title: &str, attended: bool) -> Result<u32, String> {
+pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy::Feature, s: &policy::PlanSession, prompt: &str, tier: u8, title: &str, attended: bool) -> Result<u32, String> {
     // The repository on the feature branch first (policy 7.2).
     if s.folder != ws.to_string_lossy() {
         let (folder, branch) = (PathBuf::from(&s.folder), f.branch.clone());
@@ -1504,6 +1551,9 @@ async fn start_build_session(state: &Arc<AppState>, ws: &Path, f: &policy::Featu
         prompt = format!("This session runs in its own git worktree of {} at {} , on branch {branch} made from {}; other sessions work in other worktrees of the same repository at the same time. The workspace root (torch-main, with context/, app-notebooks/ and code/) is {}; paths in the brief that start with code/{}/ mean this worktree. Commit on {branch} and open the pull request into {}. {who}\n\n{prompt}", s.repo, wt.display(), f.branch, ws.display(), s.repo.trim_start_matches("code/"), f.branch);
         folder = wt.to_string_lossy().into_owned();
     }
+    // The builder merges its own pull request (policy V1.5): the session
+    // does not stop at "in review" and wait for another one.
+    prompt = format!("{prompt}\n\n{}", own_merge(&f.branch));
     // v3.3: what this run of the build tells every session after its prompt.
     let note = flow::get(ws, &f.key).build_note;
     if !note.trim().is_empty() {
@@ -1539,11 +1589,22 @@ async fn start_build_session(state: &Arc<AppState>, ws: &Path, f: &policy::Featu
     Ok(pid)
 }
 
-/// The reviewer's brief for a session's pull request (policy Checklists G and H).
+/// What every build session is told about its pull request: it checks and
+/// merges it itself, and only then is done.
+pub fn own_merge(branch: &str) -> String {
+    format!("Your pull request does not wait for a review: nobody else reads it (TORCH Agentic Development Policy V1.5), you are the builder and you merge it yourself. Once it is open: read your whole diff, run the repository's lint, type check and full test suite, run Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md, tick them in the pull request's description, and merge it with `gh pr merge <number> --squash` into {branch}; never into main. When something does not hold: fix it, push, check again, then merge. Then set this session's Status in SESSION_PLAN.md to Merged with the pull request's link, and end. Only when it truly cannot be fixed in this session: mark the pull request as a draft, leave a comment that lists what blocks it, and end with the word BLOCKED.")
+}
+
+/// The check of a session's pull request before it is merged. Policy V1.2
+/// on has no second reader: the builder reads the whole diff, runs
+/// Checklist F and the pull request template's "Before merging" list (the
+/// signs of slop of section 8.5), and merges it. This session does that
+/// check for the builder; the builder stays the one who answers for it.
 fn review_prompt(f: &policy::Feature, s: &policy::PlanSession) -> String {
     let ds = f.design["name"].as_str().unwrap_or("Glare");
+    let spec = if f.spec.is_empty() { String::new() } else { format!(", the pages of the signed spec {}", f.spec) };
     format!(
-        "Review the pull request {} of the {} app, feature \"{}\", session {}: \"{}\". You are the reviewer of the TORCH Agentic Development Policy: use context/templates/PULL_REQUEST.md, Checklists G and H. Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, and that the screens match the handoff HTML in {}/handoff/. The feature's design system is {} (see {}/DESIGN_SYSTEM.md). When everything holds: tick G and H in the pull request's description, approve it, and merge it with `gh pr merge {} --squash` into {}; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge. When it cannot be fixed in this session: leave a review comment that lists what blocks it, mark the pull request as a draft, and end with the word BLOCKED. End your report with one word on its own line: PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains.",
+        "Check the pull request {} of the {} app, feature \"{}\", session {}: \"{}\", before it is merged. Under the TORCH Agentic Development Policy V1.5 nobody else reads a pull request: the builder reads the whole diff, runs Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md (the signs of slop in section 8.5), and merges it. You do that check for the builder. Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, that the screens match the handoff HTML in {}/handoff/{spec}, and that the change stays inside the session's goal. The feature's design system is {} (see {}/DESIGN_SYSTEM.md); no hardcoded design values. When everything holds: tick Checklist F and the \"Before merging\" list in the pull request's description and merge it with `gh pr merge {} --squash` into {}; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge. When it cannot be fixed in this session: leave a comment that lists what blocks it, mark the pull request as a draft, and end with the word BLOCKED. End your report with one word on its own line: PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains.",
         s.pr_url, f.app, f.slug, s.n, s.goal, s.n, f.dir, f.dir, ds, f.dir, s.pr_url, f.branch
     )
 }

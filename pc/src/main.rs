@@ -120,6 +120,7 @@ fn main() {
                 .unwrap_or(dashboard::DEFAULT_PORT);
             dashboard::run(port, !args.iter().any(|a| a == "--no-open"))
         }
+        "translate" => translate::cli(),
         "sessions" => cli::sessions(),
         "chat" => match args.get(1) {
             Some(prefix) => cli::chat(prefix),

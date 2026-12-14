@@ -427,7 +427,7 @@ class _RolesSheetState extends State<_RolesSheet> {
           final d = _state.featuresOf(pc.id);
           if (d == null) continue;
           for (final ws in d.workspaces) {
-            final names = d.roleNames.isNotEmpty ? d.roleNames : const <String>['CEO', 'Product lead', 'Design lead', 'Tech lead', 'FE lead', 'BE lead'];
+            final names = d.roleNames.isNotEmpty ? d.roleNames : const <String>['CEO', 'Product lead', 'App owner', 'Builder', 'Reviewer', 'Design lead', 'Tech lead', 'FE lead', 'BE lead'];
             final held = d.roles[ws] ?? const <RoleEntry>[];
             blocks.add(_label(context, '${ws.split('/').last.toUpperCase()} · ${pc.name.toUpperCase()}'));
             for (final role in names) {

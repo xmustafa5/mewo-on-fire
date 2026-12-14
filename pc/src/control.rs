@@ -26,7 +26,6 @@ use crate::policy;
 use crate::requests::{AskReply, Request};
 use crate::sessions::{ListenReply, ListenStart, Meta};
 use crate::store::Event;
-use crate::desktop;
 use crate::flow;
 
 const MAX_REQUEST_BYTES: u64 = 1 << 20;
@@ -165,6 +164,15 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                 // v2.5: the open notes of a design go to the session that made
                 // it, as one review message; to a new session when that one
                 // is gone. `dry` only shows the message.
+                "session_send" => {
+                    let id = req.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let text = req.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    match state.send_message(&id, &text, &format!("console-{}", crate::config::now_ms()), Vec::new()).await {
+                        crate::sessions::SendOutcome::Delivered => json!({"ok": true, "how": "delivered"}),
+                        crate::sessions::SendOutcome::Queued => json!({"ok": true, "how": "queued"}),
+                        crate::sessions::SendOutcome::Rejected(r) => json!({"ok": false, "error": r.to_string()}),
+                    }
+                }
                 "notes_send" => {
                     let artifact = req.get("artifact").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let all = notes::list(&artifact);
@@ -199,8 +207,8 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                                 let prompt = format!("{text}
 
 The design is the Design artifact{}: open it and apply the notes to its boards.", if url.is_empty() { String::new() } else { format!(" at {url}") });
-                                match desktop::open_new_session(&cwd, &prompt) {
-                                    Ok(()) => how = "new_session".to_string(),
+                                match tokio::task::block_in_place(|| crate::runner::open_window(&cwd, &prompt, "Design notes")) {
+                                    Ok(_) => how = "new_session".to_string(),
                                     Err(e) => err = if err.is_empty() { e } else { format!("{err}; {e}") },
                                 }
                             }
@@ -378,7 +386,6 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
             // git and gh run here: off the async threads.
             tokio::task::block_in_place(|| policy_request(state, req))
         }
-        // v1.6: a new session in Claude Desktop (the console's "New session").
         // v2.6: the GitHub account the daemon acts as.
         "github_user" => {
             let user = s("user");
@@ -435,8 +442,9 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
         "new_session" => {
             let cwd = req.get("cwd").and_then(Value::as_str).unwrap_or("");
             let prompt = req.get("prompt").and_then(Value::as_str).unwrap_or("");
-            match desktop::open_new_session(cwd, prompt) {
-                Ok(()) => json!({"ok": true}),
+            // A Mewo session window, never Claude Desktop.
+            match tokio::task::block_in_place(|| crate::runner::open_window(cwd, prompt, "New session")) {
+                Ok(_) => json!({"ok": true}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -654,11 +662,16 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
         return json!({"ok": false, "error": format!("No workspace with the feature {key}")});
     };
     match cmd.as_str() {
-        "sign" if s("gate") == "prd" => match state.feature(&ws, &key) {
-            Some(f) => match flow::sign_prd(&ws, &f, &s("name")) {
-                Ok(v) => v,
-                Err(e) => json!({"ok": false, "error": e}),
-            },
+        // Policy V1.5: the app owner signs PRD V1.0 with spec V1.0, the
+        // product lead the App Brief; each becomes a new V1.0 file.
+        "sign" if matches!(s("gate").as_str(), "prd" | "spec" | "brief") => match state.feature(&ws, &key) {
+            Some(f) => {
+                let r = if s("gate") == "brief" { flow::sign_brief(&ws, &f, &s("name")) } else { flow::sign_prd(&ws, &f, &s("name")) };
+                match r {
+                    Ok(v) => v,
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            }
             None => json!({"ok": false, "error": "unknown feature"}),
         },
         "sign" => {
@@ -748,15 +761,17 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
         // v2.4: a step's session again. `dry` only shows the action.
         "flow_redo" => match state.feature(&ws, &key) {
             Some(f) => {
-                let step = req.get("step").and_then(Value::as_u64).unwrap_or(0) as u8;
+                // v3.8: a step code ("1b" is the spec); an older client sends a number.
+                let code = req.get("code").and_then(Value::as_str).map(str::to_string).filter(|c| !c.is_empty()).unwrap_or_else(|| req.get("step").and_then(Value::as_u64).unwrap_or(0).to_string());
+                let step = flow::step_of(&code);
                 let st = flow::get(&ws, &f.key);
-                match flow::redo_action(&ws, &f, &st, step) {
+                match flow::redo_action(&ws, &f, &st, &code) {
                     Some(a) => {
                         if req.get("dry").and_then(Value::as_bool).unwrap_or(false) {
                             return json!({"ok": true, "action": a});
                         }
                         let prev = st.design_since;
-                        if step == 4 {
+                        if code == "4" {
                             flow::update(&ws, &f.key, |st| {
                                 st.design_since = crate::config::now_ms();
                                 st.note("Design restarted: the earlier boards no longer count");
@@ -764,7 +779,7 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
                         }
                         let r = state.flow_execute(&ws, &f, Some(a), &s("name"));
                         let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                        if step == 4 {
+                        if code == "4" {
                             if ok {
                                 flow::journal(&ws, &f.key, "redo", "Design restarted", Vec::new(), "", true, json!({"prev": prev, "step": step}));
                             } else {
@@ -773,11 +788,45 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
                         }
                         r
                     }
-                    None => json!({"ok": false, "error": format!("Step {step} has no session to run again")}),
+                    None => json!({"ok": false, "error": format!("Step {code} has no session to run again")}),
                 }
             }
             None => json!({"ok": false, "error": "unknown feature"}),
         },
+        // v3.8 (policy V1.5): what a person marks: the spec's decided
+        // version (step 1b), a part with no page (no spec), the alignment
+        // review held with its design track (step 3). `on: false` clears it.
+        "flow_set" if req.get("mark").is_some() => {
+            let mark = s("mark");
+            let on = req.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let track = s("track");
+            let prev = flow::get(&ws, &key);
+            let title = match (mark.as_str(), on) {
+                ("spec_decided", true) => "The spec's decided version is saved".to_string(),
+                ("no_page", true) => "The part adds or changes no page: no spec".to_string(),
+                ("aligned", true) => format!("Alignment review held{}", if track.is_empty() { String::new() } else { format!("; design track: {track}") }),
+                ("spec_decided" | "no_page" | "aligned", false) => format!("Mark removed: {mark}"),
+                _ => return json!({"ok": false, "error": format!("Unknown mark: {mark}")}),
+            };
+            let st = flow::update(&ws, &key, |st| {
+                match mark.as_str() {
+                    "spec_decided" => st.spec_decided = on,
+                    "no_page" => st.no_page = on,
+                    _ => {
+                        st.aligned_at = if on { crate::config::now_ms() } else { 0 };
+                        if on && !track.is_empty() {
+                            st.design_track = track.clone();
+                        } else if !on {
+                            st.design_track = String::new();
+                        }
+                    }
+                }
+                st.note(title.clone());
+            });
+            flow::journal(&ws, &key, "mark", &title, Vec::new(), "", true, json!({"mark": mark, "on": on, "prev_track": prev.design_track, "prev_aligned": prev.aligned_at}));
+            policy::invalidate();
+            json!({"ok": true, "spec_decided": st.spec_decided, "no_page": st.no_page, "aligned_at": st.aligned_at, "design_track": st.design_track})
+        }
         "flow_set" => {
             let on = req.get("autopilot").and_then(Value::as_bool).unwrap_or(false);
             let st = flow::update(&ws, &key, |st| {
@@ -885,11 +934,11 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
             if ps.prompt.is_empty() {
                 return json!({"ok": false, "error": format!("Session {n} has no prompt in the plan yet")});
             }
-            match desktop::open_new_session(&ps.folder, &ps.prompt) {
-                Ok(()) => {
-                    let _ = policy::set_plan_status(&ws, &key, n, "In progress", "");
-                    json!({"ok": true, "folder": ps.folder})
-                }
+            // The way "Build with me" starts one: the repository on the feature branch, its own worktree,
+            // a Mewo session window; the plan says In progress and the run is remembered. Never Claude Desktop.
+            let title = format!("Start session {n}");
+            match tokio::runtime::Handle::current().block_on(crate::daemon::start_build_session(state, &ws, &f, &ps, &ps.prompt, ps.tier, &title, true)) {
+                Ok(pid) => json!({"ok": true, "folder": ps.folder, "pid": pid}),
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }

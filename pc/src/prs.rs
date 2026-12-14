@@ -11,6 +11,31 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 const TTL: Duration = Duration::from_secs(45);
+/// A feature branch's pull requests change slowly; read them every three
+/// minutes, not every 45 seconds, so the account's GitHub API limit
+/// (5,000 an hour) lasts.
+const BASE_TTL: Duration = Duration::from_secs(180);
+/// After GitHub says the limit is used up, no call until this has passed.
+const LIMIT_BACKOFF: Duration = Duration::from_secs(600);
+
+/// When GitHub last refused for the API limit: nothing is asked of it until
+/// [LIMIT_BACKOFF] has passed, so Mewo does not keep the limit at zero.
+static LIMITED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn limited() -> bool {
+    LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()).map(|at| at.elapsed() < LIMIT_BACKOFF).unwrap_or(false)
+}
+
+/// Notes a refusal for the API limit; true when [err] is one.
+fn note_limit(err: &str) -> bool {
+    let hit = err.to_ascii_lowercase().contains("rate limit");
+    if hit {
+        *LIMITED_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    }
+    hit
+}
+
+const LIMIT_TEXT: &str = "GitHub's API limit for the PC's gh account is used up (5,000 an hour); Mewo asks again in 10 minutes and shows the last pull requests it read";
 const GH_TIMEOUT: Duration = Duration::from_secs(25);
 const LIMIT: &str = "20";
 const FIELDS: &str =
@@ -58,7 +83,7 @@ impl PrCache {
         let key = format!("{dir}#{base}");
         let cached = self.shared.lock().unwrap_or_else(|p| p.into_inner()).get(&key).map(|(at, v)| (at.elapsed(), v.clone()));
         let (stale, value) = match cached {
-            Some((age, v)) => (age >= TTL, v),
+            Some((age, v)) => (age >= BASE_TTL, v),
             None => (true, json!({"prs": [], "loading": true})),
         };
         if stale {
@@ -76,7 +101,20 @@ impl PrCache {
                     .ok()
                     .and_then(Result::ok)
                     .unwrap_or_else(|| json!({"prs": [], "error": "GitHub took too long to answer"}));
-                entries.lock().unwrap_or_else(|p| p.into_inner()).insert(key, (Instant::now(), fetched));
+                // A failed read (the API limit, no network) keeps the pull
+                // requests read last time: without them a merged session
+                // would fall back to its plan's text ("In review").
+                let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
+                let failed = fetched.get("error").and_then(Value::as_str).map(|e| !e.is_empty()).unwrap_or(false);
+                let value = match map.get(&key) {
+                    Some((_, old)) if failed && old.get("prs").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false) => {
+                        let mut v = old.clone();
+                        v["error"] = fetched["error"].clone();
+                        v
+                    }
+                    _ => fetched,
+                };
+                map.insert(key, (Instant::now(), value));
             });
         }
         value.get("prs").and_then(Value::as_array).cloned().unwrap_or_default()
@@ -108,9 +146,12 @@ fn fetch_base(dir: &str, base: &str) -> Value {
     let Some(gh) = gh_path() else {
         return json!({"prs": [], "error": "GitHub CLI (gh) is not installed on the PC"});
     };
+    if limited() {
+        return json!({"prs": [], "error": LIMIT_TEXT});
+    }
     let raw = match run(dir, &gh, &["pr", "list", "--base", base, "--state", "all", "--limit", "60", "--json", BASE_FIELDS]) {
         Ok(r) => r,
-        Err(e) => return json!({"prs": [], "error": friendly(&e)}),
+        Err(e) => return json!({"prs": [], "error": if note_limit(&e) { LIMIT_TEXT.to_string() } else { friendly(&e) }}),
     };
     let list: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
     let prs: Vec<Value> = list
@@ -213,13 +254,16 @@ fn fetch(cwd: &str) -> Value {
     let Some(gh) = gh_path() else {
         return empty("GitHub CLI (gh) is not installed on the PC");
     };
+    if limited() {
+        return empty(LIMIT_TEXT);
+    }
     let repo = match run(cwd, &gh, &["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]) {
         Ok(r) => r,
-        Err(e) => return empty(&friendly(&e)),
+        Err(e) => return empty(&if note_limit(&e) { LIMIT_TEXT.to_string() } else { friendly(&e) }),
     };
     let raw = match run(cwd, &gh, &["pr", "list", "--state", "open", "--limit", LIMIT, "--json", FIELDS]) {
         Ok(r) => r,
-        Err(e) => return empty(&friendly(&e)),
+        Err(e) => return empty(&if note_limit(&e) { LIMIT_TEXT.to_string() } else { friendly(&e) }),
     };
     let list: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
     let mut prs: Vec<Value> = list.iter().map(|pr| summarize(pr, &branch)).collect();

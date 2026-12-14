@@ -781,7 +781,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   Future<String> buildSet(String pcId, TorchFeature f, {required bool on, int parallel = 2, bool review = true, bool resumeNextWork = false, bool stopRunning = false}) => _flowCmd(pcId, 'build_set', {'feature': f.key, 'workspace': f.workspace, 'on': on, 'parallel': parallel, 'review': review, 'resume_next_work': resumeNextWork, 'stop_running': stopRunning});
 
   /// v2.4: a step's session again (the design, the intake, the plan…).
-  Future<String> flowRedo(String pcId, TorchFeature f, int step) => _flowCmd(pcId, 'flow_redo', {'feature': f.key, 'workspace': f.workspace, 'step': step, 'name': settings.signerName});
+  /// v3.8: by the step's code ("1b" is the spec); `step` for an older PC.
+  Future<String> flowRedo(String pcId, TorchFeature f, String code, int step) => _flowCmd(pcId, 'flow_redo', {'feature': f.key, 'workspace': f.workspace, 'code': code, 'step': step, 'name': settings.signerName});
+
+  /// v3.8 (policy V1.5): marks what a person decides: `spec_decided` (step
+  /// 1b), `no_page` (the part has no spec), `aligned` (step 3, with the
+  /// design track). [on] false clears it.
+  Future<String> flowMark(String pcId, TorchFeature f, String mark, {String track = '', bool on = true}) =>
+      _flowCmd(pcId, 'flow_set', {'feature': f.key, 'workspace': f.workspace, 'mark': mark, 'track': track, 'on': on});
 
   Future<String> flowSet(String pcId, TorchFeature f, bool autopilot) => _flowCmd(pcId, 'flow_set', {'feature': f.key, 'workspace': f.workspace, 'autopilot': autopilot});
 
