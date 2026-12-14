@@ -208,7 +208,12 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
         let mut images: Vec<ImageRef> = Vec::new();
         if kind == "user" {
             artifact_results(content, &mut pending_artifacts, &mut artifacts, &mut artifact_sources, last_ts);
-            if let Some((text, blocks)) = user_text(content, &mut open_agents) {
+            // A phone message reaches Claude as a hook's feedback, a
+            // `<task-notification>` line the user text leaves out.
+            if let Some(text) = phone_message(content) {
+                open_agents.clear();
+                found.push(("phone", text, None));
+            } else if let Some((text, blocks)) = user_text(content, &mut open_agents) {
                 open_agents.clear();
                 found.push(("user", text, None));
                 if !base_id.starts_with("line-") {
@@ -229,7 +234,7 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             }
         }
         if first_prompt.is_empty() {
-            if let Some((_, text, _)) = found.iter().find(|f| f.0 == "user") {
+            if let Some((_, text, _)) = found.iter().find(|f| f.0 == "user" || f.0 == "phone") {
                 first_prompt = truncate_chars(text, 400);
             }
         }
@@ -675,9 +680,38 @@ fn first_line(s: &str) -> &str {
     s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
 }
 
-/// Tags removed together with their content from user text.
+/// Where the message starts in what `mewo listen` gives Claude (listen.rs).
+pub(crate) const PHONE_MARK: &str = "Treat it exactly as if they had typed it in this session:\n\n";
+
+/// v4.0: the message a `user` line carries from the phone: Claude Code
+/// records it as hook feedback, with Mewo's wrapping and instructions.
+pub fn phone_message(content: Option<&Value>) -> Option<String> {
+    let text = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| str_of(b, "type") == "text")
+            .map(|b| str_of(b, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let i = text.find(PHONE_MARK)?;
+    let rest = &text[i + PHONE_MARK.len()..];
+    let rest = rest.split("\n\n(Mewo on Fire").next().unwrap_or(rest);
+    let rest = rest.split("</system-reminder>").next().unwrap_or(rest);
+    let rest = rest.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Tags removed together with their content from user text; a
+/// `task-notification` is Claude Code's note (a background task ended, a
+/// hook's feedback), not something the user wrote.
 fn is_stripped_tag(name: &str) -> bool {
-    matches!(name, "system-reminder" | "ide_selection" | "ide_opened_file" | "browser_instruction")
+    matches!(
+        name,
+        "system-reminder" | "ide_selection" | "ide_opened_file" | "browser_instruction" | "task-notification"
+    )
         || name.starts_with("command-")
         || name.starts_with("local-command-")
 }
@@ -795,5 +829,32 @@ mod echo_tests {
         assert_eq!(strip_echo("📱 From your phone: hi\nHello."), "Hello.");
         assert_eq!(strip_echo("All tests pass."), "All tests pass.");
         assert_eq!(strip_echo("> 📱 From your phone: only this"), "");
+    }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// v4.0: Claude Code records a phone message as hook feedback; the chat
+    /// shows it as the phone's, and a background task's note not at all.
+    #[test]
+    fn phone_feedback_is_a_phone_item_and_task_notes_are_left_out() {
+        let phone = format!(
+            "<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"/x/mewo listen\": The user sent this message from their phone (via Mewo on Fire). {PHONE_MARK}check the build\n\n(Mewo on Fire: the user cannot see this message…)\n</system-reminder>"
+        );
+        let note = "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command done</summary>\n</task-notification>";
+        let lines = [
+            json!({"type": "user", "uuid": "u1", "message": {"content": phone}}),
+            json!({"type": "assistant", "uuid": "a1", "message": {"content": [{"type": "text", "text": "> 📱 From your phone: check the build\n\nIt builds."}]}}),
+            json!({"type": "user", "uuid": "u2", "message": {"content": note}}),
+            json!({"type": "user", "uuid": "u3", "message": {"content": "thanks"}}),
+        ];
+        let bytes = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        let t = parse(bytes.as_bytes(), 50);
+        let got: Vec<(&str, &str)> = t.items.iter().map(|i| (i.role.as_str(), i.text.as_str())).collect();
+        assert_eq!(got, vec![("phone", "check the build"), ("assistant", "It builds."), ("user", "thanks")]);
+        assert_eq!(t.first_prompt, "check the build");
     }
 }

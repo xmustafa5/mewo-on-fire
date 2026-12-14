@@ -29,9 +29,6 @@ const TAIL_BYTES: u64 = 512 * 1024;
 /// At most this many sessions of one project go to a phone (newest).
 pub const MAX_PROJECT_SESSIONS: usize = 200;
 const FIRST_PROMPT_CHARS: usize = 300;
-/// How `mewo listen` hands a phone message to Claude (listen.rs): the first
-/// message of a session started from the phone is found after it.
-const PHONE_MARK: &str = "Treat it exactly as if they had typed it in this session:\n\n";
 
 /// One past (or running) session, from its transcript.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -302,6 +299,9 @@ fn prompt_of(v: &Value) -> String {
         return String::new();
     }
     let content = v.get("message").and_then(|m| m.get("content"));
+    if let Some(message) = transcript::phone_message(content) {
+        return truncate_chars(&message, FIRST_PROMPT_CHARS);
+    }
     let text = match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(blocks)) => blocks
@@ -312,12 +312,6 @@ fn prompt_of(v: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     };
-    if let Some(i) = text.find(PHONE_MARK) {
-        let rest = &text[i + PHONE_MARK.len()..];
-        let rest = rest.split("\n\n(Mewo on Fire").next().unwrap_or(rest);
-        let rest = rest.split("</system-reminder>").next().unwrap_or(rest);
-        return truncate_chars(rest.trim(), FIRST_PROMPT_CHARS);
-    }
     if text.trim_start().starts_with("<task-notification>") {
         return String::new();
     }
@@ -350,7 +344,7 @@ mod tests {
     fn prompt_of_reads_typed_and_phone_messages() {
         let typed = json!({"type": "user", "message": {"content": "fix the rounding"}});
         assert_eq!(prompt_of(&typed), "fix the rounding");
-        let phone = json!({"type": "user", "message": {"content": format!("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"SessionStart:startup\": The user sent this message from their phone (via Mewo on Fire). {PHONE_MARK}add a login page\n\n(Mewo on Fire: start your reply…)\n</system-reminder>")}});
+        let phone = json!({"type": "user", "message": {"content": format!("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"SessionStart:startup\": The user sent this message from their phone (via Mewo on Fire). {}add a login page\n\n(Mewo on Fire: start your reply…)\n</system-reminder>", transcript::PHONE_MARK)}});
         assert_eq!(prompt_of(&phone), "add a login page");
         let note = json!({"type": "user", "message": {"content": "<task-notification>\n<summary>Background command done</summary>\n</task-notification>"}});
         assert_eq!(prompt_of(&note), "");

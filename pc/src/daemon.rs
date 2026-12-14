@@ -937,6 +937,13 @@ impl AppState {
                 items = tr.items;
             }
         }
+        // v4.0: a phone message the registry keeps shows once, as the
+        // registry has it; the transcript's copy (it may carry the picture
+        // files after the text) shows only when the registry lost it.
+        items.retain(|item| {
+            item.role != "phone"
+                || !phone.iter().any(|p| !p.text.trim().is_empty() && item.text.trim().starts_with(p.text.trim()))
+        });
         items.extend(phone);
         // Stable: transcript order is kept for equal timestamps.
         items.sort_by_key(|item| item.ts);
