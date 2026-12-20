@@ -126,7 +126,7 @@ fn extension_installed() -> bool {
 /// VS Code's windows (number, title); None when it is not running.
 fn status() -> Option<Vec<(u32, String)>> {
     let cli = cli()?;
-    let mut child = Command::new(cli)
+    let mut child = runner::with_desktop(&mut Command::new(cli))
         .arg("--status")
         .env("PATH", runner::session_path())
         .stdin(Stdio::null())

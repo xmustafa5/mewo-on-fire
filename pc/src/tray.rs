@@ -604,7 +604,7 @@ fn adler32(data: &[u8]) -> u32 {
 
 /// Run a desktop helper (`xdg-open`, `notify-send`) without waiting for it.
 fn spawn_helper(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
+    crate::runner::with_desktop(&mut Command::new(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

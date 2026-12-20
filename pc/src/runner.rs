@@ -306,10 +306,55 @@ pub(crate) fn outliving(program: &std::path::Path) -> Command {
         if let Some(run) = find_tool("systemd-run") {
             let mut c = Command::new(run);
             c.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(program);
+            with_desktop(&mut c);
             return c;
         }
     }
-    Command::new(program)
+    let mut c = Command::new(program);
+    with_desktop(&mut c);
+    c
+}
+
+/// The desktop's display for a program with windows (VS Code, a terminal,
+/// a browser). The daemon starts at boot, before the desktop session, and
+/// keeps the environment it started with, so it has no display; the
+/// user's systemd manager learns it when the session starts. Without a
+/// desktop session nothing is set.
+pub(crate) fn with_desktop(cmd: &mut Command) -> &mut Command {
+    for (k, v) in desktop_env() {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+fn desktop_env() -> Vec<(String, String)> {
+    const KEYS: [&str; 7] = [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_SESSION_TYPE",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ];
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let Some(systemctl) = find_tool("systemctl") else { return Vec::new() };
+    let Ok(out) = Command::new(systemctl)
+        .args(["--user", "show-environment"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(k, v)| KEYS.contains(k) && !v.is_empty() && !v.starts_with('$'))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 /// A tool on the session PATH (the daemon's own is short).
