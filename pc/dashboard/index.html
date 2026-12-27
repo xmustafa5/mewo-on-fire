@@ -1903,8 +1903,10 @@ function wireFlow(box, f) {
       if (a.gate === 'aligned') { const t = prompt('The alignment review was held: the estimates went through and the PRD draft and the decided spec are the basis for design. The design track the design lead picked (optional):', f.design_track || ''); if (t === null) return; mark.track = t.trim(); }
       else if (!confirm('The spec\'s decided version is saved: every question that blocks build or the pilot decided or waiting on a named person with a due date, and the independent check clean?')) return;
     }
+    let by = signerName;
+    if (a.kind === 'release' && !by) { const n = prompt('Who records the release? Your name goes in the PRD\'s changelog. Leave it empty to use the signature in RELEASE.md:', ''); if (n === null) return; by = n.trim(); }
     go.disabled = true; go.textContent = 'WORKING…';
-    const r = mark ? await daemon({ cmd: 'flow_set', feature: f.key, workspace: f.workspace, ...mark }) : await daemon({ cmd: 'flow_next', feature: f.key, workspace: f.workspace, name: signerName });
+    const r = mark ? await daemon({ cmd: 'flow_set', feature: f.key, workspace: f.workspace, ...mark }) : await daemon({ cmd: 'flow_next', feature: f.key, workspace: f.workspace, name: by });
     go.textContent = r.ok ? 'DONE' : 'FAILED'; if (!r.ok) alert(r.error || 'Could not do it'); setTimeout(refreshFeatures, 800);
   };
   const signMe = box.querySelector('#fl-sign'); if (signMe) signMe.onclick = () => {

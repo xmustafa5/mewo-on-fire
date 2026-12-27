@@ -551,13 +551,9 @@ impl AppState {
                 Err(e) => json!({"ok": false, "error": e}),
             },
             "release" => {
-                // Checklist K is the app owner's (policy V1.5).
-                let name = if by.is_empty() {
-                    flow::role_named(ws, "App owner").map(|r| r.name).filter(|n| !n.is_empty()).or_else(|| Some(f.app_owner.clone()).filter(|n| !n.is_empty())).unwrap_or_else(|| "App owner".to_string())
-                } else {
-                    by.to_string()
-                };
-                match flow::release(ws, f, &name) {
+                // Nobody signs for a person who did not press it: with no
+                // name, the signature is the one RELEASE.md holds.
+                match flow::release(ws, f, by) {
                     Ok(v) => v,
                     Err(e) => json!({"ok": false, "error": e}),
                 }

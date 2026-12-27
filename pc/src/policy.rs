@@ -250,10 +250,17 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let started = Instant::now();
+    // Most git calls end within 2 ms and one read of a workspace makes
+    // hundreds: look again soon, then less and less often. A fixed 25 ms
+    // made that read longer than its 12 s limit, which looks like a hang.
+    let mut nap = Duration::from_millis(1);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < GIT_TIMEOUT => std::thread::sleep(Duration::from_millis(25)),
+            Ok(None) if started.elapsed() < GIT_TIMEOUT => {
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(Duration::from_millis(25));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -2983,5 +2990,25 @@ mod plan_status_tests {
         assert_eq!(sh(&ws, &["status", "--porcelain"]), status);
         assert_eq!(fs::read_to_string(ws.join("plan/SESSION_PLAN.md")).unwrap(), PLAN);
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+
+    /// One read of a workspace runs hundreds of git calls inside a 12 s
+    /// limit, so a call may not cost a fixed 25 ms wait.
+    #[test]
+    fn a_quick_git_call_returns_quickly() {
+        let fastest = (0..20)
+            .map(|_| {
+                let t = Instant::now();
+                assert!(git(&std::env::temp_dir(), &["--version"]).is_some());
+                t.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(20), "{fastest:?}");
     }
 }

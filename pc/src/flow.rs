@@ -574,7 +574,12 @@ pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session
     }
     if f.released {
         if flow.released_at == 0 {
-            return action("release", 12, "Record the release", "The PRD's status becomes Released, with a changelog row; RELEASE.md is the release record.");
+            let mut a = action("release", 12, "Record the release", "The PRD's status becomes Released, with a changelog row; RELEASE.md is the release record.");
+            if let Some(why) = release_hold(ws, f, flow) {
+                a.auto = false;
+                a.detail = why;
+            }
+            return a;
         }
         if flow.closed_at == 0 {
             let mut a = action("close", 12, "Merge and close the branches", format!("Merge {} into main in torch-main and every code repository it touches, then delete it.", f.branch));
@@ -1237,23 +1242,142 @@ pub fn sign_brief(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
     Ok(json!({"ok": true, "file": file, "committed": committed, "note": "Edit the Apps Catalog in the same session (policy V1.5 5.0)."}))
 }
 
+/// Who signed Checklist K, as RELEASE.md says it.
+struct Signature {
+    role: String,
+    name: String,
+    date: String,
+}
+
+/// The signature of a signed Checklist K: the app owner's (who signs it
+/// under policy V1.5), else the first one the record holds. None when the
+/// gate is waived, or is only ticked.
+fn production_signature(f: &Feature) -> Option<Signature> {
+    let gate = f.gates.iter().find(|g| g.id == "production" && g.signed)?;
+    let mut all = gate.signatures.iter().filter_map(|s| {
+        let v = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let s = Signature { role: v("role"), name: v("name"), date: v("date") };
+        (is_person(&s.name) && !s.date.is_empty()).then_some(s)
+    });
+    let first = all.next()?;
+    if first.role.eq_ignore_ascii_case("app owner") {
+        return Some(first);
+    }
+    Some(all.find(|s| s.role.eq_ignore_ascii_case("app owner")).unwrap_or(first))
+}
+
+/// Autopilot is not a person: it never signs.
+fn is_person(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && !n.eq_ignore_ascii_case("autopilot")
+}
+
+/// The lines of a PRD that hold its header table, as `prd_signed` reads it:
+/// a `Status` row further down belongs to a table of the text.
+const PRD_HEADER: usize = 40;
+
+/// The value of a `| key | value |` row of the PRD's header.
+fn header_value(text: &str, key: &str) -> Option<String> {
+    text.lines().take(PRD_HEADER).find_map(|l| {
+        let c: Vec<&str> = l.trim().strip_prefix('|')?.trim_end_matches('|').split('|').map(str::trim).collect();
+        (c.len() == 2 && c[0].eq_ignore_ascii_case(key)).then(|| c[1].to_string())
+    })
+}
+
+/// The PRD's header says it is released ("Released", or "Released
+/// 2026-12-23 (app 0.5.0)" written by hand).
+fn says_released(text: &str) -> bool {
+    header_value(text, "Status").map(|v| v.trim_matches('*').trim().to_ascii_lowercase().starts_with("released")).unwrap_or(false)
+}
+
+/// The release is on record: this PRD says so, or a newer version of it
+/// does (the plan may still name the version it was built from).
+fn release_on_record(path: &Path, text: &str) -> bool {
+    if says_released(text) {
+        return true;
+    }
+    const MARKER: &str = "_prd_v";
+    let name = file_name_of(path).to_ascii_lowercase();
+    let Some((family, _)) = name.rsplit_once(MARKER) else { return false };
+    let Some(version) = policy::doc_version(&name, MARKER) else { return false };
+    let Some(files) = path.parent().and_then(|d| fs::read_dir(d).ok()) else { return false };
+    files.flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+        n.ends_with(".md")
+            && n.rsplit_once(MARKER).map(|(x, _)| x == family).unwrap_or(false)
+            && policy::doc_version(&n, MARKER).map(|v| v > version).unwrap_or(false)
+            && fs::read_to_string(e.path()).map(|t| says_released(&t)).unwrap_or(false)
+    })
+}
+
+/// Why autopilot does not record the release by itself; None when it may.
+fn release_hold(ws: &Path, f: &Feature, flow: &FlowState) -> Option<String> {
+    let Some((path, _, _)) = find_prd(ws, f) else {
+        return Some("No PRD file is found for this feature. Pick its PRD first.".to_string());
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => return Some(format!("{} cannot be read: {e}", file_name_of(&path))),
+    };
+    if release_on_record(&path, &text) {
+        return None;
+    }
+    if let Err(e) = released_text(&text, production_signature(f).as_ref(), "", &today()) {
+        return Some(e);
+    }
+    if flow.history.iter().rev().find(|j| j.kind == "release").map(|j| j.undone).unwrap_or(false) {
+        return Some("The release was recorded and then rolled back. Press it to record it again.".to_string());
+    }
+    let on = policy::branch_of(&ws.to_string_lossy());
+    if on.is_empty() {
+        return Some("torch-main's branch cannot be read right now. Autopilot records the release when it can.".to_string());
+    }
+    if on != f.branch {
+        return Some(format!("torch-main is on '{on}'. Autopilot records the release in the PRD when it is on {}.", f.branch));
+    }
+    None
+}
+
+/// The PRD with its release recorded. A person who records it signs the
+/// row. For autopilot, or when nobody is named, the row carries the
+/// signature and the date of RELEASE.md.
+fn released_text(text: &str, signed: Option<&Signature>, by: &str, today: &str) -> Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let version = header_value(text, "Version").unwrap_or_else(|| "V1.0".to_string());
+    let by = by.trim();
+    let row = if is_person(by) {
+        format!("| {version} | {today} | {by} | Released to production (policy Checklist K). | {by} (app owner), {today} |")
+    } else {
+        let s = signed.ok_or_else(|| "RELEASE.md names nobody who signed Checklist K. A person records the release, with their name.".to_string())?;
+        format!("| {version} | {} | Mewo, from RELEASE.md | Released to production (policy Checklist K). | {}: {}, {} |", s.date, s.role, s.name, s.date)
+    };
+    let header = lines.len().min(PRD_HEADER);
+    if !set_header(&mut lines[..header], "Status", "Released") {
+        return Err("The PRD has no Status row in its header. Record the release there by hand.".to_string());
+    }
+    add_changelog_row(&mut lines, &row);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
 /// After Checklist K: the PRD's status becomes Released, with a changelog
 /// row (policy V1.5 10.4); RELEASE.md is the release record. The Register
-/// holds decisions only (V1.3), so it gets no row.
+/// holds decisions only (V1.3), so it gets no row. When the PRD, or a newer
+/// version of it, already says Released, no file changes: the step is only
+/// marked done.
 pub fn release(ws: &Path, f: &Feature, name: &str) -> Result<Value, String> {
     let (path, _, _) = find_prd(ws, f).ok_or_else(|| "No PRD file found for this feature".to_string())?;
     let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let date = today();
-    let version = lines
-        .iter()
-        .find_map(|l| l.trim().strip_prefix("| Version |"))
-        .map(|v| v.trim().trim_end_matches('|').trim().to_string())
-        .unwrap_or_else(|| "V1.0".to_string());
-    set_header(&mut lines, "Status", "Released");
-    add_changelog_row(&mut lines, &format!("| {version} | {date} | {} | Released to production (policy Checklist K). | {} (app owner), {date} |", name.trim(), name.trim()));
-    let mut out = lines.join("\n");
-    out.push('\n');
+    if release_on_record(&path, &text) {
+        update(ws, &f.key, |s| {
+            s.released_at = now_ms();
+            s.note("The PRD already says Released: left as it is");
+        });
+        policy::invalidate();
+        return Ok(json!({"ok": true, "already": true, "committed": false}));
+    }
+    let out = released_text(&text, production_signature(f).as_ref(), name, &today())?;
     fs::write(&path, out).map_err(|e| e.to_string())?;
     let rel_ws = path.strip_prefix(ws).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let files = vec![rel_ws];
@@ -1731,4 +1855,161 @@ fn new_feature_native(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
         "note": why,
         "output": format!("Branch {branch} created in torch-main{}. Record folder: {dir}", if branched.is_empty() { String::new() } else { format!(" and in {}", branched.join(", ")) }),
     })
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::policy::Gate;
+
+    const RELEASED: &str = "# PRD\n\n| Field | Value |\n|---|---|\n| Version | V1.1 |\n| Status | Released 2026-12-23 (the back end, Document Center app 0.5.0 and Sales app 0.6.0) |\n\n## Changelog\n\n| Version | Date | Author | Changes | Approved by |\n|---|---|---|---|---|\n| V1.0 | 2026-12-21 | Mustafa.M | Signed. | Mustafa.M (app owner), 2026-12-21 |\n| V1.1 | 2026-12-23 | Mustafa.M, with Claude | Status: released 23 Dec 2026 | Mustafa.M, app owner |\n\n## Scope\n";
+
+    fn signed_prd() -> String {
+        RELEASED.replace("Released 2026-12-23 (the back end, Document Center app 0.5.0 and Sales app 0.6.0)", "Signed").replace("| V1.1 | 2026-12-23 | Mustafa.M, with Claude | Status: released 23 Dec 2026 | Mustafa.M, app owner |\n", "")
+    }
+
+    fn feature(gate: Gate) -> Feature {
+        Feature { key: "test-app/thing".into(), app: "test-app".into(), slug: "thing".into(), branch: "feature/test-app-thing".into(), released: true, step: 12, gates: vec![gate], ..Feature::default() }
+    }
+
+    fn production(signatures: Vec<Value>, signed: bool, waived: bool) -> Gate {
+        Gate { id: "production".into(), signatures, signed, waived, ..Gate::default() }
+    }
+
+    fn sig(role: &str, name: &str, date: &str) -> Value {
+        json!({"role": role, "name": name, "date": date})
+    }
+
+    fn mustafa() -> Gate {
+        production(vec![sig("App owner", "Mustafa.M", "2026-12-23")], true, false)
+    }
+
+    fn waived() -> Gate {
+        production(vec![], false, true)
+    }
+
+    /// A workspace on the feature's branch with these PRD files.
+    fn workspace(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+        let ws = std::env::temp_dir().join(format!("mewo-release-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        let dir = ws.join("torch-product/Business OS/Business OS - apps/Test App/PRD");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&ws).args(["init", "-q", "-b", "feature/test-app-thing"]).status().unwrap().success());
+        for (n, text) in files {
+            fs::write(dir.join(n), text).unwrap();
+        }
+        (ws, dir)
+    }
+
+    /// `(auto, detail)` of the release action.
+    fn next(ws: &Path, f: &Feature, flow: &FlowState) -> (bool, String) {
+        let a = next_action(ws, f, flow, &[]);
+        assert_eq!(a.kind, "release");
+        (a.auto, a.detail)
+    }
+
+    #[test]
+    fn the_header_says_whether_it_is_released() {
+        assert!(says_released(RELEASED));
+        assert!(says_released("| Status | **Released** |"));
+        assert!(!says_released(&signed_prd()));
+        assert!(!says_released("| Status | Signed |\n\n| Status | Released |"));
+        // A Status row of a table in the text is not the header.
+        let body = format!("# PRD\n{}| Status | Active toggle |\n", "text\n".repeat(60));
+        assert_eq!(header_value(&body, "Status"), None);
+        assert!(released_text(&body, None, "Mustafa.M", "2026-12-27").unwrap_err().contains("no Status row"));
+    }
+
+    #[test]
+    fn a_release_on_record_is_not_written_again() {
+        let old = signed_prd();
+        let (ws, dir) = workspace("record", &[("Test_App_Thing_PRD_V1.1.md", RELEASED)]);
+        assert!(release_on_record(&dir.join("Test_App_Thing_PRD_V1.1.md"), RELEASED));
+        // Autopilot may mark the step done, whoever signed and on any branch.
+        let mut f = feature(waived());
+        f.branch = "feature/another".into();
+        assert!(next(&ws, &f, &FlowState::default()).0);
+
+        // The plan names an old version; a newer one records the release.
+        fs::write(dir.join("Test_App_Other_PRD_V0.1.md"), &old).unwrap();
+        fs::write(dir.join("Test_App_Other_PRD_V0.4.md"), RELEASED).unwrap();
+        assert!(release_on_record(&dir.join("Test_App_Other_PRD_V0.1.md"), &old));
+        // An older version, or another part's PRD, does not count.
+        fs::write(dir.join("Test_App_Other_PRD_V0.10.md"), &old).unwrap();
+        assert!(!release_on_record(&dir.join("Test_App_Other_PRD_V0.10.md"), &old));
+        fs::write(dir.join("Test_App_Third_PRD_V0.1.md"), &old).unwrap();
+        assert!(!release_on_record(&dir.join("Test_App_Third_PRD_V0.1.md"), &old));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn autopilot_records_the_signature_of_the_release_record() {
+        let f = feature(production(vec![sig("CEO", "Deaa", "2026-12-22"), sig("App owner", "Mustafa.M", "2026-12-23")], true, false));
+        for by in ["autopilot", ""] {
+            let out = released_text(&signed_prd(), production_signature(&f).as_ref(), by, "2026-12-27").unwrap();
+            assert!(!out.to_ascii_lowercase().contains("autopilot"));
+            assert!(!out.contains("2026-12-27"));
+            assert!(out.contains("| Status | Released |\n"));
+            // One row, right after the last one of the changelog.
+            assert!(out.contains("| V1.0 | 2026-12-21 | Mustafa.M | Signed. | Mustafa.M (app owner), 2026-12-21 |\n| V1.1 | 2026-12-23 | Mewo, from RELEASE.md | Released to production (policy Checklist K). | App owner: Mustafa.M, 2026-12-23 |\n\n## Scope\n"));
+        }
+    }
+
+    #[test]
+    fn autopilot_writes_nothing_when_nobody_signed() {
+        for gate in [
+            waived(),
+            production(vec![], true, false),
+            production(vec![sig("App owner", "Mustafa.M", "")], true, false),
+            production(vec![sig("App owner", "Mustafa.M", "2026-12-23")], false, false),
+            production(vec![sig("App owner", "autopilot", "2026-12-23")], true, false),
+        ] {
+            let s = production_signature(&feature(gate));
+            assert!(s.is_none());
+            assert!(released_text(&signed_prd(), s.as_ref(), "autopilot", "2026-12-27").is_err());
+            assert!(released_text(&signed_prd(), s.as_ref(), " ", "2026-12-27").is_err());
+        }
+    }
+
+    #[test]
+    fn a_person_who_records_it_signs_it_as_before() {
+        for gate in [waived(), production(vec![sig("CEO", "Deaa", "2026-12-22")], true, false)] {
+            let out = released_text(&signed_prd(), production_signature(&feature(gate)).as_ref(), " Mustafa.M ", "2026-12-27").unwrap();
+            assert!(out.contains("| Status | Released |\n"));
+            assert!(out.contains("| V1.1 | 2026-12-27 | Mustafa.M | Released to production (policy Checklist K). | Mustafa.M (app owner), 2026-12-27 |\n"));
+        }
+    }
+
+    #[test]
+    fn autopilot_holds_a_release_it_must_not_write() {
+        let (ws, dir) = workspace("hold", &[("Test_App_Thing_PRD_V1.1.md", &signed_prd())]);
+        let flow = FlowState::default();
+        assert!(next(&ws, &feature(mustafa()), &flow).0);
+
+        let (auto, why) = next(&ws, &feature(waived()), &flow);
+        assert!(!auto && why.contains("names nobody"), "{why}");
+
+        let mut f = feature(mustafa());
+        f.branch = "feature/another".into();
+        let (auto, why) = next(&ws, &f, &flow);
+        assert!(!auto && why.contains("torch-main is on 'feature/test-app-thing'"), "{why}");
+
+        // A folder whose branch git cannot tell.
+        let (bare, _) = workspace("no-branch", &[("Test_App_Thing_PRD_V1.1.md", &signed_prd())]);
+        fs::remove_dir_all(bare.join(".git")).unwrap();
+        let (auto, why) = next(&bare, &feature(mustafa()), &flow);
+        assert!(!auto && why.contains("cannot be read right now"), "{why}");
+        let _ = fs::remove_dir_all(&bare);
+
+        // A person rolled it back: autopilot does not do it again.
+        let undone = |undone: bool| FlowState { history: vec![Journal { kind: "release".into(), undone, ..Journal::default() }], ..FlowState::default() };
+        let (auto, why) = next(&ws, &feature(mustafa()), &undone(true));
+        assert!(!auto && why.contains("rolled back"), "{why}");
+        assert!(next(&ws, &feature(mustafa()), &undone(false)).0);
+
+        fs::remove_file(dir.join("Test_App_Thing_PRD_V1.1.md")).unwrap();
+        let (auto, why) = next(&ws, &feature(mustafa()), &flow);
+        assert!(!auto && why.contains("No PRD file"), "{why}");
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

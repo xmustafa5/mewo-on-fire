@@ -1331,6 +1331,12 @@ the PRD's app owner.
   V1.0 signed by hand is removed in one commit.
 - `release {name}` writes the app owner into the changelog row; the
   Register gets no "Released on".
+  When the PRD, or a newer version of it, already says "Released" in its
+  header, no file changes (`already: true`). Autopilot, or a `name` left
+  empty, never signs: the row carries the name, role and date of Checklist K
+  in RELEASE.md. Autopilot holds the step (`auto` false, the reason in
+  `detail`) when RELEASE.md names nobody, no PRD is found, torch-main is on
+  another branch, or a person rolled the release back.
 
 ## Marks
 
