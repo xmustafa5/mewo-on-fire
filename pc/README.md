@@ -245,8 +245,17 @@ first; the conversation is kept, and **Open again** goes on with it in a new
 terminal window. **Explain it in a new session**, on a question, opens a new
 Claude Code window in the same folder: it checks the latest changes and
 explains the question and what each answer means. It cannot edit files, and
-the session that asks is not told. A session on a paired PC can only be
+the session that asks is not told. The phone app has the same
+button. A session on a paired PC can only be
 answered and merged from here.
+
+In the message box, `/` lists the commands and skills of that session. Claude
+Code's own ones such as `/compact` and `/model` only work in the session's
+window: picking one shows it. **Quote** on a message, or on words you select,
+puts them into your message. **Side questions** (or `/btw`) asks a copy of the
+conversation something: the session is not told and goes on as it is. Each
+question reads the whole conversation, which counts towards your usage. **A−**
+and **A+** (⌘− and ⌘+, ⌘0 for the original) change the text size.
 
 **To send** lists the messages your sessions asked you to send to other
 people, from this PC and its paired PCs, grouped by person: pick a name to

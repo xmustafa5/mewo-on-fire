@@ -590,6 +590,17 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     return null;
   }
 
+  /// The session a request comes from (it names the first 8 characters of the
+  /// id); null when the PC did not list it.
+  SessionEntry? sessionOfRequest(PendingRequest r) {
+    final short = r.request.session;
+    if (short.isEmpty) return null;
+    for (final e in sessions) {
+      if (e.pcId == r.pcId && e.session.id.startsWith(short)) return e;
+    }
+    return null;
+  }
+
   ChatState? chatOf(String pcId, String sessionId) => _chats[sessionKey(pcId, sessionId)];
 
   /// What to offer as the next message (v1.5): the suggestions of Claude's
@@ -1426,6 +1437,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       return '';
     }
     return '${r['error'] ?? 'Could not open it'}';
+  }
+
+  /// v4.16: has a new session on [pcId] explain [text], what [sessionId] asks
+  /// or wrote. The new session's id ('' when it has not reported yet), or
+  /// the error.
+  Future<({String error, String sessionId})> explain(String pcId, String sessionId, String text) async {
+    final r = await policy(pcId, 'explain', {'session_id': sessionId, 'text': text}, timeout: const Duration(seconds: 60));
+    if (r['ok'] == true) {
+      await refreshSessions();
+      return (error: '', sessionId: '${r['session_id'] ?? ''}');
+    }
+    final e = '${r['error'] ?? 'Could not open it'}';
+    // A daemon from before v4.16 says nothing at all.
+    return (error: e.startsWith('No answer') ? '$e. Is Mewo on Fire up to date there?' : e, sessionId: '');
   }
 
   // ---- pull requests (v1.6) ----

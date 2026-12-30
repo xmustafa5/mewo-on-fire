@@ -283,17 +283,18 @@ pub fn resume(folder: &str, session: &str, prompt: Option<&str>, title: &str, re
 /// v4.12: a new session in a terminal window that explains something in
 /// `folder`. It has no tools to edit files, and asks before it runs
 /// anything that is not only reading: another session may be at work there.
-pub fn explain(folder: &str, prompt: &str, title: &str) -> Result<u32, String> {
+/// `session` is the id it gets, so whoever asked can open its chat.
+pub fn explain(folder: &str, session: &str, prompt: &str, title: &str) -> Result<u32, String> {
     ready()?;
     let bin = claude_bin().ok_or_else(|| format!("Claude Code is not installed on {HERE}"))?;
-    in_terminal(&bin, folder, "explain", title, &explain_args(prompt))
+    in_terminal(&bin, folder, "explain", title, &explain_args(session, prompt))
 }
 
 /// With `=`: the option takes every word after it otherwise, the prompt too.
 const NO_EDITS: &str = "--disallowedTools=Edit,Write,NotebookEdit";
 
-fn explain_args(prompt: &str) -> [&str; 2] {
-    [NO_EDITS, prompt]
+fn explain_args<'a>(session: &'a str, prompt: &'a str) -> [&'a str; 4] {
+    ["--session-id", session, NO_EDITS, prompt]
 }
 
 /// Claude Code with `args` in a terminal window of its own, in `folder`.
@@ -361,7 +362,7 @@ mod resume_tests {
         assert_eq!(run(&["--resume", "5e55-01"]), "--resume 5e55-01");
         assert_eq!(run(&["--resume", "5e55-01", "Try again"]), "--resume 5e55-01 Try again");
         // What another session wrote is only text here, whatever is in it.
-        assert_eq!(run(&explain_args("Why \"$(touch bad)\" or `touch bad`; it's $HOME?")), "--disallowedTools=Edit,Write,NotebookEdit Why \"$(touch bad)\" or `touch bad`; it's $HOME?");
+        assert_eq!(run(&explain_args("5e55-02", "Why \"$(touch bad)\" or `touch bad`; it's $HOME?")), "--session-id 5e55-02 --disallowedTools=Edit,Write,NotebookEdit Why \"$(touch bad)\" or `touch bad`; it's $HOME?");
         assert!(fs::read_to_string(&pid).unwrap().trim().parse::<u32>().is_ok());
         // Given up on: a window that comes late starts nothing.
         fs::write(dir.join("pid.late"), "").unwrap();

@@ -2,9 +2,11 @@
 //! See ../PROTOCOL.md for the wire contract.
 
 mod artifacts;
+mod aside;
 mod ask;
 mod cli;
 mod clock;
+mod commands;
 mod config;
 mod console_prefs;
 mod control;

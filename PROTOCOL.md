@@ -944,7 +944,7 @@ has been idle in it for 10 minutes. The window stays open, merged or not,
 while the session is blocked: it said BLOCKED, or its Status in the plan
 was Blocked, and no reply since starts with UNBLOCKED or is the closing
 report of a merged session. It also stays open when its last reply asks
-something, when its last turn did not finish, and when another conversation
+something, when its report left the user something (v4.17), when its last turn did not finish, and when another conversation
 was opened in it. The feature's notes say so once.
 `flow.build.close_done` carries the setting, null where it does not apply.
 
@@ -1899,6 +1899,7 @@ left out when the session came to rest in order, and always while
 | `stopped` | Esc or Ctrl+C while Claude worked | left with Ctrl+C, Ctrl+D or /exit | Stopped |
 | `gone` | | the process went without a word while at work: a crash, a kill | Closed, with a line that says so |
 | `restart` | | the computer restarted while it was at work | Closed, with a line that says so |
+| `tidied` (v4.17) | | Mewo closed its window ("Close finished windows") | Closed, with a line that says so |
 
 A window that was closed is `ended` with no `outcome`. Claude Code gives
 Ctrl+C, Ctrl+D and /exit one reason (`prompt_input_exit`), so they are not
@@ -2192,7 +2193,7 @@ wire to a phone or a paired PC. This PC's sessions only.
   ordinary permissions. The session that asks is not told or answered.
 - Mewo knows it by the start of its first message and counts it to the
   feature, never to a plan session: the autopilot leaves it alone.
-- This PC's sessions only. Console only; nothing new on the wire.
+- This PC's sessions only. Console only; nothing new on the wire (the phone: v4.16).
 
 # v4.13 — a session that waits for its agents is at work
 
@@ -2225,3 +2226,66 @@ wire to a phone or a paired PC. This PC's sessions only.
   from before sends no `rev`, so the app sends no `have`.
 - The app asks for features, windows, projects and pull requests again only
   while the screen that shows them is in front.
+
+# v4.15 — writing to a session from the Sessions view
+
+Console only, this PC's sessions only; nothing new on the wire to a phone or
+a paired PC.
+
+- `{"cmd": "session_commands", "id"}` → `{"ok": true, "commands": [{"name",
+  "about", "hint"?, "aliases"?, "window"?}]}`: what can be typed after "/" in
+  the session. Claude Code itself is asked, started in the session's folder
+  with hooks off (`initialize`; no message, nothing saved), and the answer is
+  kept for ten minutes. A message wakes Claude as a hook's note, so Claude runs
+  a command with its Skill tool. `window`: one of Claude Code's own that only
+  works where it is typed (`/compact`, `/model`…); the page does not send it.
+- A message, from the console or a phone, that is a command with
+  `disable-model-invocation` goes to Claude with a note: the user typed it, and
+  which file to follow. As every note it starts with `\n\n(Mewo on Fire`, and
+  neither the chat nor the echo line shows it.
+- `{"cmd": "session_aside", "id", "text", "after"?}` → `{"ok": true, "n"}`: a
+  side question. A copy of the conversation answers (`claude -p --resume
+  --fork-session --no-session-persistence`): the session is not told and its
+  transcript is not touched. The copy has Read, Grep and Glob only, no MCP
+  servers and no hooks, so it is never listed as a session. `after` goes on
+  from side question `n`. At most three at once, five minutes each.
+- `{"cmd": "session_asides", "id"}` → `{"ok": true, "asides": [{"n", "ts",
+  "turns": [{"q", "a", "state", "error"}]}]}`, `state` being `working` (`a`
+  grows), `done`, `failed` or `stopped`. Kept in memory: a restart of the
+  daemon forgets them.
+- `{"cmd": "session_aside_stop", "n", "remove"?}` stops an answer; with
+  `remove` it leaves the list too.
+- Quoting (as from the phone, v1.3) and the text size are the page's own.
+
+# v4.16 — a question explained by a new session, from the phone
+
+- Phone → PC: `{"type": "explain", "client_id", "session_id", "text"}`. The
+  same as `session_explain` (v4.12): the window opens on the PC.
+- PC → phone: `{"type": "explain_result", "client_id", "ok", "session_id",
+  "error"?}`. `session_id` is the new session, whose chat the phone opens. The
+  PC answers when it knows that session, up to 20 seconds after the window
+  opened; `""` when it had not reported by then. Other frames are served
+  meanwhile.
+- `session_explain` answers with `session_id` too: Mewo chooses the id
+  (`claude --session-id`).
+- A daemon from before says nothing: the app gives up after 60 seconds and
+  says that the PC may need an update.
+
+# v4.17 — a window that waits for you stays open
+
+"Close finished windows" closed merged sessions whose report still had points
+under "Waiting for you", and the Reports tab listed them as finished.
+
+- A build session waits for the user when its last reply with a part "Waiting
+  for you" says anything there but "Nothing". A reply without that part changes
+  nothing. Its window stays open until the session gives its report again with
+  "Nothing" there, or the user settles it.
+- `reports`: each item also has `session_id`, `waits` (as above, and not
+  settled) and `settled`. The page lists one that waits under "Not finished".
+- `{"cmd": "report_settled", "id", "on"?}` → `{"ok": true}`: the user has dealt
+  with it (`on: false`: not after all). `id` as in `reports`. A later report
+  that leaves something waits again.
+- `outcome: "tidied"` with `ended`, and `session_end` with `detail: "tidied"`:
+  Mewo closed the window, not the user.
+- The worktree of a merged session is removed only when no session is open in
+  it. `session_resume` makes it again when it is gone.

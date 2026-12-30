@@ -433,6 +433,11 @@ async fn handle_frame(
         "get_projects" => handle_projects(state, sink, &msg).await,
         "get_project_sessions" => handle_project_sessions(state, sink, &msg).await,
         "open_on_pc" => handle_open_on_pc(state, device, later, &msg).await,
+        // v4.16: a new session explains what this one asks or wrote.
+        "explain" => {
+            handle_explain(state, device, later, &msg);
+            Ok(())
+        }
         // v3.7: Claude's questions in plain Arabic, with the option to pick.
         "translate" => {
             let client_id = str_field(&msg, "client_id").to_string();
@@ -596,6 +601,43 @@ async fn handle_open_on_pc(state: &AppState, device: &Device, later: &mpsc::Unbo
         }));
     });
     Ok(())
+}
+
+/// How long the phone's answer waits for the new session to report itself:
+/// its chat is empty until then.
+const EXPLAIN_SEEN: Duration = Duration::from_secs(20);
+
+/// `explain` → `explain_result` (v4.16): the console's "Explain it in a new
+/// session" (desk.rs) from the phone. The window opens on this PC; the result
+/// comes once Mewo knows the new session, with its `session_id` so the phone
+/// opens its chat, or with an empty one when it has not reported yet.
+fn handle_explain(state: &Arc<AppState>, device: &Device, later: &mpsc::UnboundedSender<Value>, msg: &Value) {
+    let field = |k: &str| str_field(msg, k).to_string();
+    let (client_id, id, text) = (field("client_id"), field("session_id"), field("text"));
+    eprintln!("mewo: device {} ({}) has session {} explained", device.id, device.name, id.chars().take(8).collect::<String>());
+    let (state, later) = (state.clone(), later.clone());
+    tokio::spawn(async move {
+        let mut v = crate::desk::explain(&state, &id, &text).await;
+        let new = str_field(&v, "session_id").to_string();
+        if !new.is_empty() && !wait_until(EXPLAIN_SEEN, || state.session_list().iter().any(|s| s.id == new && !s.empty)).await {
+            v["session_id"] = json!("");
+        }
+        v["type"] = json!("explain_result");
+        v["client_id"] = json!(client_id);
+        let _ = later.send(v);
+    });
+}
+
+/// Whether `seen` came true within `limit`; looked at twice a second.
+async fn wait_until(limit: Duration, seen: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while !seen() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    true
 }
 
 /// `get_prs` → `prs` (v1.6): the open pull requests of the session's
@@ -975,6 +1017,20 @@ mod tests {
         let hash = |v: Value| { let mut h = Sha256::new(); digest(&v, &mut h); h.finalize() };
         assert_eq!(hash(json!({"a": 1, "b": 2})), hash(json!({"b": 2, "a": 1})));
         assert_ne!(hash(json!(["ab", "c"])), hash(json!(["a", "bc"])));
+    }
+
+    /// v4.16: whatever comes of it, the phone that asked gets one answer.
+    #[tokio::test]
+    async fn a_phone_that_wants_something_explained_is_answered() {
+        let state = Arc::new(test_state("server-explain"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (text, error) in [("Which one?", "does not know this session"), ("  ", "nothing to explain")] {
+            handle_explain(&state, &hub(), &tx, &json!({"type": "explain", "client_id": "c1", "session_id": "5e55", "text": text}));
+            let v = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+            assert_eq!((&v["type"], &v["client_id"], &v["ok"]), (&json!("explain_result"), &json!("c1"), &json!(false)));
+            assert!(v["error"].as_str().unwrap().contains(error), "{v}");
+        }
+        assert!(wait_until(Duration::ZERO, || true).await && !wait_until(Duration::ZERO, || false).await);
     }
 
     #[test]

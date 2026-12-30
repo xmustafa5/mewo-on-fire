@@ -7,8 +7,9 @@
 //! process (`~/.claude/sessions/<pid>.json`), not from the hooks' session
 //! list, which loses track in a restart of the daemon. Anything not plainly
 //! idle keeps its window, and so does the window the user is in. So does a
-//! session that is blocked, merged or not, until it says it is not, and one
-//! whose last reply asks something (`holds`).
+//! session that is blocked, merged or not, until it says it is not, one whose
+//! last reply asks something, and one whose report still waits for the user
+//! (`holds`).
 //! The conversation stays on disk; the note says which one it was.
 
 use std::path::{Path, PathBuf};
@@ -96,6 +97,9 @@ static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
 static SEEN: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 /// Notes said once, not every half minute.
 static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Conversations whose window Mewo closes itself: their SessionEnd hook says
+/// only "other", as for a window closed by hand.
+static CLOSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Features with a pass queued or at work.
 static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// One pass at a time on this Mac.
@@ -108,6 +112,15 @@ fn once(what: String) -> bool {
     }
     said.push(what);
     true
+}
+
+/// v4.17: whether this session ends because Mewo closes its window. Asked
+/// once, by its SessionEnd: opened again, it is the user's to close.
+pub fn closed_by_mewo(session_id: &str) -> bool {
+    let mut closed = lock(&CLOSED);
+    let known = closed.len();
+    closed.retain(|x| x != session_id);
+    closed.len() != known
 }
 
 /// Whether Claude Code's record of the process says: this run's session,
@@ -247,8 +260,9 @@ pub fn see_blocked(ws: &Path, f: &Feature, st: &FlowState) {
 /// Why a merged, quiet session keeps its window, if it does. In doubt it
 /// does: a window too many is closed by hand, a lost one is lost.
 /// `plan`: the plan says Blocked. `at`: when it last turned to that during
-/// this run, or 0; Mewo may have written "Merged" over it since.
-fn holds(plan: bool, at: u64, stand: Option<Stand>) -> Option<&'static str> {
+/// this run, or 0; Mewo may have written "Merged" over it since. `settled`:
+/// when the user said that what its report left for them is settled, or 0.
+fn holds(plan: bool, at: u64, settled: u64, stand: Option<Stand>) -> Option<&'static str> {
     let Some(s) = stand else { return Some("its conversation could not be read") };
     if !s.own {
         return Some("another conversation was opened in it");
@@ -262,7 +276,10 @@ fn holds(plan: bool, at: u64, stand: Option<Stand>) -> Option<&'static str> {
     if s.open {
         return Some("its last turn did not finish");
     }
-    s.asks.then_some("its last reply asks you something")
+    if s.asks {
+        return Some("its last reply asks you something");
+    }
+    (s.waits > settled).then_some("its report waits for you. Answer in its window, or press Settled at its report in the Reports tab")
 }
 
 /// Whether a pass has anything to look at: an ended session whose window is
@@ -429,14 +446,20 @@ fn pass(ws: &Path, f: &Feature, st: &FlowState, id: &str) {
         let talk = record(pid).and_then(|r| r.get("sessionId").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
         let plan = f.plan.iter().flat_map(|p| &p.sessions).any(|s| s.n == n && says_blocked(&s.status));
         let at = st.runs.iter().find(|r| r.pid == pid && r.started == started).map_or(0, |r| r.blocked_at);
-        if let Some(why) = holds(plan, at, crate::reports::stands(&talk, &f.key, n, started)) {
+        if let Some(why) = holds(plan, at, crate::reports::settled(ws, &f.key, n, started), crate::reports::stands(&talk, &f.key, n, started)) {
             if once(format!("holds:{pid}:{started}:{why}")) {
                 notes.push(format!("Session {n} is merged, but its window stays open: {why}"));
             }
             continue;
         }
         let named = if talk.is_empty() { n.to_string() } else { format!("{n} (conversation {talk})") };
-        match close(pid, || ready(pid, started, since)) {
+        match close(pid, || {
+            let go = ready(pid, started, since);
+            if go && !talk.is_empty() {
+                lock(&CLOSED).push(talk.clone()); // right before it is ended
+            }
+            go
+        }) {
             Ok(Outcome::Closed) => {
                 lock(&SAID).retain(|x| x != &format!("wait:{id}"));
                 closed.push(named);
@@ -574,24 +597,38 @@ mod tests {
 
     #[test]
     fn a_session_that_is_not_done_with_keeps_its_window() {
-        let over = Stand { word: Word::Nothing, at: 0, asks: false, open: false, own: true };
+        let over = Stand { word: Word::Nothing, at: 0, asks: false, waits: 0, open: false, own: true };
         let (free, blocked) = (Stand { word: Word::Free, at: 50, ..over }, Stand { word: Word::Blocked, at: 50, ..over });
-        assert_eq!(holds(false, 0, Some(over)), None);
-        assert_eq!(holds(false, 0, Some(free)), None);
+        assert_eq!(holds(false, 0, 0, Some(over)), None);
+        assert_eq!(holds(false, 0, 0, Some(free)), None);
         // Blocked by its own word, or by the plan's: the one now, and the one
         // Mewo wrote over. Its own later word lifts that.
-        assert!(holds(false, 0, Some(blocked)).is_some());
-        assert!(holds(true, 40, Some(free)).is_some());
-        assert!(holds(false, 40, Some(over)).is_some());
-        assert!(holds(false, 60, Some(free)).is_some());
-        assert_eq!(holds(false, 40, Some(free)), None);
-        assert!(holds(false, 0, Some(Stand { asks: true, ..free })).is_some());
-        assert!(holds(false, 0, Some(Stand { open: true, ..free })).is_some());
-        assert!(holds(false, 0, Some(Stand { own: false, ..free })).is_some());
-        assert!(holds(false, 0, None).is_some());
+        assert!(holds(false, 0, 0, Some(blocked)).is_some());
+        assert!(holds(true, 40, 0, Some(free)).is_some());
+        assert!(holds(false, 40, 0, Some(over)).is_some());
+        assert!(holds(false, 60, 0, Some(free)).is_some());
+        assert_eq!(holds(false, 40, 0, Some(free)), None);
+        assert!(holds(false, 0, 0, Some(Stand { asks: true, ..free })).is_some());
+        assert!(holds(false, 0, 0, Some(Stand { open: true, ..free })).is_some());
+        assert!(holds(false, 0, 0, Some(Stand { own: false, ..free })).is_some());
+        // v4.17: its report left the user something, until that is settled; what a later report leaves waits again.
+        let waits = Stand { waits: 50, ..free };
+        assert!(holds(false, 0, 0, Some(waits)).is_some());
+        assert!(holds(false, 0, 40, Some(waits)).is_some());
+        assert_eq!(holds(false, 0, 60, Some(waits)), None);
+        assert!(holds(false, 0, 0, None).is_some());
         for (cell, is) in [("Blocked", true), ("Blocked: no key", true), ("**Blocked** (question 4)", true), ("blocked ([#5](https://x))", true), ("Merged: was Blocked", false), ("In review", false), ("Block", false), ("", false), ("\u{645}\u{62d}\u{638}\u{648}\u{631}", false)] {
             assert_eq!(says_blocked(cell), is, "{cell}");
         }
+    }
+
+    #[test]
+    fn a_window_mewo_closed_is_told_once() {
+        assert!(!closed_by_mewo("told-once"));
+        lock(&CLOSED).push("told-once".to_string());
+        assert!(!closed_by_mewo("another"));
+        assert!(closed_by_mewo("told-once"));
+        assert!(!closed_by_mewo("told-once"));
     }
 
     /// Opens a Terminal window of its own with Claude Code in it, as a build

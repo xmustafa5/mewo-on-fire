@@ -735,6 +735,48 @@ body.view-sess #inspector, body.view-sess #insbtn { display: none; }
 #sswrite[hidden], #sswhy:empty { display: none; }
 #sswhy { flex-basis: 100%; color: var(--text-2); font-size: 12px; }
 #sswrite textarea { flex: 1; min-width: 0; max-width: 700px; min-height: 34px; max-height: 160px; }
+/* v4.15: the text size of the conversation (--fs), quoting, "/" commands and side questions. */
+#ssfeed > *, #sscards > *, #aslist > * { zoom: var(--fs, 1); }
+#sswrite textarea, #asform textarea { font-size: calc(13px * var(--fs, 1)); }
+#sshead .fs { display: flex; gap: 2px; margin-left: auto; }
+#sshead .fs button { min-width: 28px; padding: 2px 6px; border: 0; border-radius: 6px; background: var(--fill); font-weight: 600; cursor: pointer; }
+#sshead .fs button:hover:not(:disabled) { background: var(--fill-2); }
+#sshead .fs button:disabled { opacity: .4; cursor: default; }
+#ssfeed .rptx { position: relative; }
+#ssfeed .qt { position: absolute; top: 5px; right: 6px; padding: 2px 8px; border: 0; border-radius: 6px; background: var(--bg-raised); box-shadow: var(--shadow-sm); color: var(--text-2); font: 500 11.5px var(--sans); cursor: pointer; opacity: 0; -webkit-user-select: none; user-select: none; }
+#ssfeed .rptx:hover > .qt, #ssfeed .qt:focus-visible { opacity: 1; }
+#ssfeed .qt:hover { color: var(--text); }
+@media (hover: none) { #ssfeed .qt { opacity: 1; } }
+.rptx.me blockquote { margin: 0 0 6px; white-space: pre-wrap; }
+#ssquote { position: fixed; z-index: 40; display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--bg-raised); box-shadow: var(--shadow); }
+#ssquote button { padding: 4px 10px; border: 0; border-radius: 6px; background: none; font: 500 12px var(--sans); cursor: pointer; }
+#ssquote button:hover { background: var(--hover); }
+#sswrite { position: relative; }
+#ssslash { position: absolute; z-index: 6; bottom: calc(100% - 4px); left: 24px; right: 24px; max-width: 700px; max-height: min(320px, 45vh); padding: 4px; overflow: auto; border-radius: 10px; background: var(--bg-raised); box-shadow: var(--shadow); }
+#ssslash .sl-i { display: block; padding: 5px 10px; border-radius: 6px; cursor: pointer; }
+#ssslash .sl-i[aria-selected="true"] { background: var(--sel); }
+#ssslash .sl-i b { font-weight: 600; }
+#ssslash .sl-i i { margin-left: 6px; color: var(--text-2); font-style: normal; }
+#ssslash .sl-i span { display: block; overflow: hidden; color: var(--text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+#ssslash .sl-n { padding: 6px 10px; color: var(--text-2); font-size: 12px; }
+#ssaside { display: none; flex-direction: column; min-width: 0; min-height: 0; border-left: .5px solid var(--sep); background: var(--bg); }
+#sess.aside #ssaside { display: flex; }
+#sess.on.aside { grid-template-columns: minmax(200px, 280px) minmax(0, 1fr) minmax(280px, 380px); }
+#ssaside .ah { display: flex; align-items: center; gap: 8px; padding: 14px 16px 6px; font-size: 14px; font-weight: 600; }
+#ssaside .ah button { margin-left: auto; }
+#ssaside .an { padding: 0 16px 10px; border-bottom: .5px solid var(--sep); color: var(--text-2); font-size: 12px; line-height: 1.45; }
+#aslist { flex: 1 1 0; min-height: 60px; padding: 4px 14px 14px; overflow: auto; -webkit-user-select: text; user-select: text; }
+#aslist .as { margin-top: 10px; padding: 10px 12px; border: .5px solid var(--sep); border-radius: var(--r-card); background: var(--bg-raised); overflow-wrap: anywhere; }
+#aslist .q { font-weight: 600; white-space: pre-wrap; }
+#aslist .q blockquote { margin: 0 0 4px; padding: 0 10px; border-left: 3px solid var(--sep-2); color: var(--text-2); font-weight: 400; }
+#aslist .rptx { margin: 4px 0 10px; padding: 0; border: 0; background: none; font-size: 13px; }
+#aslist .st { margin: 4px 0 8px; color: var(--text-2); font-size: 12px; }
+#aslist .st.bad { color: var(--waiting); }
+#aslist .ab { display: flex; flex-wrap: wrap; gap: 12px; }
+#asform { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 10px 14px 12px; border-top: .5px solid var(--sep); }
+#asform textarea { flex: 1; min-width: 0; min-height: 34px; max-height: 160px; }
+#asafter { display: flex; flex-basis: 100%; gap: 8px; color: var(--text-2); font-size: 12px; }
+#asafter span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- narrow windows ---------- */
 /* Four views: tighter tabs, so the computer's name keeps its room down to the Mac window's least width. */
@@ -775,6 +817,7 @@ body.view-sess #inspector, body.view-sess #insbtn { display: none; }
   #sess.on { display: flex; flex-direction: column; }
   #sslist { flex: none; max-height: 35%; border-right: 0; border-bottom: .5px solid var(--sep); }
   #ssmain { flex: 1 1 auto; }
+  #sess.aside #ssaside { position: absolute; z-index: 8; inset: 0 0 0 auto; width: min(380px, 100%); box-shadow: var(--shadow); }
   #sshead, #ssfeed, #sswrite { padding-left: 14px; padding-right: 14px; }
   #sdetail .grid { grid-template-columns: 1fr; }
 }
@@ -911,7 +954,9 @@ body.panels-sizing main { transition: none; }
     <div id="pipe"><div id="plist"></div><div id="pdetail"><div class="empty">Pick a feature</div></div></div>
     <div id="send"><div id="speople" role="group" aria-label="People"></div><div id="slist"></div></div>
     <div id="reports"><div id="rplist" role="group" aria-label="Sessions"></div><div id="rpbody"></div></div>
-    <div id="sess"><div id="sslist" role="group" aria-label="Sessions"></div><div id="ssmain"><div id="sshead"></div><div id="sscards"></div><div id="ssfeed" tabindex="0" role="log" aria-label="What the session did"></div><form id="sswrite" hidden><textarea id="sstext" rows="1" dir="auto" aria-label="Message to the session"></textarea><button class="act primary" id="sssend" type="submit">Send</button><span id="sswhy" role="status"></span></form></div></div>
+    <div id="sess"><div id="sslist" role="group" aria-label="Sessions"></div><div id="ssmain"><div id="sshead"></div><div id="sscards"></div><div id="ssfeed" tabindex="0" role="log" aria-label="What the session did"></div><form id="sswrite" hidden><textarea id="sstext" rows="1" dir="auto" aria-label="Message to the session"></textarea><button class="act primary" id="sssend" type="submit">Send</button><span id="sswhy" role="status"></span><div id="ssslash" role="listbox" aria-label="Commands" hidden></div></form></div>
+      <aside id="ssaside" aria-label="Side questions"><div class="ah">Side questions<button class="link" id="asclose" type="button">Close</button></div><div class="an">A copy of the conversation answers. The session is not told and goes on as it is. Each question reads the whole conversation, so it counts towards your Claude usage.</div><div id="aslist" tabindex="0" role="log" aria-label="Side questions and answers"></div><form id="asform"><div id="asafter" hidden></div><textarea id="astext" rows="1" dir="auto" placeholder="Ask about this session" aria-label="Side question"></textarea><button class="act primary" id="assend" type="submit" disabled>Ask</button></form></aside></div>
+    <div id="ssquote" role="toolbar" aria-label="Selected text" hidden><button type="button" data-qt="write">Quote</button><button type="button" data-qt="aside">Ask on the side</button></div>
     <div id="tip"></div>
     <div id="legacy">An older daemon is running: the activity feed is off until <code>mewo install</code>.</div>
     <div id="offline"><div class="big">The daemon is offline</div><div class="why" id="why"></div></div>
@@ -1014,6 +1059,7 @@ function outcomeNote(s) {
   if (s.outcome === 'stopped') return ended ? 'You stopped it, and the session has ended.' : 'You stopped it while Claude was working. The session is still open.';
   if (s.outcome === 'gone') return 'It ended unexpectedly while it was at work: a crash or a forced close.';
   if (s.outcome === 'restart') return 'The computer restarted while it was at work.';
+  if (s.outcome === 'tidied') return 'Mewo closed its window: it is merged and nothing waited for you.';
   return '';
 }
 // A plan session whose pull request can be merged from here: Merge asks first, and says what speaks against it.
@@ -1400,6 +1446,66 @@ function cancelQuestion(s, r) {
   return `End the session "${s.title || s.id}" now?\n\n${doubts.length ? doubts.map((d) => '• ' + d).join('\n') + '\n\n' : ''}Its conversation is kept, and files it changed stay as they are. You can open it again later.\n\nOK ends it.`;
 }
 
+// ---------- writing to a session (v4.15) ----------
+const FONT_STEPS = [0.85, 1, 1.15, 1.3, 1.5, 1.75, 2];
+// The next text size up (1), down (-1) or the original (0); an unknown one counts as the original.
+function fontStep(now, by) {
+  const i = FONT_STEPS.indexOf(+now), at = i < 0 ? FONT_STEPS.indexOf(1) : i;
+  return by ? FONT_STEPS[Math.max(0, Math.min(FONT_STEPS.length - 1, at + by))] : 1;
+}
+const QUOTE_MAX = 2000, QUOTE_START = 240;
+const quoted = (text) => String(text || '').replace(/\r/g, '').trim().split('\n').map((l) => ('> ' + l.trimEnd()).trimEnd()).join('\n');
+// A whole message is quoted by its start, as the phone does: its prose up to the first code block or table.
+function quoteStart(text) {
+  const out = [];
+  for (const l of String(text || '').trim().split('\n')) { if (/^\s*(```|~~~|\|)/.test(l)) break; out.push(l); }
+  const s = [...(out.join('\n').trim() || String(text || '').trim())];
+  return s.length > QUOTE_START ? s.slice(0, QUOTE_START).join('').trimEnd() + '…' : s.join('');
+}
+// `draft` with the quote under what is written already, and room for the answer below it.
+function withQuote(draft, text) {
+  const s = [...String(text || '').trim()], cut = s.length > QUOTE_MAX ? s.slice(0, QUOTE_MAX).join('').trimEnd() + '…' : s.join('');
+  if (!cut) return draft || '';
+  const before = String(draft || '').trimEnd();
+  return (before ? before + '\n\n' : '') + quoted(cut) + '\n\n';
+}
+// The parts of a message: [{ quote, text }].
+function quoteParts(text) {
+  const out = [];
+  for (const l of String(text || '').split('\n')) {
+    const quote = /^>( |$)/.test(l), last = out[out.length - 1], line = quote ? l.replace(/^> ?/, '') : l;
+    if (last && last.quote === quote) last.text += '\n' + line; else out.push({ quote, text: line });
+  }
+  return out.map((p) => ({ quote: p.quote, text: p.quote ? p.text : p.text.replace(/^\n+|\n+$/g, '') })).filter((p) => p.quote || p.text);
+}
+// Mewo's own command: asked on the side, never sent to the session.
+const BTW = { name: 'btw', about: 'Ask a side question. The session is not told.', hint: '<question>', mewo: true };
+// What is typed after "/" while the first word is being written, or null.
+function slashQuery(text, caret) {
+  const m = /^\/([\w:.-]*)$/.exec(String(text || '').slice(0, caret));
+  return m ? m[1].toLowerCase() : null;
+}
+const slashNames = (c) => [c.name, ...(c.aliases || [])].map((n) => String(n).toLowerCase());
+// The commands for a query, the best first. One that only its own window takes shows once it is typed for.
+function slashMatches(commands, q) {
+  const rank = (c) => {
+    const names = slashNames(c);
+    if (names.includes(q)) return 0;
+    if (names.some((n) => n.startsWith(q))) return 1;
+    if (names.some((n) => n.split(/[:_-]/).some((w) => w.startsWith(q)))) return 2;
+    return names.some((n) => n.includes(q)) ? 3 : -1;
+  };
+  return [BTW, ...(commands || [])].map((c, i) => ({ c, i, r: rank(c) })).filter((x) => x.r >= 0 && (q || !x.c.window))
+    .sort((a, b) => (a.c.window ? 1 : 0) - (b.c.window ? 1 : 0) || a.r - b.r || a.i - b.i).slice(0, 60).map((x) => x.c);
+}
+// The command a message starts with, of the known ones.
+function slashCommand(commands, text) {
+  const m = /^\/([\w:.-]+)(?=\s|$)/.exec(String(text || '').trim());
+  return m ? [BTW, ...(commands || [])].find((c) => slashNames(c).includes(m[1].toLowerCase())) || null : null;
+}
+// The question of "/btw …"; null for any other message.
+function btwQuestion(text) { const m = /^\/btw(?:\s+([\s\S]*))?$/i.exec(String(text || '').trim()); return m ? (m[1] || '').trim() : null; }
+
 // ---------- messages to send (v4.3) ----------
 // The outbox: what sessions asked the user to send to other people (PROTOCOL.md v4.3 "OutboxItem").
 // A person is their name whatever its case and spacing: "Ahmed  Ali" and "ahmed ali" are one. An item
@@ -1474,12 +1580,29 @@ function relayState(d) {
   return ['var(--waiting)', d.relay_error || d.relay_error == null ? 'down' : 'connecting…'];
 }
 
+// ---------- how a build session stands in the Reports tab (its newest run) ----------
+function reportState(g, run) {
+  const said = !!(run && run.report), merged = !!g.plan && g.plan.pr_state === 'merged', first = (r) => r && r.report ? r.report.text.trim().split('\n', 1)[0] : '';
+  if (run && run.status === 'waiting') return { t: 'Needs your answer', c: 'var(--waiting)', need: true, why: (said ? 'After its report it asked you something' : 'It asked you something') + ' and waits. Answer in its Terminal window.' };
+  if (run && run.error && run.status !== 'busy' && !(said && run.status === 'ended')) return { t: 'Stopped', c: 'var(--waiting)', need: true, why: (said ? 'After its report it broke off: ' : 'It broke off: ') + run.error + (run.status === 'ended' ? ' Its window is closed.' : ' Click into its Terminal window, type continue and press Enter.') };
+  if (run && run.status === 'busy') return { t: 'Working', c: 'var(--working)', why: said ? 'It is working again. Its last report is below.' : 'It is at work. The report appears here when it finishes.' };
+  // v4.17: merged or not, it is not finished while it waits for the user, and least of all when its window is gone.
+  if (run && run.waits) return { t: 'Waiting for you', c: 'var(--waiting)', need: true, why: (merged ? 'It is merged, but its report' : 'Its report') + ' left you something to decide or do' + (run.status === 'ended' ? ', and its window is closed. Open it again to answer' : '. Answer in its Terminal window') + ', or press Settled when it is dealt with.' };
+  if (merged) return { t: 'Merged', c: 'var(--ok)', why: run && !said ? 'Its pull request is merged, but Mewo found no report of it.' : '' };
+  if (run && !said) return run.status === 'ended' ? { t: 'Ended', c: '', why: 'It ended, and Mewo found no report of it.' } : { t: 'No report yet', c: '', why: 'It is idle and has not written its report. Look in its Terminal window.' };
+  if (/^\W*session \d+ BLOCKED\b/i.test(first(run))) return { t: 'Blocked', c: 'var(--waiting)' };
+  const rv = g.reviews[0];
+  if (rv && (!said || rv.report.ts > run.report.ts) && /^\W*session \d+ review BLOCKED\b/i.test(first(rv))) return { t: 'Review: blocked', c: 'var(--waiting)' };
+  return { t: 'Reported', c: '' };
+}
+
 root.MewoCore = {
   STATES, statusOf, canRetry, agentsNote, outcomeNote, canMerge, mergeQuestion, ALPHA_MIN, defaultFilters, defaultPrefs, normPrefs, PANEL_W, STICK, panelWidth, rangeStart, projectOf, matchesQuery, sessionPasses,
   isHidden, hideIds, unhideIds, pruneHidden, eventPasses, facetCounts, cleanupTargets, buildGraph, createSim,
   personName, personKey, outboxPeople, outboxPasses, sortOutbox, outboxCounts, replyText, replyRefusal, relayState,
   reqKey, questionsOf, canAnswer, planCut, needsLabel, questionValue, answeredCount, answerFor,
-  requestText, deskGroup, deskGroups, deskActions, cancelQuestion,
+  reportState, requestText, deskGroup, deskGroups, deskActions, cancelQuestion,
+  FONT_STEPS, fontStep, quoteStart, withQuote, quoteParts, slashQuery, slashMatches, slashCommand, btwQuestion,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
@@ -1964,21 +2087,9 @@ function reportGroups() {
     const run = g.runs[0], said = run && run.report;
     // A session that is not on the list with a run of its own still has its review to read.
     g.ts = said ? said.ts : !run && g.reviews[0] ? g.reviews[0].report.ts : 0;
-    g.state = reportState(g, run);
+    g.state = MewoCore.reportState(g, run);
   }
   return out.sort((a, b) => b.ts - a.ts || a.n - b.n);
-}
-function reportState(g, run) {
-  const said = !!(run && run.report), merged = !!g.plan && g.plan.pr_state === 'merged', first = (r) => r && r.report ? r.report.text.trim().split('\n', 1)[0] : '';
-  if (run && run.status === 'waiting') return { t: 'Needs your answer', c: 'var(--waiting)', need: true, why: (said ? 'After its report it asked you something' : 'It asked you something') + ' and waits. Answer in its Terminal window.' };
-  if (run && run.error && run.status !== 'busy' && !(said && run.status === 'ended')) return { t: 'Stopped', c: 'var(--waiting)', need: true, why: (said ? 'After its report it broke off: ' : 'It broke off: ') + run.error + (run.status === 'ended' ? ' Its window is closed.' : ' Click into its Terminal window, type continue and press Enter.') };
-  if (run && run.status === 'busy') return { t: 'Working', c: 'var(--working)', why: said ? 'It is working again. Its last report is below.' : 'It is at work. The report appears here when it finishes.' };
-  if (merged) return { t: 'Merged', c: 'var(--ok)', why: run && !said ? 'Its pull request is merged, but Mewo found no report of it.' : '' };
-  if (run && !said) return run.status === 'ended' ? { t: 'Ended', c: '', why: 'It ended, and Mewo found no report of it.' } : { t: 'No report yet', c: '', why: 'It is idle and has not written its report. Look in its Terminal window.' };
-  if (/^\W*session \d+ BLOCKED\b/i.test(first(run))) return { t: 'Blocked', c: 'var(--waiting)' };
-  const rv = g.reviews[0];
-  if (rv && (!said || rv.report.ts > run.report.ts) && /^\W*session \d+ review BLOCKED\b/i.test(first(rv))) return { t: 'Review: blocked', c: 'var(--waiting)' };
-  return { t: 'Reported', c: '' };
 }
 // A reply as Claude wrote it, as HTML. Its text can quote anything, so every piece is escaped here and the
 // tags are only ever these: no image is loaded, and only web addresses become links.
@@ -2129,6 +2240,8 @@ function renderReports() {
   const h = [`<div class="rph">Session ${+g.n}${g.plan ? ' · ' + esc(g.plan.goal) : ''}</div><div class="rpm"><span class="pillx"${g.state.c ? ` style="--c:${g.state.c}"` : ''}>${esc(g.state.t)}</span><span>${esc(g.feature)}</span>${g.plan && /^https:\/\/[^"'<>\s]+$/.test(g.plan.pr_url || '') ? `<a href="${esc(g.plan.pr_url)}" target="_blank" rel="noopener">Pull request #${+g.plan.pr_number || ''}</a>` : ''}</div>`];
   if (rpError) h.push(`<div class="rpt">${esc(rpError)} This is what it said last.</div>`);
   if (g.state.why) h.push(`<div class="rptx"><p>${esc(g.state.why)}</p></div>`);
+  const last = g.runs[0], rbtn = (act, t, title) => `<button class="btn" type="button" data-rpact="${act}" data-id="${esc(act === 'open' ? last.session_id : last.id)}" title="${esc(title)}">${t}</button>`;
+  if (last && (last.waits || last.settled)) h.push(`<div class="rptx">${last.waits ? rbtn('settle', 'Settled', 'What it left for you is decided or done. It moves to Finished, and its window may close') : rbtn('unsettle', 'Not settled after all', 'List it as waiting for you again')}${last.waits && last.status === 'ended' && last.session_id ? ' ' + rbtn('open', 'Open again', 'Go on with the same conversation in a new Terminal window') : ''}</div>`);
   const part = (title, r, more) => h.push(`<div class="rpt">${esc(title)} · ${esc(at(r.ts))}</div><div class="rptx${more ? ' more' : ''}">${reportHtml(r.text)}</div>`);
   g.runs.forEach((r, i) => {
     const old = i ? ' (an earlier run)' : '';
@@ -2140,6 +2253,15 @@ function renderReports() {
   if (!g.runs.length) { h.push('<div class="rpt">This session was not started by Mewo, so only its review is here.</div>'); for (const v of g.reviews) part('Review of the pull request', v.report); }
   put(left, h.join(''), g.k);
 }
+$('reports').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-rpact]'); if (!b || b.disabled) return;
+  b.disabled = true;
+  const act = b.dataset.rpact; let r;
+  try { r = await daemon(act === 'open' ? { cmd: 'session_resume', id: b.dataset.id } : { cmd: 'report_settled', id: b.dataset.id, on: act === 'settle' }); } catch (x) { r = null; }
+  b.disabled = false;
+  if (!r || !r.ok) alert((r && r.error) || 'Mewo did not answer.');
+  loadReports();
+});
 $('reports').addEventListener('click', (e) => { const b = e.target.closest('.rprow, .rpgo'); if (!b) return; rpPicked = b.dataset.k; remember('rppicked', rpPicked); b.focus(); renderReports(); if (b.matches('.rpgo')) { const r = $('rplist').querySelector('[aria-pressed="true"]'); if (r) { r.scrollIntoView({ block: 'nearest' }); r.focus({ preventScroll: true }); } } });
 function setView(v) {
   view = v; remember('view', v);
@@ -2527,7 +2649,7 @@ function flowHtml(f) {
 }
 // The build autopilot: one button, every session of the plan runs by itself.
 function closeBoxHtml(b) {
-  return typeof b.close_done === 'boolean' ? `<div class="br" style="margin-top:7px"><label title="A session's Terminal window closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Working and asking sessions stay open, and so does the window you are in, and a session that is a tab among others. Mewo's notes say which conversation was closed"><input type="checkbox" id="bd-close" ${b.close_done ? 'checked' : ''}> CLOSE FINISHED WINDOWS</label></div>` : '';
+  return typeof b.close_done === 'boolean' ? `<div class="br" style="margin-top:7px"><label title="A session's Terminal window closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Sessions that are working, ask you something or left you something in their report stay open, and so does the window you are in, and a session that is a tab among others. Mewo's notes say which conversation was closed"><input type="checkbox" id="bd-close" ${b.close_done ? 'checked' : ''}> CLOSE FINISHED WINDOWS</label></div>` : '';
 }
 // Only a daemon that knows the setting sends `model`: an older one would take the command for "build on".
 const BUILD_MODELS = [['', 'BY TIER'], ['opus', 'OPUS'], ['fable', 'FABLE'], ['sonnet', 'SONNET'], ['haiku', 'HAIKU']];
@@ -2575,7 +2697,7 @@ function wireFlow(box, f) {
     if (!r.ok) alert(r.error || 'Could not change it'); setTimeout(refreshFeatures, 500);
   };
   const cd = box.querySelector('#bd-close'); if (cd) cd.onchange = async () => {
-    if (cd.checked && !confirm('Close finished windows? The Terminal window of a session closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Sessions that are working or asking you something stay open, and so does the window you are in.\n\nmacOS asks whether mewo may control Terminal: allow it (it may ask again after an update of Mewo).')) { cd.checked = false; return; }
+    if (cd.checked && !confirm('Close finished windows? The Terminal window of a session closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Sessions that are working, ask you something or left you something in their report stay open, and so does the window you are in.\n\nmacOS asks whether mewo may control Terminal: allow it (it may ask again after an update of Mewo).')) { cd.checked = false; return; }
     const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, close_done: cd.checked, ...pcArg(f) });
     if (!r.ok) { cd.checked = !cd.checked; alert(r.error || 'Could not change it'); } setTimeout(refreshFeatures, 500);
   };
@@ -4225,6 +4347,11 @@ let ssPicked = recall('sspicked'), ssShown = '', ssClosed = false, ssTimer = nul
 let ssOwed = false, ssPress = false; // a redraw of the cards waits for an IME; the pointer is down on the list or the head
 let ssLive = {}, ssChat = { id: '', key: '', items: null, error: '' };
 const ssDrafts = new Map(), ssWorking = new Set(); // what is written and not sent, by session; what waits for an answer: "<action>:<id>"
+// v4.15: the text size; the "/" list, by session; the side questions of the shown one.
+let ssFont = MewoCore.FONT_STEPS.find((x) => x === +recall('ssfont')) || 1, ssSaid = '';
+const ssSlash = new Map(), asDrafts = new Map(), asText = $('astext'), asList = $('aslist');
+let ssSlashItems = [], ssSlashAt = 0, ssSlashQ = '', ssSlashShut = false;
+let ssAsideOn = recall('ssaside') === '1', ssAsides = { id: '', list: [], error: '' }, ssAsideTimer = null, asFor = '', asAfter = 0, asEnd = false;
 const deskLive = (s) => (!s.peer && ssLive[s.id]) || {};
 function showDesk(on) {
   $('sess').classList.toggle('on', on);
@@ -4244,6 +4371,7 @@ async function pollDesk() {
     if (r && r.ok) { ssLive = r.live || {}; ssOld = false; }
     else if (r && (r.error === 'unknown_cmd' || r.error === 'not a console command')) ssOld = true;
     await loadDeskChat();
+    await loadAsides();
   } finally { ssBusy = false; }
   renderDesk();
 }
@@ -4294,6 +4422,7 @@ function deskHeadHtml(s, now) {
   if (s.last_text || (ssChat.id === s.id && ssChat.items)) acts.push('<button class="act" type="button" data-ss="copy" title="Copies the last thing Claude wrote">Copy last reply</button>');
   // With a card below, the button is on the card.
   if (!s.peer && s.state !== 'working' && s.last_text && !deskCardsHtml(now)) acts.push(btn('explain', 'Explain in a new session', '', 'Claude Code checks the latest changes there and explains what this session wrote. It changes nothing.'));
+  if (!s.peer) acts.push(`<button class="act" type="button" data-ss="aside" aria-pressed="${ssAsideOn}" title="Ask something about this session without telling it">Side questions</button>`);
   if (plan && isHeld(plan.f, plan.ps)) acts.push(btn('unhold', 'Give back to autopilot'));
   if (a.cancel) acts.push(btn('cancel', 'Cancel session', ' rm', 'Ends it. Asks first.'));
   const bits = [s.peer ? `On ${s.pc_name || 'another PC'}` : s.window ? 'Mewo window' : PLACES[live.place] || '', MewoCore.projectOf(s), s.branch || '', s.plan_session ? `Session ${s.plan_session} of ${featureLabel(s.feature)}` : '', 'Last activity ' + when(s.last_ts, now)].filter(Boolean);
@@ -4302,7 +4431,7 @@ function deskHeadHtml(s, now) {
   else if (s.state !== 'ended' && live.place === 'background' && !s.window) notes.push('It has no window: what it does is shown here.');
   if (plan && isHeld(plan.f, plan.ps)) notes.push('The build autopilot leaves this session alone.');
   if (ssOld) notes.push('The running Mewo is older than this page: some of this needs mewo install.');
-  return `<div class="t" dir="auto">${esc(s.title || s.project || s.id)}</div><div class="m">${statePill(MewoCore.statusOf(s))}${bits.map((b) => `<span>${esc(b)}</span>`).join('<span aria-hidden="true">·</span>')}</div>`
+  return `<div class="t" dir="auto">${esc(s.title || s.project || s.id)}</div><div class="m">${statePill(MewoCore.statusOf(s))}${bits.map((b) => `<span>${esc(b)}</span>`).join('<span aria-hidden="true">·</span>')}<span class="fs" role="group" aria-label="Text size"><button type="button" data-ss="smaller" title="Smaller text (${onMac ? '⌘' : 'Ctrl'} −)" aria-label="Smaller text"${ssFont === MewoCore.FONT_STEPS[0] ? ' disabled' : ''}>A−</button><button type="button" data-ss="larger" title="Larger text (${onMac ? '⌘' : 'Ctrl'} +)" aria-label="Larger text"${ssFont === MewoCore.FONT_STEPS[MewoCore.FONT_STEPS.length - 1] ? ' disabled' : ''}>A+</button></span></div>`
     + (s.state === 'working' ? `<div class="now" title="${esc(trunc(deskLine(s), 300))}"><b>Now</b> ${esc(trunc(deskLine(s), 300))}</div>` : '')
     + notes.filter(Boolean).map((n) => `<div class="note">${esc(n)}</div>`).join('') + (acts.length ? `<div class="acts">${acts.join('')}</div>` : '');
 }
@@ -4310,23 +4439,25 @@ function deskCardsHtml(now) {
   const s = sessionOf(ssShown);
   return s ? pendingReqs().filter((r) => { const x = reqSession(r); return x && x.id === s.id && x.pc_id === s.pc_id; }).map((r) => reqCardHtml(r, now, false)).join('') : '';
 }
+const quotedHtml = (text) => MewoCore.quoteParts(text).map((p) => p.quote ? `<blockquote>${esc(p.text)}</blockquote>` : esc(p.text)).join('');
 function deskFeedHtml(s) {
   const items = ssChat.id === s.id ? ssChat.items : null;
   if (!items || !items.length) {
     if (s.last_text) return `<div class="rptx">${reportHtml(trunc(s.last_text, 12000))}</div>`;
     return `<div class="empty">${esc(s.peer ? 'Its messages are on the other computer.' : ssChat.id === s.id ? ssChat.error || 'Nothing said yet.' : 'Loading…')}</div>`;
   }
+  const qt = (c) => c.text ? `<button class="qt" type="button" data-q="${esc(c.id)}">Quote</button>` : '';
   return items.map((c) => {
     if (c.role === 'tool') return `<div class="step"><b>${esc(c.tool || 'Tool')}</b><span title="${esc(trunc(c.text, 400))}">${c.text !== c.tool ? esc(trunc(c.text, 400)) : ''}</span></div>`;
     const pics = (c.images || []).length ? `[${c.images.length} picture${c.images.length === 1 ? '' : 's'}] ` : '';
-    if (c.role !== 'assistant') return `<div class="rptx me" dir="auto">${esc(pics + trunc(c.text, 4000))}</div>`;
-    return `<div class="rptx">${reportHtml(trunc(c.text, 12000))}</div>`;
+    if (c.role !== 'assistant') return `<div class="rptx me" dir="auto">${esc(pics)}${quotedHtml(trunc(c.text, 4000))}${qt(c)}</div>`;
+    return `<div class="rptx">${reportHtml(trunc(c.text, 12000))}${qt(c)}</div>`;
   }).join('');
 }
 function renderDesk() {
   if (view !== 'sess') return;
   const list = $('sslist'), head = $('sshead');
-  if (!model.daemon) { ssShown = ''; for (const el of [list, head, ssCards, ssFeed]) setHtml(el, ''); $('sswrite').hidden = true; return; }
+  if (!model.daemon) { ssShown = ''; for (const el of [list, head, ssCards, ssFeed]) setHtml(el, ''); $('sswrite').hidden = true; renderAside(null); return; }
   const now = model.now || Date.now(), groups = deskGroupsNow(), first = groups[0] && groups[0].sessions[0];
   // The picked one, also when it has just ended; else the one on the page; else the first.
   const s = sessionOf(ssPicked) || sessionOf(ssShown) || first || null, was = ssShown;
@@ -4343,13 +4474,14 @@ function renderDesk() {
     const again = had && (had.k ? [...list.querySelectorAll('.ssrow')].find((b) => b.dataset.k === had.k) : list.querySelector('ssCopyall' in had ? '[data-ss-copyall]' : '[data-ss-closed]'));
     if (again) again.focus({ preventScroll: true });
   }
-  if (!s) { for (const el of [head, ssCards]) setHtml(el, ''); setHtml(ssFeed, '<div class="empty">Pick a session to see what it is doing.</div>'); $('sswrite').hidden = true; return; }
+  if (!s) { for (const el of [head, ssCards]) setHtml(el, ''); setHtml(ssFeed, '<div class="empty">Pick a session to see what it is doing.</div>'); $('sswrite').hidden = true; renderAside(null); return; }
   const act = head.contains(document.activeElement) ? document.activeElement.dataset.ss : '', hs = head._sig;
   if (!ssPress) setHtml(head, deskHeadHtml(s, now));
   if (act && hs !== head._sig) { const b = head.querySelector(`[data-ss="${act}"]`); if (b) b.focus({ preventScroll: true }); }
   renderDeskCards(now, was === s.id);
   renderDeskFeed(s, was === s.id);
   renderDeskWrite(s, was === s.id);
+  renderAside(s);
 }
 function renderDeskCards(now, same) {
   // As in the inspector: a redraw would cut an IME composition.
@@ -4378,15 +4510,16 @@ function renderDeskFeed(s, same) {
 function renderDeskWrite(s, same) {
   const box = $('sswrite'), a = MewoCore.deskActions(s, deskLive(s).place), busy = ssWorking.has('send:' + s.id);
   box.hidden = !!s.peer || s.state === 'ended';
-  if (!same) { ssText.value = ssDrafts.get(s.id) || ''; growDeskText(); }
+  if (!same) { ssText.value = ssDrafts.get(s.id) || ''; growDeskText(); closeSlash(); ssSaid = ''; $('ssquote').hidden = true; }
+  const side = MewoCore.btwQuestion(ssText.value);
   // The box itself stays: what is being typed must not be lost when the session is busy for a moment.
-  $('sssend').disabled = !a.write || busy || !ssText.value.trim();
-  const why = a.write ? '' : s.read_only ? 'It runs agents: it can be written to when they are done' : 'It cannot be written to from here now: write in its own window';
+  $('sssend').disabled = side == null ? !a.write || busy || !ssText.value.trim() : !side || ssWorking.has('aside:' + s.id);
+  const why = ssSaid ? ssSaid : side != null ? 'Asked on the side: the session is not told' : a.write ? '' : s.read_only ? 'It runs agents: it can be written to when they are done' : 'It cannot be written to from here now: write in its own window';
   if ($('sswhy').textContent !== why) $('sswhy').textContent = why;
-  ssText.placeholder = a.write ? (s.state === 'waiting' ? 'It waits for the answer above; this is read after it' : s.state === 'working' ? 'Write to it: it reads this when its turn is done' : 'Write to this session') : '';
+  ssText.placeholder = a.write ? (s.state === 'waiting' ? 'It waits for the answer above; this is read after it' : s.state === 'working' ? 'Write to it: it reads this when its turn is done. / for commands' : 'Write to this session. / for commands') : '';
 }
 function growDeskText() { ssText.style.height = 'auto'; ssText.style.height = Math.min(160, ssText.scrollHeight + 2) + 'px'; }
-function pickDesk(id) { ssPicked = id; remember('sspicked', id); renderDesk(); loadDeskChat().then(renderDesk); }
+function pickDesk(id) { ssPicked = id; remember('sspicked', id); renderDesk(); Promise.all([loadDeskChat(), loadAsides()]).then(renderDesk); }
 // One request at a time for a session's button.
 async function deskAsk(k, s, req) {
   const id = k + ':' + s.id;
@@ -4428,6 +4561,16 @@ async function openDesk(s) {
 async function sendDesk() {
   const s = sessionOf(ssShown), text = ssText.value.trim();
   if (!s || !text || $('sssend').disabled) return;
+  const side = MewoCore.btwQuestion(text);
+  if (side != null) {
+    if (await askAside(s, side, 0) && (ssShown === s.id ? ssText.value : ssDrafts.get(s.id) || '').trim() === text) { ssDrafts.delete(s.id); if (ssShown === s.id) { ssText.value = ''; growDeskText(); renderDesk(); } }
+    return;
+  }
+  if (text[0] === '/') {
+    // Sent, it would only be words to Claude.
+    const own = MewoCore.slashCommand((await loadSlash(s)).list, text);
+    if (own && own.window) { if (ssShown === s.id) { ssSaid = `/${own.name} only works in the session's own window. It was not sent.`; renderDeskWrite(s, true); } return; }
+  }
   const r = await deskAsk('send', s, { cmd: 'session_send', id: s.id, text });
   if (!r) return;
   if (!r.ok) { alert(deskError(r)); return; }
@@ -4437,6 +4580,172 @@ async function sendDesk() {
   toast(r.how === 'queued' ? 'It reads this when its turn is done' : 'Sent');
   renderDesk(); pollDesk();
 }
+// ---------- text size, quoting, "/" commands, side questions (v4.15) ----------
+function setFont(by) {
+  const end = ssFeed.scrollHeight - ssFeed.scrollTop - ssFeed.clientHeight < 60, part = ssFeed.scrollTop / Math.max(1, ssFeed.scrollHeight);
+  ssFont = MewoCore.fontStep(ssFont, by); remember('ssfont', String(ssFont));
+  $('sess').style.setProperty('--fs', ssFont);
+  // The same words stay in sight.
+  ssFeed.scrollTop = end ? ssFeed.scrollHeight : part * ssFeed.scrollHeight;
+  growDeskText(); growAside(); renderDesk();
+}
+$('sess').style.setProperty('--fs', ssFont);
+addEventListener('keydown', (e) => {
+  if (view !== 'sess' || !(onMac ? e.metaKey : e.ctrlKey) || e.altKey) return;
+  const by = e.key === '+' || e.key === '=' ? 1 : e.key === '-' || e.key === '_' ? -1 : e.key === '0' ? 0 : null;
+  if (by == null) return;
+  e.preventDefault(); setFont(by);
+});
+// A quote goes under what is written already, in the message or in the side question.
+function quoteInto(side, text) {
+  const s = sessionOf(ssShown); if (!s || !text) return;
+  if (!side && $('sswrite').hidden) { toast('It is closed: open it again to write to it, or ask on the side'); return; }
+  if (side) showAside(true);
+  const el = side ? asText : ssText;
+  el.value = MewoCore.withQuote(el.value, text);
+  el.dispatchEvent(new Event('input'));
+  el.focus(); el.setSelectionRange(el.value.length, el.value.length); el.scrollTop = el.scrollHeight;
+}
+const feedSelection = () => { const x = getSelection(); return x && !x.isCollapsed && ssFeed.contains(x.anchorNode) && ssFeed.contains(x.focusNode) ? x.toString().trim() : ''; };
+ssFeed.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-q]'); if (!b) return;
+  const c = (ssChat.items || []).find((x) => String(x.id) === b.dataset.q);
+  if (c) quoteInto(false, MewoCore.quoteStart(c.text));
+});
+// Words selected in the conversation: what can be done with them, where the pointer is.
+ssFeed.addEventListener('pointerup', (e) => setTimeout(() => {
+  const s = sessionOf(ssShown), bar = $('ssquote');
+  bar.hidden = !s || s.peer || !feedSelection();
+  if (bar.hidden) return;
+  bar.style.left = Math.max(8, Math.min(innerWidth - bar.offsetWidth - 8, e.clientX - bar.offsetWidth / 2)) + 'px';
+  bar.style.top = Math.max(8, Math.min(innerHeight - bar.offsetHeight - 8, e.clientY + 14)) + 'px';
+}, 0));
+document.addEventListener('selectionchange', () => { if (!$('ssquote').hidden && !feedSelection()) $('ssquote').hidden = true; });
+ssFeed.addEventListener('scroll', () => { $('ssquote').hidden = true; });
+$('ssquote').addEventListener('pointerdown', (e) => e.preventDefault()); // keeps the selection
+$('ssquote').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-qt]'), text = feedSelection(); if (!b) return;
+  $('ssquote').hidden = true; getSelection().removeAllRanges();
+  quoteInto(b.dataset.qt === 'aside', text);
+});
+// The commands of the session's folder, asked for with the first "/".
+function loadSlash(s) {
+  const had = ssSlash.get(s.id);
+  if (had && (had.busy || (!had.error && Date.now() - had.at < 600000))) return had.busy || Promise.resolve(had);
+  const one = { list: (had && had.list) || [], error: '', at: Date.now(), busy: null };
+  ssSlash.set(s.id, one);
+  one.busy = daemon({ cmd: 'session_commands', id: s.id }).catch(() => null).then((r) => {
+    one.busy = null;
+    if (r && r.ok) one.list = r.commands || []; else one.error = deskError(r || {});
+    if (ssShown === s.id) renderSlash();
+    return one;
+  });
+  return one.busy;
+}
+function closeSlash() { $('ssslash').hidden = true; ssSlashItems = []; ssText.removeAttribute('aria-activedescendant'); }
+function renderSlash() {
+  const s = sessionOf(ssShown), q = s && !ssSlashShut && document.activeElement === ssText ? MewoCore.slashQuery(ssText.value, ssText.selectionStart) : null;
+  if (q == null) { closeSlash(); return; }
+  if (!ssSlash.has(s.id)) loadSlash(s);
+  const got = ssSlash.get(s.id), was = ssSlashItems[ssSlashAt];
+  ssSlashItems = MewoCore.slashMatches(got.list, q);
+  ssSlashAt = q === ssSlashQ && was ? Math.max(0, ssSlashItems.findIndex((c) => c.name === was.name)) : 0; ssSlashQ = q;
+  const note = got.busy ? 'Loading the commands of this session…' : got.error ? got.error : ssSlashItems.length ? '' : 'No command starts like this. It is sent as you typed it.';
+  setHtml($('ssslash'), ssSlashItems.map((c, i) => `<div class="sl-i" role="option" id="sl-${i}" data-i="${i}" aria-selected="${i === ssSlashAt}"><b>/${esc(c.name)}</b>${c.hint ? `<i>${esc(trunc(c.hint, 60))}</i>` : ''}<span>${c.window ? 'Only in its own window: this shows it. ' : ''}${esc(c.about || '')}</span></div>`).join('') + (note ? `<div class="sl-n">${esc(note)}</div>` : ''));
+  $('ssslash').hidden = false;
+  const on = $('sl-' + ssSlashAt); if (on) { on.scrollIntoView({ block: 'nearest' }); ssText.setAttribute('aria-activedescendant', on.id); }
+}
+function pickSlash(c) {
+  const s = sessionOf(ssShown); if (!s || !c) return;
+  closeSlash();
+  if (c.window) {
+    const show = MewoCore.deskActions(s, deskLive(s).show === false ? '' : deskLive(s).place).show;
+    ssSlashShut = true; ssSaid = `/${c.name} only works in the session's own window. Type it there.`; renderDeskWrite(s, true);
+    if (show === 'vscode' || show === 'terminal') openDesk(s);
+    return;
+  }
+  ssText.value = `/${c.name} ` + ssText.value.slice(ssText.selectionStart).trimStart();
+  ssText.setSelectionRange(c.name.length + 2, c.name.length + 2);
+  ssText.dispatchEvent(new Event('input')); ssText.focus();
+}
+// The keys of the open list; whether this one was its.
+function slashKey(e) {
+  if ($('ssslash').hidden || e.isComposing || e.keyCode === 229) return false;
+  const n = ssSlashItems.length, c = ssSlashItems[ssSlashAt];
+  if (e.key === 'Escape') { ssSlashShut = true; closeSlash(); }
+  else if (n && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { ssSlashAt = (ssSlashAt + (e.key === 'ArrowDown' ? 1 : n - 1)) % n; renderSlash(); }
+  else if (c && (e.key === 'Tab' || e.key === 'Enter') && !e.shiftKey) {
+    // Typed in full already: Enter sends it.
+    if (e.key === 'Enter' && !c.window && !c.mewo && ssText.value.trim().toLowerCase() === '/' + c.name.toLowerCase()) { closeSlash(); return false; }
+    pickSlash(c);
+  } else return false;
+  e.preventDefault(); e.stopPropagation(); return true;
+}
+$('ssslash').addEventListener('pointerdown', (e) => e.preventDefault()); // the box keeps the focus
+$('ssslash').addEventListener('click', (e) => { const x = e.target.closest('[data-i]'); if (x) pickSlash(ssSlashItems[+x.dataset.i]); });
+ssText.addEventListener('blur', closeSlash);
+ssText.addEventListener('focus', () => renderSlash());
+// Side questions: the daemon keeps them, by session.
+function showAside(on) {
+  ssAsideOn = on; remember('ssaside', on ? '1' : ''); renderDesk();
+  if (on) { asText.focus(); loadAsides().then(renderDesk); }
+}
+async function loadAsides() {
+  const s = sessionOf(ssShown);
+  if (!ssAsideOn || !s || s.peer) return;
+  const r = await daemon({ cmd: 'session_asides', id: s.id });
+  if (ssShown === s.id) ssAsides = { id: s.id, list: (r && r.ok && r.asides) || (ssAsides.id === s.id ? ssAsides.list : []), error: r && r.ok ? '' : deskError(r || {}) };
+  // The answer is written as it comes, not every three seconds.
+  clearTimeout(ssAsideTimer);
+  if (ssAsides.list.some(asideBusy)) ssAsideTimer = setTimeout(() => { if (view === 'sess') loadAsides().then(renderDesk); }, 700);
+}
+const asideBusy = (a) => a.turns.some((t) => t.state === 'working');
+async function askAside(s, text, after) {
+  const r = await deskAsk('aside', s, after ? { cmd: 'session_aside', id: s.id, text, after } : { cmd: 'session_aside', id: s.id, text });
+  if (!r) return false;
+  if (!r.ok) { alert(deskError(r)); return false; }
+  if (ssShown === s.id) { ssAsideOn = true; remember('ssaside', '1'); asEnd = true; await loadAsides(); renderDesk(); }
+  return true;
+}
+function renderAside(s) {
+  const on = ssAsideOn && !!s && !s.peer;
+  $('sess').classList.toggle('aside', on);
+  if (!on) return;
+  if (asFor !== s.id) { asFor = s.id; asAfter = 0; asEnd = true; asText.value = asDrafts.get(s.id) || ''; growAside(); }
+  const list = ssAsides.id === s.id ? ssAsides.list : [], from = list.find((a) => a.n === asAfter);
+  if (!from) asAfter = 0;
+  const state = (t) => t.state === 'working' ? `<div class="st">${t.a ? 'Writing…' : 'Reading the conversation…'}</div>` : t.state === 'stopped' ? '<div class="st">Stopped</div>' : t.state === 'failed' ? `<div class="st bad">No answer: ${esc(t.error)}</div>` : '';
+  const html = (ssAsides.error ? `<div class="st bad">${esc(ssAsides.error)}</div>` : '') + list.map((a) => `<div class="as">${a.turns.map((t) => `<div class="q" dir="auto">${quotedHtml(trunc(t.q, 4000))}</div>${t.a ? `<div class="rptx">${reportHtml(trunc(t.a, 20000))}</div>` : ''}${state(t)}`).join('')}<div class="ab">${asideBusy(a) ? `<button class="link" type="button" data-as="stop" data-n="${a.n}">Stop</button>` : `<button class="link" type="button" data-as="more" data-n="${a.n}">Ask more</button>${a.turns.some((t) => t.a) ? `<button class="link" type="button" data-as="quote" data-n="${a.n}">Quote to the session</button><button class="link" type="button" data-as="copy" data-n="${a.n}">Copy</button>` : ''}<button class="link" type="button" data-as="remove" data-n="${a.n}">Remove</button>`}</div></div>`).join('');
+  const x = getSelection(), held = x && !x.isCollapsed && asList.contains(x.anchorNode);
+  if (html !== asList._sig && !held) {
+    const end = asEnd || asList.scrollHeight - asList.scrollTop - asList.clientHeight < 60, top = asList.scrollTop;
+    setHtml(asList, html); asList.scrollTop = end ? asList.scrollHeight : top; asEnd = false;
+  }
+  $('asafter').hidden = !from;
+  if (from) setHtml($('asafter'), `<span>More on: ${esc(trunc(from.turns[0].q.replace(/\s+/g, ' '), 120))}</span><button class="link" type="button" data-as="new">Ask a new one</button>`);
+  $('assend').disabled = !asText.value.trim() || ssWorking.has('aside:' + s.id);
+}
+function growAside() { asText.style.height = 'auto'; asText.style.height = Math.min(160, asText.scrollHeight + 2) + 'px'; }
+async function sendAside() {
+  const s = sessionOf(ssShown), text = asText.value.trim();
+  if (!s || !text || $('assend').disabled) return;
+  if (!await askAside(s, text, asAfter)) return;
+  if ((asDrafts.get(s.id) || '').trim() === text) asDrafts.delete(s.id);
+  if (ssShown === s.id && asText.value.trim() === text) { asText.value = ''; asAfter = 0; growAside(); renderDesk(); }
+}
+asText.addEventListener('input', () => { if (ssShown) asDrafts.set(ssShown, asText.value); growAside(); $('assend').disabled = !asText.value.trim(); });
+asText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat) sendAside(); } });
+$('asform').addEventListener('submit', (e) => { e.preventDefault(); sendAside(); });
+$('asclose').addEventListener('click', () => showAside(false));
+$('ssaside').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-as]'), s = sessionOf(ssShown); if (!b || !s) return;
+  const k = b.dataset.as, a = ssAsides.list.find((x) => x.n === +b.dataset.n), last = a && [...a.turns].reverse().find((t) => t.a);
+  if (k === 'more') { asAfter = a ? a.n : 0; renderDesk(); asText.focus(); }
+  else if (k === 'new') { asAfter = 0; renderDesk(); asText.focus(); }
+  else if (k === 'copy' && last) copyFrom(b, last.a);
+  else if (k === 'quote' && last) quoteInto(false, last.a);
+  else if (a && (k === 'stop' || k === 'remove')) { b.disabled = true; await daemon({ cmd: 'session_aside_stop', n: a.n, remove: k === 'remove' }); asList._sig = null; await loadAsides(); renderDesk(); }
+});
 for (const el of [$('sslist'), $('sshead')]) el.addEventListener('pointerdown', (e) => { if (e.button === 0 && !e.ctrlKey) ssPress = true; });
 for (const up of ['pointerup', 'pointercancel']) addEventListener(up, () => { if (ssPress) setTimeout(() => { ssPress = false; renderDesk(); }, 0); });
 // A release that never came here (a menu or another window took it).
@@ -4452,7 +4761,10 @@ $('sshead').addEventListener('click', (e) => {
   ssPress = false; // the click has arrived: it may draw
   const b = e.target.closest('[data-ss]'), s = sessionOf(ssShown); if (!b || !s) return;
   const k = b.dataset.ss, plan = deskPlan(s);
-  if (k === 'retry') { if (MewoCore.deskActions(s, '').retry === 'resume') resumeDesk(s, true); else retrySession(s.id); }
+  if (k === 'smaller') setFont(-1);
+  else if (k === 'larger') setFont(1);
+  else if (k === 'aside') showAside(!ssAsideOn);
+  else if (k === 'retry') { if (MewoCore.deskActions(s, '').retry === 'resume') resumeDesk(s, true); else retrySession(s.id); }
   else if (k === 'resume') resumeDesk(s, false);
   else if (k === 'open') openDesk(s);
   else if (k === 'cancel') cancelDesk(s);
@@ -4472,9 +4784,9 @@ ssCards.addEventListener('keydown', reqEnter);
 ssCards.addEventListener('input', (e) => { if (e.target.matches('input[data-rf]')) reqInput(e.target); });
 ssCards.addEventListener('compositionstart', (e) => { if (e.target.matches('input[data-rf]')) reqComposing = e.target; });
 ssCards.addEventListener('compositionend', () => { if (reqComposing) { reqComposing = null; setTimeout(() => { renderInspector(); renderDesk(); }, 0); } });
-ssText.addEventListener('input', () => { if (ssShown) ssDrafts.set(ssShown, ssText.value); growDeskText(); const s = sessionOf(ssShown); if (s) renderDeskWrite(s, true); });
+ssText.addEventListener('input', () => { ssSaid = ''; ssSlashShut = false; if (ssShown) ssDrafts.set(ssShown, ssText.value); growDeskText(); renderSlash(); const s = sessionOf(ssShown); if (s) renderDeskWrite(s, true); });
 // Enter sends, Shift+Enter is a new line; never while an IME composes.
-ssText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat) sendDesk(); } });
+ssText.addEventListener('keydown', (e) => { if (slashKey(e)) return; if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat) sendDesk(); } });
 $('sswrite').addEventListener('submit', (e) => { e.preventDefault(); sendDesk(); });
 renderers.push(renderDesk);
 

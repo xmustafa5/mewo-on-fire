@@ -817,6 +817,12 @@ fn first_line(s: &str) -> &str {
 /// Where the message starts in what `mewo listen` gives Claude (listen.rs).
 pub(crate) const PHONE_MARK: &str = "Treat it exactly as if they had typed it in this session:\n\n";
 
+/// What Mewo adds to a message for Claude, each in brackets and starting
+/// with its name, is not the user's.
+pub(crate) fn without_notes(text: &str) -> &str {
+    text.split("\n\n(Mewo on Fire").next().unwrap_or(text)
+}
+
 /// v4.0: the message a `user` line carries from the phone: Claude Code
 /// records it as hook feedback, with Mewo's wrapping and instructions.
 pub fn phone_message(content: Option<&Value>) -> Option<String> {
@@ -831,8 +837,7 @@ pub fn phone_message(content: Option<&Value>) -> Option<String> {
         _ => return None,
     };
     let i = text.find(PHONE_MARK)?;
-    let rest = &text[i + PHONE_MARK.len()..];
-    let rest = rest.split("\n\n(Mewo on Fire").next().unwrap_or(rest);
+    let rest = without_notes(&text[i + PHONE_MARK.len()..]);
     let rest = rest.split("</system-reminder>").next().unwrap_or(rest);
     let rest = rest.trim();
     (!rest.is_empty()).then(|| rest.to_string())

@@ -13,6 +13,7 @@ import '../requests.dart' show Answers;
 import '../voice_input.dart';
 import 'answer_screen.dart';
 import 'artifact_screen.dart';
+import 'explain.dart';
 import 'history_tab.dart' show SheetAction;
 import 'keyboard_hide_button.dart';
 import 'theme/ember.dart';
@@ -63,6 +64,7 @@ class _ChatScreenState extends State<ChatScreen> {
   /// "Open in VS Code" was tapped and the PC has not answered yet (v4.0).
   bool _opening = false;
   bool _retrying = false; // Try again was tapped just now
+  bool _explaining = false; // a new session that explains something is being opened
 
   /// Request cards shown at the last update: key → answered from this phone.
   Map<String, bool> _cards = <String, bool>{};
@@ -241,6 +243,14 @@ class _ChatScreenState extends State<ChatScreen> {
     await _state.sendMessage(widget.pcId, widget.sessionId, 'Try again');
     await Future<void>.delayed(const Duration(seconds: 3));
     if (mounted) setState(() => _retrying = false);
+  }
+
+  /// v4.16: a new session explains [text], a question or a reply of this one.
+  Future<void> _explain(String text) async {
+    if (_explaining) return;
+    setState(() => _explaining = true);
+    await explainInNewSession(context, pcId: widget.pcId, sessionId: widget.sessionId, text: text);
+    if (mounted) setState(() => _explaining = false);
   }
 
   /// The start of [text] as a one-paragraph Markdown quote, so Claude sees
@@ -467,6 +477,7 @@ class _ChatScreenState extends State<ChatScreen> {
     required String text,
     OutgoingMessage? failed,
     bool canReply = true,
+    bool canExplain = false,
   }) async {
     await showModalBottomSheet<void>(
       context: context,
@@ -515,6 +526,19 @@ class _ChatScreenState extends State<ChatScreen> {
                     Navigator.pop(ctx);
                     Navigator.of(context).push(
                         MaterialPageRoute<void>(builder: (_) => _SelectTextScreen(text: text)));
+                  },
+                ),
+              ],
+              if (canExplain) ...[
+                const SizedBox(height: 8),
+                SheetAction(
+                  icon: Icons.lightbulb_outline_rounded,
+                  color: Ember.gold,
+                  title: 'Explain in a new session',
+                  subtitle: 'Claude checks the latest changes on the PC and explains it',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _explain(text);
                   },
                 ),
               ],
@@ -915,6 +939,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   onOpen: () => _openRequest(r),
                   onArabic: () => _openRequest(r, arabic: true),
                   onAnswer: (Map<String, dynamic> a) => _answer(r, a),
+                  explaining: _explaining,
+                  onExplain: _state.sessionOfRequest(r) == null ? null : () => _explain(AnswerScreen.copyText(r.request)),
                 ),
               ),
           ],
@@ -1082,7 +1108,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   : _ChatImageTile.remote(widget.pcId, widget.sessionId, it.images[n],
                       onOpen: _viewImage),
           ],
-          onLongPress: () => _showOptions(role: it.role, text: text, canReply: canReply),
+          onLongPress: () => _showOptions(
+              role: it.role,
+              text: text,
+              canReply: canReply,
+              canExplain: session != null && it.role == ChatRole.assistant && text.isNotEmpty),
         ),
       ));
       i++;
@@ -1103,6 +1133,21 @@ class _ChatScreenState extends State<ChatScreen> {
         ],
         onLongPress: () => _showOptions(
             role: ChatRole.phone, text: m.text, failed: rejected ? m : null, canReply: false),
+      ));
+    }
+    // Under Claude's last reply. A request has the button on its card.
+    final last = items.isEmpty ? null : items.last;
+    if (session != null &&
+        session.state != SessionState.working &&
+        pending.isEmpty &&
+        last != null &&
+        last.role == ChatRole.assistant &&
+        last.text.trim().isNotEmpty &&
+        _pendingRequests().isEmpty) {
+      rows.add(ExplainButton(
+        key: const ValueKey<String>('explain'),
+        busy: _explaining,
+        onPressed: () => _explain(last.text),
       ));
     }
     return rows;
@@ -1835,14 +1880,19 @@ class _SwipeToReplyState extends State<_SwipeToReply> with SingleTickerProviderS
   static const double _maxShift = 72;
   static const double _threshold = 48;
 
-  late final AnimationController _back = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 220),
-  )..addListener(() => setState(() => _shift = _release * (1 - Curves.easeOutBack.transform(_back.value))));
+  late final AnimationController _back;
 
   double _shift = 0; // current horizontal offset of the message
   double _release = 0; // offset when the finger let go
   bool _armed = false; // past the threshold: the arrow is lit
+
+  // Not when first used: for a message never swiped that is in dispose, too late.
+  @override
+  void initState() {
+    super.initState();
+    _back = AnimationController(vsync: this, duration: const Duration(milliseconds: 220))
+      ..addListener(() => setState(() => _shift = _release * (1 - Curves.easeOutBack.transform(_back.value))));
+  }
 
   @override
   void dispose() {
@@ -2275,6 +2325,8 @@ class _RequestCard extends StatelessWidget {
     required this.onOpen,
     required this.onArabic,
     required this.onAnswer,
+    required this.explaining,
+    required this.onExplain,
   });
 
   final PendingRequest entry;
@@ -2284,6 +2336,10 @@ class _RequestCard extends StatelessWidget {
   /// The answer screen with the questions in Arabic over it (v3.7).
   final VoidCallback onArabic;
   final void Function(Map<String, dynamic> answer) onAnswer;
+
+  /// v4.16: a new session explains it; null when its session is not known.
+  final bool explaining;
+  final VoidCallback? onExplain;
 
   /// Exactly one single-select question: one button per option.
   static RequestQuestion? _singleQuestion(CcRequest r) {
@@ -2384,6 +2440,10 @@ class _RequestCard extends StatelessWidget {
             transitionBuilder: fadeUpTransition,
             child: sending ? _sendingRow(context) : _actions(context, r),
           ),
+          if (!sending && onExplain != null) ...[
+            const SizedBox(height: 8),
+            ExplainButton(busy: explaining, onPressed: onExplain!),
+          ],
         ],
       ),
     );

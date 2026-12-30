@@ -124,7 +124,7 @@ pub struct Session {
     /// (the turn ended on an error), `stopped` (you interrupted the turn, or
     /// left the session with Ctrl+C, Ctrl+D or /exit), `gone` (the process
     /// ended without a word: a crash, a kill), `restart` (the computer
-    /// restarted). Empty otherwise, and always while `working` or `waiting`.
+    /// restarted), `tidied` (Mewo closed its window, v4.17). Empty otherwise, and always while `working` or `waiting`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub outcome: String,
     /// v4.6: `failed` because the internet dropped, and Mewo tells it to
@@ -723,6 +723,7 @@ impl Sessions {
         let left = meta.end_reason == "prompt_input_exit";
         // Ended by the user's hand: nobody has to be told of the error.
         let by_hand = left || matches!(meta.end_reason.as_str(), "clear" | "logout" | "resume");
+        let tidied = meta.end_reason == "tidied";
         let carry_on = meta.carry_on;
         let agents = meta.agents;
         self.update(meta, move |e| {
@@ -771,6 +772,9 @@ impl Sessions {
                     // after an error); else whether you left it yourself.
                     if left && e.session.outcome.is_empty() {
                         e.session.outcome = "stopped".to_string();
+                    }
+                    if tidied && e.session.outcome.is_empty() {
+                        e.session.outcome = "tidied".to_string();
                     }
                     e.session.state = "ended".to_string();
                 }
@@ -1023,12 +1027,12 @@ impl Sessions {
         }
 
         let before = entry.session.clone();
-        // Shown in the chat.
+        // Shown in the chat: without the note of a command (v4.15, commands.rs).
         let item = ChatItem {
             id: item_id,
             ts: now_ms(),
             role: "phone".to_string(),
-            text: text.to_string(),
+            text: transcript::without_notes(text).to_string(),
             tool: None,
             suggestions: Vec::new(),
             images: images
@@ -1636,6 +1640,9 @@ mod outcome_tests {
         s.hook_state(&end("c", "other"), "ended", None);
         assert_eq!(shown(&s, "b"), is("ended", "stopped"));
         assert_eq!(shown(&s, "c"), is("ended", ""));
+        // v4.17: Mewo closed its window.
+        s.hook_state(&end("t", "tidied"), "ended", None);
+        assert_eq!(shown(&s, "t"), is("ended", "tidied"));
         // Opened again: nothing of it is left.
         s.listen(&meta("b"), true);
         assert_eq!(shown(&s, "b"), is("idle", ""));

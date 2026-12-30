@@ -65,6 +65,9 @@ pub struct Entry {
     /// Which reading it was: a newer Mewo reads it again.
     pub reader: u32,
     pub ending: Ending,
+    /// When the user said that what its report left for them is settled
+    /// (v4.17), or 0. A later report that leaves something waits again.
+    pub settled: u64,
 }
 
 /// Raised when `ending` changes its mind about what a report is.
@@ -120,6 +123,35 @@ fn opens_as_report(text: &str, n: u32) -> bool {
 /// The closing report build sessions are asked for (`daemon::build_report`).
 fn is_closing_report(text: &str, n: u32) -> bool {
     opens_as_report(text, n) && text.contains("**Waiting for you") && text.contains("**Recap")
+}
+
+/// Whether a reply leaves the user something to decide or do: its part
+/// "Waiting for you" (`daemon::build_report`) says anything but "Nothing".
+/// None without such a part. In doubt it does: a window too many is closed
+/// by hand.
+fn waits_in(text: &str) -> Option<bool> {
+    const LABEL: &str = "waiting for you";
+    let mark = |c: char| matches!(c, '#' | '*' | '_' | ' ');
+    let lines = prose(text);
+    let (at, rest) = lines.iter().enumerate().find_map(|(i, l)| {
+        let l = l.trim_start_matches(mark);
+        let rest = l.get(..LABEL.len()).filter(|s| s.eq_ignore_ascii_case(LABEL)).map(|_| &l[LABEL.len()..])?;
+        // The label, not a sentence that begins with these words.
+        (rest.is_empty() || rest.starts_with(['*', '_', ':'])).then(|| (i, rest.trim_matches(|c| mark(c) || c == ':')))
+    })?;
+    let said: Vec<&str> = Some(rest).filter(|r| !r.is_empty()).into_iter().chain(lines[at + 1..].iter().copied().take_while(|l| !l.starts_with("**") && !l.starts_with('#'))).collect();
+    let nothing = |l: &str| {
+        let l = l.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        matches!(l.as_str(), "nothing" | "none" | "n/a" | "\u{644}\u{627} \u{634}\u{64a}\u{621}")
+    };
+    Some(!matches!(said[..], [one] if nothing(one)))
+}
+
+/// When the session left the user something that it has not taken back: the
+/// time of its last reply with a part "Waiting for you", or 0 when that says
+/// "Nothing". An answer to a question in between settles nothing.
+fn waits_since<'a>(newest_first: impl Iterator<Item = &'a Reply>) -> u64 {
+    newest_first.filter_map(|r| Some((waits_in(&r.text)?, r.ts))).next().map_or(0, |(waits, ts)| if waits { ts } else { 0 })
 }
 
 /// A finished turn: its last text, and whether the pull request had been
@@ -249,6 +281,8 @@ pub struct Stand {
     pub at: u64,
     /// Its last reply asks something.
     pub asks: bool,
+    /// Since when its report waits for the user (`waits_since`), or 0.
+    pub waits: u64,
     /// Its last turn did not end by itself: an error, or stopped by hand.
     pub open: bool,
     /// The conversation is the one Mewo started the session with, not
@@ -305,7 +339,7 @@ fn word_of(text: &str, n: u32) -> Word {
 
 /// The reply asks something: a question in its last lines, where advice or
 /// a reason can follow it. Not a closing report, which has its own place for
-/// that and outlives the window, nor a message quoted for someone else.
+/// that (`waits_in`), nor a message quoted for someone else.
 fn asks(text: &str, n: u32) -> bool {
     let ends = |l: &str| {
         let c: Vec<char> = l.chars().collect();
@@ -316,7 +350,7 @@ fn asks(text: &str, n: u32) -> bool {
 
 fn stand(turns: &[Turn], open: bool, n: u32, own: bool) -> Stand {
     let (word, at) = turns.iter().rev().map(|t| (word_of(&t.reply.text, n), t.reply.ts)).find(|(w, _)| *w != Word::Nothing).unwrap_or((Word::Nothing, 0));
-    Stand { word, at, asks: turns.last().is_some_and(|t| asks(&t.reply.text, n)), open, own }
+    Stand { word, at, asks: turns.last().is_some_and(|t| asks(&t.reply.text, n)), waits: waits_since(turns.iter().rev().map(|t| &t.reply)), open, own }
 }
 
 /// A line of the transcript in which someone asked the session for a turn.
@@ -494,11 +528,28 @@ fn review_name(name: &str) -> Option<(&str, u32, u64)> {
     Some((slug, n.parse().ok()?, at.parse().ok()?))
 }
 
+/// The console and a browser can ask at once.
+static LISTING: Mutex<()> = Mutex::new(());
+
+/// `report_settled`: the user has dealt with what the report left for them,
+/// or, with `on` false, has not after all. `id`: as `list` gives it.
+pub fn settle(id: &str, on: bool) -> Value {
+    let _one = LISTING.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(mut store) = load() else { return json!({"ok": false, "error": "The reports cannot be read just now. Try again"}) };
+    let Some(e) = store.get_mut(id) else { return json!({"ok": false, "error": "Mewo does not know this report"}) };
+    e.settled = if on { crate::config::now_ms() } else { 0 };
+    save(&store);
+    json!({"ok": true})
+}
+
+/// When the user settled what the report of this run left, or 0.
+pub fn settled(ws: &Path, feature: &str, n: u32, started: u64) -> u64 {
+    load().and_then(|s| s.get(&format!("{}|{feature}|{n}|{started}", ws.display())).map(|e| e.settled)).unwrap_or(0)
+}
+
 /// Brings the store up to date and hands out what the console shows, the
 /// newest first.
 pub fn list() -> Value {
-    /// The console and a browser can ask at once.
-    static LISTING: Mutex<()> = Mutex::new(());
     let _one = LISTING.lock().unwrap_or_else(|p| p.into_inner());
     let states = flow::all();
     let loaded = load();
@@ -542,7 +593,7 @@ pub fn list() -> Value {
             continue; // still at work: the log is written when it ends
         }
         let ending = Ending { report: Some(Reply { ts: modified, text }), last_ts: modified, ..Default::default() };
-        store.insert(format!("{ws}|{feature}|{n}|{at}|review"), Entry { kind: "review".to_string(), workspace: ws.clone(), feature: feature.clone(), n, started: at, path: f.path().to_string_lossy().into_owned(), size, modified, reader: READER, ending });
+        store.insert(format!("{ws}|{feature}|{n}|{at}|review"), Entry { kind: "review".to_string(), workspace: ws.clone(), feature: feature.clone(), n, started: at, path: f.path().to_string_lossy().into_owned(), size, modified, reader: READER, ending, settled: 0 });
     }
     while store.len() > MAX_ENTRIES {
         let Some(k) = store.iter().min_by_key(|(_, e)| e.started).map(|(k, _)| k.clone()) else { break };
@@ -556,7 +607,9 @@ pub fn list() -> Value {
         .map(|(k, e)| {
             let status = live.get(k).cloned().unwrap_or_else(|| "ended".to_string());
             let x = &e.ending;
-            json!({"id": k, "kind": e.kind, "workspace": e.workspace, "feature": e.feature, "n": e.n, "started": e.started, "status": status, "report": x.report, "before": x.before, "after": x.after, "error": x.error, "last_ts": x.last_ts})
+            // Not of a review: what can be settled is the session's own.
+            let left = if e.kind == "session" { waits_since(x.after.iter().rev().chain(&x.report)) } else { 0 };
+            json!({"id": k, "kind": e.kind, "workspace": e.workspace, "feature": e.feature, "n": e.n, "started": e.started, "status": status, "report": x.report, "before": x.before, "after": x.after, "error": x.error, "last_ts": x.last_ts, "session_id": Path::new(&e.path).file_stem().filter(|_| e.kind == "session").map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(), "waits": left > e.settled, "settled": left != 0 && left <= e.settled})
         })
         .collect();
     items.sort_by_key(|v| std::cmp::Reverse(v["report"]["ts"].as_u64().unwrap_or(0).max(v["last_ts"].as_u64().unwrap_or(0))));
@@ -759,6 +812,47 @@ mod tests {
         }
     }
 
+    /// v4.17
+    #[test]
+    fn a_report_that_waits_for_the_user() {
+        let report = |part: &str| format!("Session 33 merged: pull request #67 into the feature branch, not main.\n\n{part}\n\n**One thing to pass on**\n\nNothing\n\n**Recap**\nAll.");
+        for t in [
+            "**Waiting for you**\n\n- Look at the form once.\n- Decide what the empty list says.",
+            "**Waiting for you**\n- Merge two test contacts once, before release.",
+            "**Waiting for you:** the key.",
+            "## Waiting for you\n1. The key.",
+            "**Waiting for you**\n**Decide this.** I advise yes.",
+            // Said more than that it is nothing, or not said at all.
+            "**Waiting for you**\nNothing urgent, but decide question 34.",
+            "**Waiting for you**\n- Nothing\n- But look at the form.",
+            "**Waiting for you**",
+        ] {
+            assert_eq!(waits_in(&report(t)), Some(true), "{t}");
+        }
+        for t in ["**Waiting for you**\nNothing", "**Waiting for you**\n\n- Nothing.", "**Waiting for you:** Nothing", "### Waiting for you\n*None*", "**Waiting for you**\n\u{644}\u{627} \u{634}\u{64a}\u{621}"] {
+            assert_eq!(waits_in(&report(t)), Some(false), "{t}");
+        }
+        for t in ["Done.", "Two decisions are waiting for you, but neither blocks session 8.", "Waiting for your key.", "```\n**Waiting for you**\nX\n```"] {
+            assert_eq!(waits_in(t), None, "{t}");
+        }
+
+        let of = |lines: Vec<Vec<u8>>| {
+            let (turns, _, open) = turns(lines.into_iter().map(Ok)).unwrap();
+            stand(&turns, open, 33, true)
+        };
+        let at = |t: &str| transcript::parse_ts(&format!("2026-12-29T{t}:00Z")).unwrap();
+        let (left, none) = (report("**Waiting for you**\n- The key."), report("**Waiting for you**\nNothing"));
+        assert_eq!(of(vec![said("20:00", "end_turn", &left)]).waits, at("20:00"));
+        // It answered something else since: still waiting.
+        assert_eq!(of(vec![said("20:00", "end_turn", &left), typed("What is RBAC?"), said("20:10", "end_turn", "Permissions.")]).waits, at("20:00"));
+        // The report again, with nothing left.
+        assert_eq!(of(vec![said("20:00", "end_turn", &left), typed("Done, all of it"), said("20:10", "end_turn", &none)]).waits, 0);
+        assert_eq!(of(vec![said("20:00", "end_turn", &none)]).waits, 0);
+        // Its brief asks for these words.
+        let brief = crate::daemon::build_report(33);
+        assert!(brief.contains("**Waiting for you**") && brief.contains("write \"Nothing\""));
+    }
+
     #[test]
     fn where_a_session_stands() {
         let of = |lines: Vec<Vec<u8>>| {
@@ -772,7 +866,7 @@ mod tests {
         };
         let blocked = || said("20:00", "end_turn", "Session 19 BLOCKED: pull request #61: no key.");
         let free = || said("21:00", "end_turn", "Session 19 UNBLOCKED: the key is in.");
-        assert_eq!(of(vec![]), Stand { word: Word::Nothing, at: 0, asks: false, open: false, own: true });
+        assert_eq!(of(vec![]), Stand { word: Word::Nothing, at: 0, asks: false, waits: 0, open: false, own: true });
         assert_eq!(of(vec![blocked()]).word, Word::Blocked);
         // Asked why, or refused by GitHub: still blocked. The last word counts.
         assert_eq!(of(vec![blocked(), typed("why?"), said("20:30", "end_turn", "No key."), ran("20:40", "gh pr merge 61"), said("20:41", "end_turn", "GitHub refused it.")]).word, Word::Blocked);
@@ -808,6 +902,22 @@ mod tests {
             let r = flow::Run { step: 9, note: p[0].to_string(), started: p[1].parse().unwrap(), folder: p[2].to_string(), ..Default::default() };
             println!("run {}: {:?}", p[0], word_of_run(feature, &r));
         }
+    }
+
+    /// By hand, with HOME set to a folder that holds a copy of the state: it
+    /// settles a report that waits, and takes that back.
+    #[test]
+    #[ignore]
+    fn real_settle() {
+        let of = |id: &str| list()["reports"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned().unwrap();
+        let id = list()["reports"].as_array().unwrap().iter().find(|r| r["waits"] == true).expect("one that waits")["id"].as_str().unwrap().to_string();
+        assert_eq!(settle(&id, true)["ok"], true);
+        assert!(of(&id)["waits"] == false && of(&id)["settled"] == true);
+        let p: Vec<&str> = id.split('|').collect();
+        assert!(settled(Path::new(p[0]), p[1], p[2].parse().unwrap(), p[3].parse().unwrap()) > 0);
+        assert_eq!(settle(&id, false)["ok"], true);
+        assert!(of(&id)["waits"] == true && of(&id)["settled"] == false);
+        assert_eq!(settle("no such report", true)["ok"], false);
     }
 
     /// By hand, on this Mac's own transcripts, "conversation:session:started":

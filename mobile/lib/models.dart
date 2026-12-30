@@ -542,6 +542,8 @@ class CcSession {
         return 'It ended unexpectedly: a crash or a forced close.';
       case 'restart':
         return 'The PC restarted while it was at work.';
+      case 'tidied':
+        return 'Mewo closed its window: it is merged and nothing waited for you.';
       default:
         return '';
     }

@@ -903,3 +903,68 @@ test('agentsNote: only while it waits for its agents (v4.13)', () => {
   assert.equal(C.agentsNote(S('a', { state: 'waiting', agents: 2 })), '');
   assert.equal(C.deskGroup(S('a', { state: 'working', agents: 2 }), new Set(), NOW, false), 'working');
 });
+
+// ---------- writing to a session (v4.15) ----------
+
+test('fontStep: one step at a time, never past the ends, 0 is the original', () => {
+  assert.equal(C.fontStep(1, 1), 1.15); assert.equal(C.fontStep(1, -1), 0.85);
+  assert.equal(C.fontStep(2, 1), 2); assert.equal(C.fontStep(0.85, -1), 0.85);
+  assert.equal(C.fontStep(1.75, 0), 1); assert.equal(C.fontStep('nonsense', 1), 1.15);
+});
+
+test('withQuote: the quote goes under what is written, with room below', () => {
+  assert.equal(C.withQuote('', 'one\n\ntwo '), '> one\n>\n> two\n\n');
+  assert.equal(C.withQuote('Hi  ', 'x'), 'Hi\n\n> x\n\n');
+  assert.equal(C.withQuote('Hi', '  '), 'Hi');
+  assert.ok(C.withQuote('', 'a'.repeat(5000)).length < 2010);
+});
+
+test('quoteStart: the prose up to the first code block or table, at most 240 characters', () => {
+  assert.equal(C.quoteStart('Do this:\n```\nrm x\n```\nthen'), 'Do this:');
+  assert.equal(C.quoteStart('| a | b |'), '| a | b |');
+  assert.equal([...C.quoteStart('ب'.repeat(300))].length, 241);
+});
+
+test('quoteParts: quotes apart from the words', () => {
+  assert.deepEqual(C.quoteParts('> a\n>\n> b\n\nYes\nplease'), [{ quote: true, text: 'a\n\nb' }, { quote: false, text: 'Yes\nplease' }]);
+  assert.deepEqual(C.quoteParts('x >y\n>z'), [{ quote: false, text: 'x >y\n>z' }]);
+});
+
+const CMDS = [{ name: 'compact', window: true }, { name: 'code-review', aliases: ['review'] }, { name: 'figma:figma-use' }, { name: 'prototype' }];
+test('slashQuery: only while the first word is written', () => {
+  assert.equal(C.slashQuery('/', 1), ''); assert.equal(C.slashQuery('/Co', 3), 'co');
+  for (const [t, at] of [['/co x', 5], ['a /co', 5], ['/Users/x', 8], ['', 0]]) assert.equal(C.slashQuery(t, at), null, t);
+});
+test('slashMatches: names, aliases and parts; what only a window takes comes last and only when typed for', () => {
+  const m = (q) => C.slashMatches(CMDS, q).map((c) => c.name);
+  assert.deepEqual(m(''), ['btw', 'code-review', 'figma:figma-use', 'prototype']);
+  assert.deepEqual(m('co'), ['code-review', 'compact']);
+  assert.deepEqual(m('review'), ['code-review']); assert.deepEqual(m('use'), ['figma:figma-use']); assert.deepEqual(m('zzz'), []);
+});
+test('slashCommand and btwQuestion', () => {
+  assert.equal(C.slashCommand(CMDS, '/compact now').window, true);
+  assert.equal(C.slashCommand(CMDS, '/REVIEW').name, 'code-review');
+  for (const t of ['/compact/x', 'compact', '/nope']) assert.equal(C.slashCommand(CMDS, t), null, t);
+  assert.equal(C.btwQuestion('/btw why\nso?'), 'why\nso?'); assert.equal(C.btwQuestion('/btw'), ''); assert.equal(C.btwQuestion('/btwx a'), null);
+});
+
+// ---------- the Reports tab (v4.17) ----------
+
+test('reportState: a merged session that left something for you is not finished', () => {
+  const merged = { plan: { pr_state: 'merged' }, reviews: [] }, report = { ts: 1, text: 'Session 33 merged: pull request #67.' };
+  const of = (o, g = merged) => C.reportState(g, { status: 'ended', report, ...o });
+  assert.deepEqual([of({}).t, !!of({}).need], ['Merged', false]);
+  const closed = of({ waits: true }), open = of({ waits: true, status: 'idle' });
+  assert.deepEqual([closed.t, closed.need, open.t, open.need], ['Waiting for you', true, 'Waiting for you', true]);
+  assert.match(closed.why, /merged, but .*its window is closed/);
+  assert.match(open.why, /Answer in its Terminal window/);
+  // What goes on now comes first.
+  assert.equal(of({ waits: true, status: 'busy' }).t, 'Working');
+  assert.equal(of({ waits: true, status: 'waiting' }).t, 'Needs your answer');
+  assert.equal(C.reportState({ plan: null, reviews: [{ kind: 'review', report }] }, undefined).t, 'Reported');
+});
+
+test('outcomeNote: a window that Mewo closed says so', () => {
+  assert.match(C.outcomeNote(S('a', { state: 'ended', outcome: 'tidied' })), /^Mewo closed its window/);
+  assert.equal(C.statusOf(S('a', { state: 'ended', outcome: 'tidied' })), 'ended');
+});

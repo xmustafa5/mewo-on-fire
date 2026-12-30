@@ -212,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
        let id = m["id"] as? String, let req = m["req"] as? [String: Any] {
       // v4.9: opening VS Code can take as long as the request may: beside the
       // queue, or no state and no other command gets through meanwhile.
-      let slow = ["vscode_open", "session_open", "session_cancel", "session_resume", "session_explain"]
+      let slow = ["vscode_open", "session_open", "session_cancel", "session_resume", "session_explain", "session_commands"]
       let cmd = req["cmd"] as? String ?? ""
       let line = slow.contains(cmd) ? DispatchQueue.global(qos: .userInitiated) : cmd == "answer" ? answerQueue : queue
       line.async { [weak self] in

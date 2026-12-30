@@ -6,6 +6,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../requests.dart';
 import 'arabic_questions_sheet.dart';
+import 'explain.dart';
 import 'history_tab.dart' show relativeTime;
 import 'keyboard_hide_button.dart';
 import 'theme/ember.dart';
@@ -123,6 +124,7 @@ class _AnswerScreenState extends State<AnswerScreen> {
   PendingRequest? _entry;
   bool _submitting = false;
   bool _closing = false;
+  bool _explaining = false; // a new session that explains it is being opened
 
   /// The Arabic panel is open over the screen.
   bool _arabicOpen = false;
@@ -213,8 +215,21 @@ class _AnswerScreenState extends State<AnswerScreen> {
             ? 'The request expired'
             : 'Answered on the PC';
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+    // Under another screen, the chat that explains it: only this one goes.
+    final route = ModalRoute.of(context);
+    if (!_arabicOpen && route != null && !route.isCurrent) {
+      Navigator.of(context).removeRoute(route);
+      return;
+    }
     if (_arabicOpen) Navigator.of(context).pop(); // the Arabic panel first
     Navigator.of(context).maybePop();
+  }
+
+  Future<void> _explain(PendingRequest e, String sessionId) async {
+    if (_explaining) return;
+    setState(() => _explaining = true);
+    await explainInNewSession(context, pcId: e.pcId, sessionId: sessionId, text: AnswerScreen.copyText(e.request));
+    if (mounted) setState(() => _explaining = false);
   }
 
   Future<void> _submit(Map<String, dynamic> answer, String label) async {
@@ -323,6 +338,7 @@ class _AnswerScreenState extends State<AnswerScreen> {
     final t = Theme.of(context).textTheme;
     final locked = _submitting || e.answered;
     final isQuestion = r.kind == RequestKind.question;
+    final session = _state.sessionOfRequest(e);
     final topInset = MediaQuery.paddingOf(context).top;
     var n = 0;
     Widget enter(Widget child) => FadeSlideIn(delay: Motion.stagger(n++, step: 60), child: child);
@@ -389,6 +405,10 @@ class _AnswerScreenState extends State<AnswerScreen> {
                         : 'Sent when you deny.',
                   ),
                 )),
+              ],
+              if (session != null && !locked) ...[
+                const SizedBox(height: 14),
+                enter(ExplainButton(busy: _explaining, onPressed: () => _explain(e, session.session.id))),
               ],
             ],
           ),

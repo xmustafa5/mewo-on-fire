@@ -1462,6 +1462,11 @@ pub fn prepare_repo(repo: &Path, branch: &str) -> Result<String, String> {
     Ok(format!("created the branch from {base}"))
 }
 
+/// Where `worktree_for` puts it.
+pub fn worktree_path(ws: &Path, repo_rel: &str, tag: &str) -> PathBuf {
+    ws.join("code").join(".worktrees").join(format!("{}-{tag}", repo_rel.rsplit('/').next().unwrap_or(repo_rel)))
+}
+
 /// v2.8: a worktree of the repository `repo_rel` (under the workspace)
 /// for one session or review: `code/.worktrees/<repo>-<tag>` on `branch`,
 /// made from `base` (origin's copy when it has one) unless the branch
@@ -1471,8 +1476,7 @@ pub fn worktree_for(ws: &Path, repo_rel: &str, tag: &str, branch: &str, base: &s
     if !is_repo(&repo) {
         return Err(format!("{repo_rel} is not a git repository"));
     }
-    let name = format!("{}-{tag}", repo_rel.rsplit('/').next().unwrap_or(repo_rel));
-    let wt = ws.join("code").join(".worktrees").join(&name);
+    let wt = worktree_path(ws, repo_rel, tag);
     // Kept out of torch-main's status (a local exclude, never committed).
     let exclude = ws.join(".git").join("info").join("exclude");
     if let Ok(text) = fs::read_to_string(&exclude) {
@@ -1511,8 +1515,7 @@ pub fn worktree_for(ws: &Path, repo_rel: &str, tag: &str, branch: &str, base: &s
 /// v2.8: a worktree that is no longer needed (its session merged).
 pub fn remove_worktree(ws: &Path, repo_rel: &str, tag: &str) {
     let repo = ws.join(repo_rel);
-    let name = format!("{}-{tag}", repo_rel.rsplit('/').next().unwrap_or(repo_rel));
-    let wt = ws.join("code").join(".worktrees").join(&name);
+    let wt = worktree_path(ws, repo_rel, tag);
     if wt.exists() {
         let _ = git_now(&repo, &["worktree", "remove", "--force", &wt.to_string_lossy()], 60);
         let _ = fs::remove_dir_all(&wt);

@@ -223,6 +223,19 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                     crate::desk::cancel(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), seen).await
                 }
                 "session_explain" => crate::desk::explain(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), req.get("text").and_then(Value::as_str).unwrap_or("")).await,
+                // v4.15: its "/" commands, and side questions a copy of it answers.
+                "session_commands" => {
+                    let id = req.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let cwd = state.session_list().into_iter().find(|s| s.id == id).map(|s| s.cwd).unwrap_or_default();
+                    tokio::task::spawn_blocking(move || crate::commands::list(&id, &cwd)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+                }
+                "session_aside" => {
+                    let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let (id, text, after) = (s("id"), s("text"), req.get("after").and_then(Value::as_u64));
+                    tokio::task::spawn_blocking(move || crate::aside::ask(&id, &text, after)).await.unwrap_or_else(|e| json!({"ok": false, "error": e.to_string()}))
+                }
+                "session_asides" => crate::aside::list(req.get("id").and_then(Value::as_str).unwrap_or("")),
+                "session_aside_stop" => crate::aside::stop(req.get("n").and_then(Value::as_u64).unwrap_or(0), req.get("remove").and_then(Value::as_bool).unwrap_or(false)),
                 "session_resume" => crate::desk::resume(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), req.get("retry").and_then(Value::as_bool).unwrap_or(false)).await,
                 "notes_send" => {
                     let artifact = req.get("artifact").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -486,6 +499,8 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
         }
         // The Reports tab: how each build session ended.
         "reports" => tokio::task::block_in_place(crate::reports::list),
+        // v4.17: what a report left for the user is settled.
+        "report_settled" => tokio::task::block_in_place(|| crate::reports::settle(&s("id"), req.get("on").and_then(Value::as_bool).unwrap_or(true))),
         // v2.6: the GitHub account the daemon acts as.
         "github_user" => {
             let user = s("user");

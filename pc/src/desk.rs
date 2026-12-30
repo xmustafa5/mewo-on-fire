@@ -228,6 +228,9 @@ struct Build {
     ws: std::path::PathBuf,
     key: String,
     n: u32,
+    /// Its repository, and the feature's branch.
+    repo: String,
+    branch: String,
     /// The review of its pull request, while it runs, or 0.
     review_pid: u32,
     /// The pid of the latest run of that plan session, and its folder.
@@ -262,6 +265,8 @@ fn build_of(state: &AppState, s: &Session) -> Option<Build> {
     Some(Build {
         key: f.key.clone(),
         n,
+        repo: ps.repo.clone(),
+        branch: f.branch.clone(),
         review_pid: st.history.iter().rev().find(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(u64::from(n))).and_then(|j| j.data.get("pid").and_then(Value::as_u64)).map(|p| p as u32).filter(|p| *p != 0 && runner::alive(*p)).unwrap_or(0),
         run_pid: run.map_or(0, |r| r.pid),
         run_folder: run.map(|r| r.folder.clone()).unwrap_or_default(),
@@ -402,6 +407,21 @@ static AGAIN: Mutex<Vec<(String, Instant, u32)>> = Mutex::new(Vec::new());
 const AGAIN_QUIET: Duration = Duration::from_secs(20);
 const AGAIN_STARTING: Duration = Duration::from_secs(10 * 60);
 
+/// v4.17: a closed session is being opened again and may not have reported
+/// yet: its folder is needed.
+pub fn opening(id: &str) -> bool {
+    AGAIN.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(x, _, pid)| x == id && (*pid == 0 || runner::alive(*pid)))
+}
+
+/// The worktree a build session ran in, made again on its own branch when it
+/// went with the merge: its conversation belongs to that very folder.
+fn folder_again(b: &Build, folder: &str) -> Result<(), String> {
+    if b.repo.is_empty() || std::path::Path::new(folder).is_dir() || std::path::Path::new(folder) != policy::worktree_path(&b.ws, &b.repo, &format!("S{}", b.n)) {
+        return Ok(());
+    }
+    policy::worktree_for(&b.ws, &b.repo, &format!("S{}", b.n), &format!("{}-s{}", b.branch, b.n), &b.branch).map(|_| ())
+}
+
 /// `session_resume`: a session that has ended goes on in a new terminal
 /// window, in the same conversation. `retry`: told "Try again" at once.
 /// It asks for permissions as Claude Code does by itself.
@@ -441,7 +461,12 @@ pub async fn resume(state: &AppState, id: &str, retry: bool) -> Value {
         again.push((id.to_string(), Instant::now(), 0));
     }
     let (sid, title) = (id.to_string(), session.title);
-    let done = tokio::task::spawn_blocking(move || runner::resume(&folder, &sid, retry.then_some(crate::sessions::RETRY_TEXT), &title, reads)).await.unwrap_or_else(|e| Err(e.to_string()));
+    let done = tokio::task::block_in_place(|| {
+        if let Some(b) = &build {
+            folder_again(b, &folder)?;
+        }
+        runner::resume(&folder, &sid, retry.then_some(crate::sessions::RETRY_TEXT), &title, reads)
+    });
     match done {
         Ok(pid) => {
             for x in AGAIN.lock().unwrap_or_else(|p| p.into_inner()).iter_mut().filter(|(x, _, _)| x == id) {
@@ -474,7 +499,7 @@ const EXPLAIN_MAX: usize = 12_000;
 /// `session_explain`: a new session, in a terminal window and in the same
 /// folder, looks at the latest changes and explains what this one asks
 /// (`text`: the question with its options, or its last reply). This one is
-/// not told, and nothing is answered.
+/// not told, and nothing is answered. `session_id`: the new session (v4.16).
 pub async fn explain(state: &AppState, id: &str, text: &str) -> Value {
     let text = text.trim();
     if text.is_empty() {
@@ -495,15 +520,17 @@ pub async fn explain(state: &AppState, id: &str, text: &str) -> Value {
         }
         again.push((key.clone(), Instant::now(), 0));
     }
+    let new = crate::reconnect::new_session_id();
+    let new_id = new.clone();
     let done = tokio::task::spawn_blocking(move || {
         let past = history::find(&sid).map(|p| p.path.to_string_lossy().into_owned()).unwrap_or_default();
         let name = if session.title.is_empty() { &session.project } else { &session.title };
-        runner::explain(&session.cwd, &explain_prompt(name, &session.cwd, &session.branch, &past, &cut), &format!("Explain: {name}"))
+        runner::explain(&session.cwd, &new_id, &explain_prompt(name, &session.cwd, &session.branch, &past, &cut), &format!("Explain: {name}"))
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match done {
-        Ok(_) => json!({"ok": true}),
+        Ok(_) => json!({"ok": true, "session_id": new}),
         Err(e) => {
             AGAIN.lock().unwrap_or_else(|p| p.into_inner()).retain(|(x, _, _)| *x != key);
             no(e)
@@ -530,6 +557,30 @@ mod tests {
     use super::*;
 
     const PS: &str = "    1     0 ??       /sbin/launchd\n  500     1 ??       /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal\n  501   500 ttys004  /usr/bin/login\n  502   501 ttys004  -zsh\n  503   502 ttys004  /Users/x/.local/share/claude/versions/2.1.358\n  600     1 ??       /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n  601   600 ??       /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)\n  602   601 ??       /Users/x/.vscode/extensions/claude\n  700     1 ttys009  tmux\n  701   700 ttys010  claude\n";
+
+    /// v4.17
+    #[test]
+    fn a_folder_that_went_with_the_merge_is_made_again() {
+        let ws = std::env::temp_dir().join(format!("mewo-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        let repo = ws.join("code/App");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success(), "{args:?}");
+        git(&["init", "-b", "feature/x"]);
+        git(&["commit", "--allow-empty", "-m", "a"]);
+        let b = Build { ws: ws.clone(), key: "app/x".into(), n: 33, repo: "code/App".into(), branch: "feature/x".into(), review_pid: 0, run_pid: 0, run_folder: String::new(), merged: true, review: false, restarts: false, auto: false, held: false, own: true, blocked: Some(false) };
+        let wt = policy::worktree_for(&ws, "code/App", "S33", "feature/x-s33", "feature/x").unwrap();
+        policy::remove_worktree(&ws, "code/App", "S33");
+        assert!(!wt.exists());
+        // Another folder that is gone is not its own.
+        folder_again(&b, &ws.join("elsewhere").to_string_lossy()).unwrap();
+        assert!(!wt.exists() && !ws.join("elsewhere").exists());
+        folder_again(&b, &wt.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join(".git")).unwrap().lines().count(), 1);
+        let on = Command::new("git").arg("-C").arg(&wt).args(["branch", "--show-current"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&on.stdout).trim(), "feature/x-s33");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn a_session_is_placed_by_its_process() {

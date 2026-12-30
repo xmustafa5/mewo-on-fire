@@ -110,6 +110,11 @@ run `mewo install` again. It adds the `listen` Stop hook and the
 - Tap the picture button next to the box to attach up to four photos from the
   library or the camera. They are saved on the PC, and Claude is told where
   to find them.
+- **Explain in a new session**, under Claude's last reply, on a question and
+  when you hold one of Claude's messages: a new Claude Code window opens on the
+  PC, checks the latest changes there and explains it. Its chat opens on the
+  phone. It cannot edit files, and the session that asks is not told or
+  answered. Needs a PC daemon with protocol v4.16.
 - Long-press a message for its options: **Reply** (quotes the message above
   yours), **Copy** and **Select text**. A message that was rejected can be
   sent again or removed from there.

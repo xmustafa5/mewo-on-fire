@@ -253,7 +253,7 @@ fn console_here() {
 
 /// The commands the page is meant to send (v4.3: with the messages to send).
 fn allowed(cmd: &str) -> bool {
-    matches!(cmd, "features" | "reports" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set" | "answer" | "outbox" | "outbox_set" | "outbox_remove" | "auto_continue" | "session_retry" | "vscode_open" | "relay_set" | "chat" | "session_live" | "session_open" | "session_cancel" | "session_resume" | "session_explain")
+    matches!(cmd, "features" | "reports" | "report_settled" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set" | "answer" | "outbox" | "outbox_set" | "outbox_remove" | "auto_continue" | "session_retry" | "vscode_open" | "relay_set" | "chat" | "session_live" | "session_open" | "session_cancel" | "session_resume" | "session_explain" | "session_commands" | "session_aside" | "session_asides" | "session_aside_stop")
 }
 
 /// A control request of the page, to this daemon only, commands the page
@@ -434,7 +434,7 @@ mod tests {
         }
         // v4.9: a person's answer goes to the session, opened again if need be.
         assert!(allowed("session_send") && allowed("vscode_open"));
-        assert!(allowed("relay_set"));
+        assert!(allowed("relay_set") && allowed("report_settled"));
         let page = |s: &str| String::from_utf8(with_storage(s.as_bytes().to_vec())).unwrap();
         assert_eq!(page("\n<!DOCTYPE html>\n<p>a"), format!("\n<!DOCTYPE html>{STORAGE}\n<p>a"));
         assert_eq!(page("<p>a"), format!("{STORAGE}<p>a"));

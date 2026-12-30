@@ -172,14 +172,15 @@ fn parse_status(text: &str) -> Vec<(u32, String)> {
     out
 }
 
-/// The window whose title names the folder (`… - <name> - Visual Studio Code`).
+/// The window whose title names the folder: `… - <name> - Visual Studio Code`,
+/// on macOS `… — <name>`.
 fn window_of(windows: &[(u32, String)], name: &str) -> Option<u32> {
     if name.is_empty() {
         return None;
     }
     windows
         .iter()
-        .find(|(_, title)| title.split(" - ").any(|part| part.trim().trim_start_matches('●').trim() == name))
+        .find(|(_, title)| title.split(" — ").flat_map(|t| t.split(" - ")).any(|part| part.trim().trim_start_matches('●').trim() == name))
         .map(|(n, _)| *n)
 }
 
@@ -242,5 +243,19 @@ mod tests {
         assert_eq!(window_of(&w, "torch-main"), Some(1));
         assert_eq!(window_of(&w, "cloude-notification"), Some(3));
         assert_eq!(window_of(&w, "pray"), None);
+    }
+
+    /// On macOS a title has long dashes, and no name of the app.
+    #[test]
+    fn finds_the_window_of_a_folder_on_a_mac() {
+        let text = "   70\t74810771154\t 44398\twindow [3] (Session 22 Threads and T… — torch-main)\n\
+                    0\t92622859524\t 89000\twindow [5] (notes - old.md — mewo-on-fire-main)\n\
+                    0\t92622859524\t 89001\twindow [6] (pray)\n";
+        let w = parse_status(text);
+        assert_eq!(w.len(), 3);
+        assert_eq!(window_of(&w, "torch-main"), Some(3));
+        assert_eq!(window_of(&w, "mewo-on-fire-main"), Some(5));
+        assert_eq!(window_of(&w, "pray"), Some(6));
+        assert_eq!(window_of(&w, "torch"), None);
     }
 }

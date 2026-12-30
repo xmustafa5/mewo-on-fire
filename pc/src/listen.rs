@@ -80,7 +80,7 @@ fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
 /// "(… start your reply with this line …)": the message, quoted on one line.
 fn echo_instruction(text: &str) -> String {
     // The files of attached pictures follow the text (sessions.rs).
-    let words = text.split("The user attached").next().unwrap_or(text);
+    let words = crate::transcript::without_notes(text.split("The user attached").next().unwrap_or(text));
     let mut quote = words.split_whitespace().collect::<Vec<&str>>().join(" ");
     if quote.is_empty() {
         quote = "(a picture)".to_string();

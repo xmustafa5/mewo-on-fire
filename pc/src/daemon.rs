@@ -266,7 +266,12 @@ impl AppState {
     /// its agents (v4.13), or a duplicate: a permission /
     /// elicitation notification for a session that has a pending request.
     /// v4.2: the requests keep that one, for give_back_request.
-    pub fn emit(&self, ev: Event, meta: &Meta) -> Option<Event> {
+    pub fn emit(&self, mut ev: Event, meta: &Meta) -> Option<Event> {
+        // v4.17: Mewo closed its window, not the user, and it says so.
+        if ev.kind == "session_end" && crate::tidy::closed_by_mewo(&meta.session_id) {
+            ev.detail = "tidied".to_string();
+            ev.message = "Mewo closed its window: it is merged and nothing waits for you.".to_string();
+        }
         // v4.4: "waiting for your input", a minute after a turn that failed:
         // the phones know, and the session goes on showing that it failed.
         // v4.13: nor while it waits for its agents: it needs nothing.
@@ -1300,6 +1305,13 @@ impl AppState {
     ) -> SendOutcome {
         // Current agents-running state for read_only.
         self.refresh_sessions(Some(session_id)).await;
+        // v4.15: a "/" command that only a person may start says so.
+        let mut text = text.to_string();
+        if text.trim_start().starts_with('/') {
+            let cwd = lock(&self.sessions).get(session_id).map(|s| s.cwd).unwrap_or_default();
+            let (typed, id) = (text.clone(), session_id.to_string());
+            text.push_str(&tokio::task::spawn_blocking(move || crate::commands::note(&typed, &id, &cwd)).await.unwrap_or_default());
+        }
         let saved = if images.is_empty() {
             Vec::new()
         } else {
@@ -1323,7 +1335,7 @@ impl AppState {
         };
         let outcome = {
             let mut sessions = lock(&self.sessions);
-            let (outcome, update) = sessions.send(session_id, text, client_id, &saved);
+            let (outcome, update) = sessions.send(session_id, &text, client_id, &saved);
             self.push_session(update);
             outcome
         };
@@ -1941,6 +1953,12 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             }
         }
     }
+    // v4.17: a session is still open in its worktree (it can wait for the
+    // user, merged or not), or another one is: the folder stays under it.
+    let in_use = |s: &policy::PlanSession| {
+        let tree = policy::worktree_path(ws, &s.repo, &format!("S{}", s.n));
+        st.runs.iter().any(|r| r.step == 9 && r.pid != 0 && Path::new(&r.folder) == tree && runner::alive(r.pid)) || sessions.iter().any(|x| Path::new(&x.cwd).starts_with(&tree) && (x.state != "ended" || crate::desk::opening(&x.id)))
+    };
     // Statuses in the plan follow what GitHub says. Only the status word
     // counts ("Merged: <link>" is merged): the sessions record their own, and
     // the daemon corrects one only when the word is wrong, as a commit.
@@ -1949,7 +1967,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         if let Some(w) = want {
             let (ws2, key, n, pr) = (ws.to_path_buf(), f.key.clone(), s.n, s.pr_url.clone());
             let _ = tokio::task::spawn_blocking(move || policy::follow_plan_status(&ws2, &key, n, w, &pr)).await;
-            if w == "Merged" && !s.repo.is_empty() {
+            if w == "Merged" && !s.repo.is_empty() && !in_use(s) {
                 // Its worktrees are done with.
                 let (ws3, repo, n) = (ws.to_path_buf(), s.repo.clone(), s.n);
                 let _ = tokio::task::spawn_blocking(move || {
@@ -1963,7 +1981,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
     // Worktrees of merged sessions go, whenever they are still there (2.3 GB each on the backend).
     {
         let ws3 = ws.to_path_buf();
-        let gone: Vec<(String, u32)> = plan.sessions.iter().filter(|s| s.effective == "merged" && !s.repo.is_empty()).map(|s| (s.repo.clone(), s.n)).collect();
+        let gone: Vec<(String, u32)> = plan.sessions.iter().filter(|s| s.effective == "merged" && !s.repo.is_empty() && !in_use(s)).map(|s| (s.repo.clone(), s.n)).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for (repo, n) in gone {
                 let name = format!("{}-S{n}", repo.rsplit('/').next().unwrap_or(&repo));
@@ -2348,7 +2366,7 @@ pub fn own_merge(branch: &str, n: u32) -> String {
 /// what needs the owner first. Its first line is what the phone shows.
 pub fn build_report(n: u32) -> String {
     format!(
-        "Make your last reply this closing report, nothing else. It is read on its own, later, maybe on a phone, and this window may close: plain words, no tables.\n\nFirst line, no bold, no link: \"Session {n} merged: pull request #<number> into the feature branch, not main.\" Otherwise: \"Session {n} BLOCKED: pull request #<number or none>: <what blocks it>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not run or see for real (no limit).\n**Choices I made**: numbered; where the plan or design was open, or you differ from it (no limit).\n**Worth knowing for the later sessions**: name each session.\n**For release day**: new settings, steps on the server.\n**Checks**: one line; what fails, and whether it failed before.\n**Recap**: what works now; the pull request's link."
+        "Make your last reply this closing report, nothing else. It is read on its own, later, maybe on a phone, and this window may close: plain words, no tables.\n\nFirst line, no bold, no link: \"Session {n} merged: pull request #<number> into the feature branch, not main.\" Otherwise: \"Session {n} BLOCKED: pull request #<number or none>: <what blocks it>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice. The window stays open while anything stands here; once the owner has settled it all, reply with this whole report again, with \"Nothing\" here.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not run or see for real (no limit).\n**Choices I made**: numbered; where the plan or design was open, or you differ from it (no limit).\n**Worth knowing for the later sessions**: name each session.\n**For release day**: new settings, steps on the server.\n**Checks**: one line; what fails, and whether it failed before.\n**Recap**: what works now; the pull request's link."
     )
 }
 
