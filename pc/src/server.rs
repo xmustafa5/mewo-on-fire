@@ -337,6 +337,9 @@ async fn subscriber_loop(
                     Ok(Push::Session(session)) if !session.empty => send_session(sink, &session).await?,
                     Ok(Push::Session(_)) => {}
                     Ok(Push::Outbox(item)) => send_outbox_item(sink, &item).await?,
+                    // It connects again within a second or so and gets a
+                    // `hello` with the addresses, which every app reads.
+                    Ok(Push::Hosts) => return Ok(()),
                     Err(RecvError::Lagged(_)) => {
                         // Fell behind the live stream: catch up from the store
                         // and re-send the pending requests, the sessions and

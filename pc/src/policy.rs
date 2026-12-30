@@ -1960,6 +1960,14 @@ fn match_prompt(plan: &Plan, first_prompt: &str) -> Option<u32> {
     None
 }
 
+/// v4.12: how the first message of a session begins that explains to the user
+/// what another one asks (desk.rs). It works in that one's folder.
+pub const EXPLAINS: &str = "Explain to me what another Claude Code session wrote.";
+
+pub fn explains(first_prompt: &str) -> bool {
+    first_prompt.trim_start().starts_with(EXPLAINS)
+}
+
 /// `(feature key, plan session)` for a live session, from its folder,
 /// branch and first prompt.
 pub fn match_session(cwd: &str, branch: &str, first_prompt: &str) -> (String, u32) {
@@ -1981,7 +1989,9 @@ pub fn match_session(cwd: &str, branch: &str, first_prompt: &str) -> (String, u3
     let dir = features.join(&slug);
     let key = format!("{app}/{slug}");
     // A review belongs to the feature, not to the plan session's attempts.
-    let n = if cwd.trim_end_matches('/').ends_with("-review") {
+    // Nor does one that explains it: the autopilot would take it for the
+    // session itself, and tell it to go on with the work.
+    let n = if cwd.trim_end_matches('/').ends_with("-review") || explains(first_prompt) {
         0
     } else if from_branch != 0 {
         from_branch

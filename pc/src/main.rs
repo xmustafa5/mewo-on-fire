@@ -10,6 +10,7 @@ mod console_prefs;
 mod control;
 mod daemon;
 mod dashboard;
+mod desk;
 mod desktop;
 mod flow;
 mod github;

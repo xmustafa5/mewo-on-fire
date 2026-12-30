@@ -198,7 +198,9 @@ body.mac.fullscreen #toolbar { padding-left: 14px; }
 
 /* ---------- layout: sidebar | center | inspector ---------- */
 main {
-  --side-w: 220px; --ins-w: 300px;
+  /* The widths the user dragged (setPanelWidth), never more than a share of the window; 220 and 300 are the original ones. */
+  --side-full: min(var(--side-user, 220px), 30vw); --ins-full: min(var(--ins-user, 300px), 36vw);
+  --side-w: var(--side-full); --ins-w: var(--ins-full);
   position: relative; display: grid; grid-template-columns: var(--side-w) minmax(0, 1fr) var(--ins-w); min-height: 0;
   transition: grid-template-columns .22s ease;
 }
@@ -326,26 +328,32 @@ main {
 #toast-undo:hover { background: var(--hover); }
 
 /* ---------- sheets: centred, over a dimmed window ---------- */
-#addpc, #pickprd, #dsys, #newsess, #sdetail, #bigmap, #preview {
+#addpc, #relaybox, #pickprd, #dsys, #newsess, #sdetail, #bigmap, #preview {
   position: fixed; z-index: 40; top: 72px; left: 50%; transform: translateX(-50%); display: none;
   max-height: calc(100vh - 96px); overflow: auto; color: var(--text);
   background: var(--bg-raised); border-radius: var(--r-panel); box-shadow: var(--shadow), 0 0 0 100vmax var(--backdrop);
 }
-#addpc.on, #pickprd.on, #dsys.on { display: block; }
-#addpc, #pickprd, #dsys, #newsess { width: min(540px, calc(100vw - 32px)); padding: 18px 20px; }
+#addpc.on, #relaybox.on, #pickprd.on, #dsys.on { display: block; }
+#addpc, #relaybox, #pickprd, #dsys, #newsess { width: min(540px, calc(100vw - 32px)); padding: 18px 20px; }
 #newsess { width: min(440px, calc(100vw - 32px)); }
-#addpc .t, #pickprd .t, #dsys .t, #newsess .t { font-size: 15px; font-weight: 600; }
-#addpc .m, #newsess .m { margin: 4px 0 12px; color: var(--text-2); font-size: 12.5px; line-height: 1.45; }
+#addpc .t, #relaybox .t, #pickprd .t, #dsys .t, #newsess .t { font-size: 15px; font-weight: 600; }
+#addpc .m, #relaybox .m, #newsess .m { margin: 4px 0 12px; color: var(--text-2); font-size: 12.5px; line-height: 1.45; }
 #pickprd .m, #dsys .m { margin: 6px 0 12px; color: var(--text-2); font: 600 10.5px/1.6 var(--sans); letter-spacing: .02em; }
-#addpc .msg, #pickprd .msg, #dsys .msg, #newsess .msg { min-height: 16px; margin-top: 8px; font-size: 12px; color: var(--text-2); }
-#addpc .msg.bad, #newsess .msg.bad { color: var(--waiting); }
-#addpc .row2, #pickprd .row2, #dsys .row2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+#addpc .msg, #relaybox .msg, #pickprd .msg, #dsys .msg, #newsess .msg { min-height: 16px; margin-top: 8px; font-size: 12px; color: var(--text-2); }
+#addpc .msg.bad, #relaybox .msg.bad, #newsess .msg.bad { color: var(--waiting); }
+#addpc .row2, #relaybox .row2, #pickprd .row2, #dsys .row2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .found { max-height: 200px; overflow: auto; margin-bottom: 10px; border: .5px solid var(--sep-2); border-radius: 8px; }
 .found .row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 8px; padding: 8px 10px; }
 .found .row + .row { border-top: .5px solid var(--sep); }
 .found .row .n { font-size: 13px; }
 .found .row .h { font-size: 11.5px; color: var(--text-2); }
 #addpc .found input { width: 110px; font-family: var(--mono); }
+#relaybox label { display: block; margin: 0 0 5px; font: 500 12px var(--sans); color: var(--text-2); }
+#relaybox input { display: block; width: 100%; }
+#relaybox .st { display: flex; align-items: center; gap: 6px; margin-top: 10px; font-size: 12.5px; }
+#relaybox details { margin-top: 12px; font-size: 12.5px; line-height: 1.45; color: var(--text-2); }
+#relaybox summary { cursor: pointer; }
+#relaybox pre { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: var(--bg-canvas); color: var(--text); font: 11.5px/1.5 var(--mono); white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
 #addpc textarea { display: block; width: 100%; min-height: 54px; font: 11.5px/1.4 var(--mono); }
 #pickprd .found { max-height: 300px; }
 #pickprd .found .row.cur { background: var(--sel); }
@@ -679,6 +687,54 @@ main {
 .scard .meta { color: var(--text-2); font-size: 11.5px; overflow-wrap: anywhere; }
 .scard .acts { margin: 10px 0 0; }
 .scard .acts .rm { margin-left: auto; color: var(--waiting); }
+/* v4.9: what the person answered, on its way to the session that wrote the message. */
+.scard .rep { margin-top: 12px; padding-top: 12px; border-top: .5px solid var(--sep); }
+.scard .rep textarea { display: block; width: 100%; min-height: 76px; margin-top: 6px; line-height: 1.45; }
+.scard .rep textarea:disabled { opacity: .55; }
+.scard .rep .rq-err { margin-top: 8px; }
+
+/* ---------- sessions (v4.11): the open ones on the left, the picked one and what it does on the right ---------- */
+body.view-sess main { --ins-w: 0px; }
+body.view-sess #inspector, body.view-sess #insbtn { display: none; }
+#sess { position: absolute; inset: 0; display: none; grid-template-columns: minmax(230px, 320px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); background: var(--bg-canvas); }
+#sess.on { display: grid; }
+#sslist { overflow: auto; padding: 8px 10px 14px; border-right: .5px solid var(--sep); background: var(--bg); }
+#sslist .sec-h .c { font-weight: 500; font-variant-numeric: tabular-nums; }
+.ssrow { display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: var(--r-control); background: none; color: var(--text); font: 13px/1.35 var(--sans); text-align: left; cursor: pointer; }
+.ssrow:hover { background: var(--hover); }
+.ssrow[aria-pressed="true"] { background: var(--sel); }
+.ssrow .a { display: flex; align-items: center; gap: 8px; }
+.ssrow .a b { flex: 1; min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.ssrow .a .w { flex: none; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.ssrow .g { margin: 1px 0 0 16px; overflow: hidden; color: var(--text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+#ssmain { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#ssmain > * { flex: none; }
+#sshead { padding: 16px 24px 12px; border-bottom: .5px solid var(--sep); background: var(--bg); }
+#sshead:empty, #sscards:empty { display: none; }
+#sshead .t { font-size: 17px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+#sshead .m { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 6px; color: var(--text-2); font-size: 12px; }
+#sshead .now { margin-top: 10px; overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+#sshead .now b { font-weight: 600; }
+#sshead .note { margin-top: 8px; max-width: 760px; color: var(--text-2); font-size: 12.5px; line-height: 1.45; }
+#sshead .acts { margin: 12px 0 0; }
+#sshead .acts .rm { margin-left: auto; color: var(--waiting); }
+#ssmain > #sscards { flex: 0 1 auto; min-height: 96px; }
+#sscards { max-height: 55%; padding: 4px 12px; overflow: auto; border-bottom: .5px solid var(--sep); }
+#sscards .rq-more, .req .rq-more { margin-top: 8px; }
+#sscards .req { max-width: 784px; cursor: default; }
+#ssmain > #ssfeed { flex: 1 1 0; min-height: 60px; overflow: auto; padding: 14px 24px 18px; -webkit-user-select: text; user-select: text; }
+#ssfeed > * { max-width: 760px; }
+#ssfeed .empty { margin: 40px auto 0; line-height: 1.5; }
+#ssfeed .rptx { font-size: 13px; }
+#ssfeed .rptx.me { width: fit-content; margin-left: auto; border-color: transparent; background: var(--sel); white-space: pre-wrap; padding: 8px 14px; }
+#ssfeed .step { display: flex; gap: 8px; margin-top: 6px; padding: 0 4px; color: var(--text-2); font-size: 12px; line-height: 1.45; }
+#ssfeed .step b { flex: none; font-weight: 600; }
+#ssfeed .step span { min-width: 0; overflow: hidden; font-family: var(--mono); font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
+#sswrite { display: flex; align-items: flex-end; gap: 8px; padding: 10px 24px 12px; border-top: .5px solid var(--sep); background: var(--bg); }
+#sswrite { flex-wrap: wrap; }
+#sswrite[hidden], #sswhy:empty { display: none; }
+#sswhy { flex-basis: 100%; color: var(--text-2); font-size: 12px; }
+#sswrite textarea { flex: 1; min-width: 0; max-width: 700px; min-height: 34px; max-height: 160px; }
 
 /* ---------- narrow windows ---------- */
 /* Four views: tighter tabs, so the computer's name keeps its room down to the Mac window's least width. */
@@ -716,10 +772,17 @@ main {
   #send.on { display: flex; flex-direction: column; }
   #speople { flex: none; max-height: 40%; border-right: 0; border-bottom: .5px solid var(--sep); }
   #slist { flex: 1 1 auto; min-height: 0; padding: 4px 14px 20px; }
+  #sess.on { display: flex; flex-direction: column; }
+  #sslist { flex: none; max-height: 35%; border-right: 0; border-bottom: .5px solid var(--sep); }
+  #ssmain { flex: 1 1 auto; }
+  #sshead, #ssfeed, #sswrite { padding-left: 14px; padding-right: 14px; }
   #sdetail .grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 719px) {
   .search { width: 96px; }
+  /* Six tabs do not fit any more: they scroll. */
+  #views { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  #views button { flex: none; }
 }
 /* ---------- collapsed: the sidebar and the inspector give their room to the center ----------
    Only where they sit in the grid; in a narrow window they slide over the content instead (above).
@@ -728,16 +791,29 @@ body.panels-still main, body.panels-still #side, body.panels-still #inspector { 
 body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
 @media (min-width: 800px) {
   #side { transition: padding .22s ease, visibility .22s; }
-  #side > * { min-width: 199px; }
+  #side > * { min-width: calc(var(--side-full) - 21px); }
   body.side-collapsed main { --side-w: 0px; }
   body.side-collapsed #side { visibility: hidden; overflow: hidden; padding-left: 0; padding-right: 0; border-right-width: 0; }
 }
 @media (min-width: 1100px) {
   #inspector { transition: visibility .22s; }
-  #ins-body { min-width: 299px; }
+  #ins-body { min-width: calc(var(--ins-full) - 1px); }
   body.ins-collapsed main { --ins-w: 0px; }
   body.ins-collapsed #inspector { visibility: hidden; overflow: hidden; border-left-width: 0; }
 }
+/* ---------- the edges of both panels: drag to resize ---------- */
+.grip { position: absolute; z-index: 5; top: 0; bottom: 0; width: 9px; display: none; cursor: col-resize; touch-action: none; outline: none; }
+.grip::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 3px; background: var(--accent); opacity: 0; transition: opacity .12s ease; }
+.grip:hover::after { opacity: .35; }
+.grip:focus-visible::after, .grip.on::after { opacity: .8; }
+/* At the original width while dragging: the line gets thicker, so the stop is seen as well as felt. */
+.grip.on.home::after { left: 2px; width: 5px; opacity: 1; }
+#side-grip { left: calc(var(--side-w) - 5px); }
+#ins-grip { right: calc(var(--ins-w) - 5px); }
+@media (min-width: 800px) { body:not(.side-collapsed) #side-grip { display: block; } }
+@media (min-width: 1100px) { body:not(.ins-collapsed, .view-sess) #ins-grip { display: block; } }
+body.panels-sizing, body.panels-sizing * { cursor: col-resize !important; -webkit-user-select: none; user-select: none; }
+body.panels-sizing main { transition: none; }
 /* ---------- inspector: rows that just arrived, pills, what a session made ---------- */
 @keyframes ev-in { from { opacity: 0; transform: translateY(-3px); } }
 .ev.new { animation: ev-in .4s ease-out; }
@@ -795,7 +871,7 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
     </div>
   </div>
   <div class="seg" id="views" role="tablist" aria-label="View">
-    <button id="v-net" class="on" type="button" role="tab" aria-selected="true">Graph</button><button id="v-feat" type="button" role="tab" aria-selected="false">Features</button><button id="v-pipe" type="button" role="tab" aria-selected="false">Pipeline</button><button id="v-reports" type="button" role="tab" aria-selected="false">Reports</button><button id="v-send" type="button" role="tab" aria-selected="false">To send</button>
+    <button id="v-sess" type="button" role="tab" aria-selected="false">Sessions</button><button id="v-net" class="on" type="button" role="tab" aria-selected="true">Graph</button><button id="v-feat" type="button" role="tab" aria-selected="false">Features</button><button id="v-pipe" type="button" role="tab" aria-selected="false">Pipeline</button><button id="v-reports" type="button" role="tab" aria-selected="false">Reports</button><button id="v-send" type="button" role="tab" aria-selected="false">To send</button>
   </div>
   <div class="tb-right">
     <button id="needbtn" class="tbtn" type="button" hidden></button>
@@ -835,12 +911,15 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
     <div id="pipe"><div id="plist"></div><div id="pdetail"><div class="empty">Pick a feature</div></div></div>
     <div id="send"><div id="speople" role="group" aria-label="People"></div><div id="slist"></div></div>
     <div id="reports"><div id="rplist" role="group" aria-label="Sessions"></div><div id="rpbody"></div></div>
+    <div id="sess"><div id="sslist" role="group" aria-label="Sessions"></div><div id="ssmain"><div id="sshead"></div><div id="sscards"></div><div id="ssfeed" tabindex="0" role="log" aria-label="What the session did"></div><form id="sswrite" hidden><textarea id="sstext" rows="1" dir="auto" aria-label="Message to the session"></textarea><button class="act primary" id="sssend" type="submit">Send</button><span id="sswhy" role="status"></span></form></div></div>
     <div id="tip"></div>
     <div id="legacy">An older daemon is running: the activity feed is off until <code>mewo install</code>.</div>
     <div id="offline"><div class="big">The daemon is offline</div><div class="why" id="why"></div></div>
   </section>
 
   <aside id="inspector" aria-label="Inspector"><div id="ins-body"></div></aside>
+  <div id="side-grip" class="grip" role="separator" aria-orientation="vertical" aria-label="Sidebar width" tabindex="0" title="Drag to resize. Double-click for the original width."></div>
+  <div id="ins-grip" class="grip" role="separator" aria-orientation="vertical" aria-label="Inspector width" tabindex="0" title="Drag to resize. Double-click for the original width."></div>
 </main>
 
 <div id="newsess" role="dialog" aria-labelledby="ns-t">
@@ -860,6 +939,23 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
   <textarea id="ap-paste" placeholder='Or paste the line: {"v":1,"id":"…","name":"…","hosts":[…],"port":47822,"fp":"…","code":"…"}'></textarea>
   <div class="row2"><button class="btn go" id="ap-go" type="button">Pair from the pasted line</button><button class="btn" id="ap-scan" type="button">Scan again</button><span class="sp"></span><button class="btn" id="ap-close" type="button">Close</button></div>
   <div class="msg" id="ap-msg"></div>
+</div>
+<div id="relaybox" role="dialog" aria-labelledby="rl-t">
+  <div class="t" id="rl-t">Use your phone away from home</div>
+  <div class="m">A relay is a small server that your phone and this computer both connect to when they are not on the same network. What passes through it stays encrypted.</div>
+  <label for="rl-url">Relay address</label>
+  <input id="rl-url" type="text" placeholder="https://mewo-on-fire-relay.your-name.workers.dev" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <div class="st" id="rl-st" role="status"></div>
+  <div class="row2"><button class="btn go" id="rl-on" type="button">Turn on</button><button class="btn" id="rl-off" type="button">Turn off</button><span class="sp"></span><button class="btn" id="rl-close" type="button">Close</button></div>
+  <div class="msg" id="rl-msg"></div>
+  <div class="m" id="rl-hint" hidden>Open the app on your phone once while it is at home, so it learns this address. After that it works anywhere.</div>
+  <details id="rl-help"><summary>I don’t have an address yet</summary>
+    You can make one for free with a Cloudflare account. It is done once. In Terminal, in the mewo-on-fire folder:
+    <pre>cd relay
+npx wrangler login
+npx wrangler deploy</pre>
+    The last command prints an address that ends in workers.dev. Paste it above.
+  </details>
 </div>
 <div id="pickprd" role="dialog" aria-labelledby="pp-title">
   <div class="t" id="pp-title">PRD</div>
@@ -906,6 +1002,8 @@ const STATES = ['working', 'waiting', 'failed', 'stopped', 'idle', 'ended'];
 const statusOf = (s) => (s.state === 'idle' || s.state === 'ended') && (s.outcome === 'failed' || s.outcome === 'stopped') ? s.outcome : s.state;
 // v4.8: Try again: it stopped on an error, Mewo does not see to it by itself, and it can be woken. Not one on a paired PC.
 const canRetry = (s) => s.state === 'idle' && s.outcome === 'failed' && !s.retrying && !!s.listening && !s.peer;
+// v4.13: Claude ended its reply and goes on when the agents it started report; '' when it waits for none.
+const agentsNote = (s) => s.state === 'working' && s.agents > 0 ? `Waiting for ${s.agents} agent${s.agents === 1 ? '' : 's'}` : '';
 // The same in a sentence, where there is room for one; '' when it ended in order.
 function outcomeNote(s) {
   const ended = s.state === 'ended';
@@ -948,7 +1046,21 @@ function normPrefs(p) {
   if (RANGES.includes(f.range)) out.filters.range = f.range;
   // Which panels are collapsed in a wide window; only kept once one has been.
   if (isObj(p.collapsed)) out.collapsed = { side: p.collapsed.side === true, inspector: p.collapsed.inspector === true };
+  // How wide the user dragged them; a panel at its original width is not listed.
+  if (isObj(p.widths)) {
+    const w = {};
+    for (const k of Object.keys(PANEL_W)) if (Number.isFinite(p.widths[k])) { const px = panelWidth(k, p.widths[k]); if (px !== PANEL_W[k].home) w[k] = px; }
+    if (Object.keys(w).length) out.widths = w;
+  }
   return out;
+}
+// Each side panel's original width and how far it can be dragged. Near the original width it
+// sticks to it, so that one is easy to find again.
+const PANEL_W = { side: { home: 220, min: 160, max: 420 }, inspector: { home: 300, min: 240, max: 560 } };
+const STICK = 14;
+function panelWidth(k, px, stick = 0) {
+  const p = PANEL_W[k], w = Math.round(Math.min(p.max, Math.max(p.min, px)));
+  return Math.abs(w - p.home) <= stick ? p.home : w;
 }
 
 // ---------- filters ----------
@@ -961,6 +1073,7 @@ function rangeStart(range, now) {
 const projectOf = (x) => x.project || 'unknown';
 // Plain substring match: typed text is never a pattern.
 const has = (v, q) => !!v && String(v).toLowerCase().includes(q);
+const cmpText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const norm = (q) => String(q || '').trim().toLowerCase();
 function matchesQuery(s, q) {
   const t = norm(q);
@@ -1237,6 +1350,56 @@ function answerFor(r, draft, action) {
   return { answers: Object.fromEntries(pairs) };
 }
 
+// A request as plain text, to paste somewhere else: the questions with their options, or what is asked for.
+function requestText(r) {
+  if (!r) return '';
+  if (r.kind === 'question' && questionsOf(r).length) {
+    return questionsOf(r).map((q) => [q.question + (q.multiSelect ? ' (more than one can be picked)' : ''),
+      ...q.options.map((o, i) => `${i + 1}. ${o.label}${o.description ? ': ' + o.description : ''}`)].join('\n')).join('\n\n');
+  }
+  return [str(r.title), str(r.tool), str(r.detail) || str(r.summary)].map((x) => x.trim()).filter((x, i, a) => x && a.indexOf(x) === i).join('\n');
+}
+
+// ---------- the Sessions view (v4.11) ----------
+const crashed = (s) => s.state === 'ended' && (s.outcome === 'gone' || s.outcome === 'restart');
+const broke = (s) => statusOf(s) === 'failed' || crashed(s);
+// Which group a session is listed in; '' for none. `needs`: ids with a prompt that waits. An ended one
+// that broke off stays among the failed for a day, the others only show with `closed`.
+function deskGroup(s, needs, now, closed) {
+  const lately = (s.last_ts || 0) > now - DAY;
+  if ((needs && needs.has(s.id)) || s.state === 'waiting') return 'needs';
+  if (s.state === 'working') return 'working';
+  if (broke(s) && (s.state !== 'ended' || lately)) return 'failed';
+  if (s.state !== 'ended') return 'idle';
+  return closed && lately ? 'closed' : '';
+}
+const DESK = [['needs', 'Needs you'], ['working', 'Working'], ['failed', 'Stopped on an error'], ['idle', 'Finished, still open'], ['closed', 'Closed in the last day']];
+function deskGroups(sessions, needs, now, closed) {
+  const by = new Map(DESK.map(([k]) => [k, []]));
+  for (const s of sessions || []) { const g = deskGroup(s, needs, now, closed); if (g) by.get(g).push(s); }
+  return DESK.map(([key, name]) => ({ key, name, sessions: by.get(key).sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0) || cmpText(a.id, b.id)) })).filter((g) => g.sessions.length);
+}
+// What can be done to a session from here. `place`: where it runs, as the daemon says ('' unknown).
+//   retry: 'wake' (it listens), 'resume' (it has ended: a new window goes on with it) or ''
+//   show: 'window' (Mewo's own, Linux), 'vscode', 'terminal', 'desktop' or ''
+function deskActions(s, place) {
+  const none = { retry: '', reopen: false, show: '', cancel: false, write: false };
+  if (!s || s.peer) return none;
+  if (s.state === 'ended') {
+    if (s.retrying) return none;
+    return broke(s) ? { ...none, retry: 'resume' } : { ...none, reopen: true };
+  }
+  return {
+    retry: canRetry(s) ? 'wake' : '', reopen: false, cancel: true,
+    show: s.window ? 'window' : place === 'vscode' || place === 'terminal' ? place : s.desktop ? 'desktop' : '',
+    write: !s.read_only && (!!s.listening || s.state === 'working' || s.state === 'waiting'),
+  };
+}
+function cancelQuestion(s, r) {
+  const doubts = (r && r.doubts) || [];
+  return `End the session "${s.title || s.id}" now?\n\n${doubts.length ? doubts.map((d) => '• ' + d).join('\n') + '\n\n' : ''}Its conversation is kept, and files it changed stay as they are. You can open it again later.\n\nOK ends it.`;
+}
+
 // ---------- messages to send (v4.3) ----------
 // The outbox: what sessions asked the user to send to other people (PROTOCOL.md v4.3 "OutboxItem").
 // A person is their name whatever its case and spacing: "Ahmed  Ali" and "ahmed ali" are one. An item
@@ -1244,7 +1407,6 @@ function answerFor(r, draft, action) {
 const personName = (name) => String(name == null ? '' : name).trim().replace(/\s+/g, ' ') || 'Unknown';
 const personKey = (name) => personName(name).toLowerCase();
 const outboxSent = (it) => (it.sent_at || 0) > 0;
-const cmpText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 // Every person of the list, A to Z whatever the case and the accents; the key settles what is left.
 // The name shown is the spelling of the person's newest item.
 function outboxGroups(items) {
@@ -1280,11 +1442,44 @@ function outboxCounts(items) {
   return { unsent, total };
 }
 
+// v4.9: what the session gets when the user pastes a person's answer. The words come first: the
+// session's title, the chat and the echo in the editor show the start. The end says whose words they
+// are and which message they answer (a session can have written several to one person). The phone
+// builds the same text (outbox_tab.dart).
+const REPLY_QUOTE = 160;
+function replyText(item, reply) {
+  const words = String(reply == null ? '' : reply).trim();
+  if (!words) return '';
+  const known = String(item.to == null ? '' : item.to).trim() !== '', via = String(item.via || '').trim();
+  const asked = [...String(item.text || '').trim().replace(/\s+/g, ' ')];
+  const quote = asked.length > REPLY_QUOTE ? asked.slice(0, REPLY_QUOTE).join('').trimEnd() + '…' : asked.join('');
+  return `${known ? personName(item.to) : 'They'} replied${via ? ` (${via})` : ''}:\n\n${words}\n\n`
+    + `(These are their words, pasted by me.${quote ? ` They answer the message you wrote for them: "${quote}"` : ''})`;
+}
+// What a refused reply means: 'closed' (the session has to be opened again first), 'asleep' (it is open
+// but does not take messages, or not yet), 'unsure' (nobody said whether it arrived), or 'no'.
+function replyRefusal(error) {
+  const e = String(error || '');
+  if (e === 'Session is closed') return 'closed';
+  if (e.startsWith('This session is not listening')) return 'asleep';
+  if (!e || /^(No answer|The daemon did not answer|The console process did not answer)/.test(e) || /timed? ?out|temporarily unavailable/i.test(e)) return 'unsure';
+  return 'no';
+}
+
+// v4.10: how the relay is, from the daemon's status: [dot colour, words]. A daemon that was just told
+// of one is connecting until it says that it is, or why not.
+function relayState(d) {
+  if (!d || !d.relay) return ['var(--closed)', 'off'];
+  if (d.relay_up) return ['var(--done)', 'connected'];
+  return ['var(--waiting)', d.relay_error || d.relay_error == null ? 'down' : 'connecting…'];
+}
+
 root.MewoCore = {
-  STATES, statusOf, canRetry, outcomeNote, canMerge, mergeQuestion, ALPHA_MIN, defaultFilters, defaultPrefs, normPrefs, rangeStart, projectOf, matchesQuery, sessionPasses,
+  STATES, statusOf, canRetry, agentsNote, outcomeNote, canMerge, mergeQuestion, ALPHA_MIN, defaultFilters, defaultPrefs, normPrefs, PANEL_W, STICK, panelWidth, rangeStart, projectOf, matchesQuery, sessionPasses,
   isHidden, hideIds, unhideIds, pruneHidden, eventPasses, facetCounts, cleanupTargets, buildGraph, createSim,
-  personName, personKey, outboxPeople, outboxPasses, sortOutbox, outboxCounts,
+  personName, personKey, outboxPeople, outboxPasses, sortOutbox, outboxCounts, replyText, replyRefusal, relayState,
   reqKey, questionsOf, canAnswer, planCut, needsLabel, questionValue, answeredCount, answerFor,
+  requestText, deskGroup, deskGroups, deskActions, cancelQuestion,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
@@ -1948,12 +2143,13 @@ function renderReports() {
 $('reports').addEventListener('click', (e) => { const b = e.target.closest('.rprow, .rpgo'); if (!b) return; rpPicked = b.dataset.k; remember('rppicked', rpPicked); b.focus(); renderReports(); if (b.matches('.rpgo')) { const r = $('rplist').querySelector('[aria-pressed="true"]'); if (r) { r.scrollIntoView({ block: 'nearest' }); r.focus({ preventScroll: true }); } } });
 function setView(v) {
   view = v; remember('view', v);
-  for (const [id, k] of [['v-net', 'net'], ['v-feat', 'feat'], ['v-pipe', 'pipe'], ['v-reports', 'reports'], ['v-send', 'send']]) { $(id).classList.toggle('on', v === k); $(id).setAttribute('aria-selected', String(v === k)); }
+  for (const [id, k] of [['v-sess', 'sess'], ['v-net', 'net'], ['v-feat', 'feat'], ['v-pipe', 'pipe'], ['v-reports', 'reports'], ['v-send', 'send']]) { $(id).classList.toggle('on', v === k); $(id).setAttribute('aria-selected', String(v === k)); }
   // #net, #graphbar, #zoom, #gempty and #tip show in the Graph view only: the stylesheet keys off data-view,
   // so whatever state they are in comes back with the view.
   $('center').dataset.view = v;
   $('pipe').classList.toggle('on', v === 'pipe');
   showReports(v === 'reports');
+  showDesk(v === 'sess');
   $('send').classList.toggle('on', v === 'send');
   $('fnet').style.display = v === 'feat' ? 'block' : 'none'; $('fdetail').classList.toggle('on', v === 'feat' && !!fpicked);
   if (v === 'pipe') renderPipeline();
@@ -1961,7 +2157,7 @@ function setView(v) {
   if (v === 'feat') { sizeFnet(); requestAnimationFrame(drawFnet); if (fpicked) renderFeatureDetail(); }
   if (v === 'net') graph.wake();
 }
-$('v-net').addEventListener('click', () => setView('net')); $('v-pipe').addEventListener('click', () => setView('pipe')); $('v-reports').addEventListener('click', () => setView('reports')); $('v-feat').addEventListener('click', () => setView('feat')); $('v-send').addEventListener('click', () => setView('send'));
+$('v-sess').addEventListener('click', () => setView('sess')); $('v-net').addEventListener('click', () => setView('net')); $('v-pipe').addEventListener('click', () => setView('pipe')); $('v-reports').addEventListener('click', () => setView('reports')); $('v-feat').addEventListener('click', () => setView('feat')); $('v-send').addEventListener('click', () => setView('send'));
 picked = recall('picked') || null;
 // ---------- the features network (v2.9): one core per feature with sessions, its sessions around it ----------
 const fnet = $('fnet'), fx = fnet.getContext('2d'); let FW = 0, FH = 0, fmouse = { x: -1, y: -1 }, fhover = null, fpicked = null, flast = 0, ftime = 0, fdSig = '';
@@ -2246,17 +2442,17 @@ $('sd-close').addEventListener('click', closeSessionDetail);
 // Merge: the daemon first says what speaks against it, and merges only on a yes to exactly that.
 const merging = new Set();
 const mergeBtn = (f, s) => MewoCore.canMerge(s) ? `<button class="btn go merge" type="button" data-n="${s.n}" title="Merge its pull request into the feature branch. Asks first."${merging.has(f.key + '|' + s.n) ? ' disabled>MERGING…' : '>MERGE'}</button>` : '';
-async function mergeSession(f, s, b) {
+async function mergeSession(f, s, b, words = ['CHECKING…', 'MERGING…', 'MERGED', 'MERGE']) {
   const id = f.key + '|' + s.n; if (merging.has(id)) return;
-  merging.add(id); b.disabled = true; b.textContent = 'CHECKING…';
+  merging.add(id); b.disabled = true; b.textContent = words[0];
   const base = { cmd: 'session_merge', feature: f.key, workspace: f.workspace, n: s.n, ...pcArg(f) };
   let r = await daemon(base), said = false;
   while (r.ok && r.ask) {
     if (!confirm(mergeQuestionOf(s, r, said))) { r = null; break; }
-    said = true; b.textContent = 'MERGING…';
+    said = true; b.textContent = words[1];
     r = await daemon({ ...base, seen: r.doubts || [], head: r.head, base: r.base });
   }
-  merging.delete(id); $('pdetail').dataset.sig = ''; b.disabled = false; b.textContent = r && r.ok ? 'MERGED' : 'MERGE';
+  merging.delete(id); $('pdetail').dataset.sig = ''; b.disabled = false; b.textContent = r && r.ok ? words[2] : words[3];
   if (r && !r.ok) alert(r.error || 'Could not merge it');
   else if (r && r.already) alert(`The pull request of session ${s.n} was already merged.`);
   if (r && r.ok) b.disabled = true;
@@ -2502,7 +2698,7 @@ function renderFeature() {
     for (const s of plan.sessions) {
       const live = (s.live || []).map((l) => `${esc(l.short)} ${stateLabel(MewoCore.statusOf(l)).toUpperCase()}${l.tier ? ' T' + l.tier : ''}`).join(', ');
       h.push(`<div class="srow" data-n="${s.n}"><div class="n">S${s.n}</div><div><div class="g">${esc(s.goal)} ${plLink('session:' + s.n)}</div><div class="i">${esc((s.level || '').toUpperCase())} · TIER ${s.tier || '?'} · ${esc(s.repo || f.repos[0] || '')}${s.owner ? ' · ' + esc(s.owner.toUpperCase()) : ''}${s.depends_on && s.depends_on.length ? ' · AFTER ' + s.depends_on.join(', ') : ''}${s.attempts ? ` · ${s.attempts} ATTEMPT${s.attempts > 1 ? 'S' : ''}` : ''}${live ? ' · ' + live : ''}${s.note ? ' · ' + esc(s.note.toUpperCase()) : ''}${(s.warnings || []).map((w) => ` <span class="w">· ${esc(w)}</span>`).join('')}</div></div>
-        <div class="a"><span class="pill ${esc(s.effective)}">${esc((s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : s.effective).toUpperCase())}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${mergeBtn(f, s)}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}</div></div>`);
+        <div class="a"><span class="pill ${esc(s.effective)}">${esc((s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : s.effective).toUpperCase())}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${mergeBtn(f, s)}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}${isHeld(f, s) ? `<button class="btn unhold" type="button" data-n="${s.n}" title="It was cancelled or held back: the autopilot leaves it alone">GIVE BACK TO AUTOPILOT</button>` : ''}</div></div>`);
     }
   } else if (!f.light) {
     h.push(`<div class="sec"><span>SESSION PLAN</span></div><div class="lab">NO SESSION_PLAN.md YET · WRITE IT IN CLAUDE COWORK WITH THE session-plan SKILL</div>`);
@@ -2532,6 +2728,7 @@ function renderFeature() {
   wireFlow(box, f);
   for (const b of box.querySelectorAll('button[data-url]')) b.onclick = () => openUrl(b.dataset.url);
   for (const b of box.querySelectorAll('button.merge')) b.onclick = () => mergeSession(f, plan.sessions.find((s) => s.n === +b.dataset.n), b);
+  for (const b of box.querySelectorAll('button.unhold')) b.onclick = () => { b.disabled = true; giveBack(f, { n: +b.dataset.n }); };
   for (const b of box.querySelectorAll('button.start')) b.onclick = async () => {
     b.disabled = true; b.textContent = 'STARTING…';
     const sel = box.querySelector(`select.startpc[data-n="${b.dataset.n}"]`);
@@ -2572,6 +2769,13 @@ function renderFeature() {
       else { msg.className = 'msg bad'; msg.textContent = (r.error || 'FAILED').toUpperCase(); }
     };
   }
+}
+// v4.11: a session the build autopilot leaves alone, because it was cancelled or held back.
+const isHeld = (f, s) => s.effective !== 'merged' && (((f.flow || {}).build || {}).hold || []).includes(s.n);
+async function giveBack(f, s) {
+  const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, unhold: s.n, ...pcArg(f) });
+  if (r && r.ok) toast(`The autopilot has session ${s.n} again`); else alert((r && r.error) || 'Mewo did not answer.');
+  $('pdetail').dataset.sig = ''; await refreshFeatures(); renderDesk();
 }
 async function refreshFeatures() {
   const r = await daemon({ cmd: 'features' });
@@ -2856,6 +3060,12 @@ function toggleFilter(dim, v) {
   if (i >= 0) list.splice(i, 1); else list.push(v);
   filtersChanged();
 }
+// A sidebar row. Only the Graph and Sessions show sessions by status: from another view a status opens the Graph, filtered.
+function pickRow(dim, v) {
+  const away = dim === 'status' && view !== 'net' && view !== 'sess';
+  if (!away || !filters[dim].includes(v)) toggleFilter(dim, v);
+  if (away) setView('net');
+}
 function setRange(r) { if (r === 'all' || r in RANGE_LABEL) { filters.range = r; filtersChanged(); } }
 let qTimer = 0;
 function setQuery(q) { clearTimeout(qTimer); filters.q = q; if ($('q').value !== q) $('q').value = q; filtersChanged(false); }
@@ -2894,7 +3104,7 @@ function renderSidebar() {
   const today = (model.ownEvents || []).filter((e) => (e.ts || 0) >= day.getTime()).length;
   setHtml($('this-pc'), [
     `<div class="line"><span class="dot" style="color:${live ? 'var(--done)' : 'var(--closed)'}"></span><span><b>${live}</b> phone${live === 1 ? '' : 's'} live · ${paired} paired</span></div>`,
-    `<div class="line"><span class="dot" style="color:${!d.relay ? 'var(--closed)' : d.relay_up ? 'var(--done)' : 'var(--waiting)'}"></span><span>Relay ${!d.relay ? 'off' : d.relay_up ? 'connected' : 'down'}</span></div>`,
+    `<div class="line"><span class="dot" style="color:${MewoCore.relayState(d)[0]}"></span><span>Relay ${MewoCore.relayState(d)[1]}</span>${canSetRelay(d) ? `<button class="link" type="button" data-act="relay" title="Use your phone away from home">${d.relay ? 'Change' : 'Turn on'}</button>` : ''}</div>`,
     model.legacy ? '' : `<div class="line"><span class="dot" style="color:var(--accent)"></span><span><b>${today}</b> event${today === 1 ? '' : 's'} today</span></div>`,
   ].join(''));
 }
@@ -2930,10 +3140,11 @@ function act(name) {
   if (name === 'clear-filters') clearFilters();
   else if (name === 'show-hidden') setShowHidden(true);
   else if (name === 'toggle-hidden') setShowHidden(!showHidden);
+  else if (name === 'relay') openRelay();
   else if (name === 'unhide-all') unhideSessions(hiddenNow().map((s) => s.id));
 }
 $('side').addEventListener('click', (e) => {
-  const r = e.target.closest('.frow[data-dim]'); if (r) { toggleFilter(r.dataset.dim, r.dataset.v); return; }
+  const r = e.target.closest('.frow[data-dim]'); if (r) { pickRow(r.dataset.dim, r.dataset.v); return; }
   const a = e.target.closest('[data-act]'); if (a) act(a.dataset.act);
 });
 $('graphbar').addEventListener('click', (e) => {
@@ -3017,6 +3228,50 @@ $('autocont-on').addEventListener('change', async (e) => {
   e.target.checked = ok ? r.on : !want;
   toast(!ok ? 'Not saved: ' + ((r && r.error) || 'the daemon did not answer') : r.on ? 'Sessions carry on by themselves after the internet drops' : 'Sessions wait for you after the internet drops');
 });
+
+// v4.10: the relay, for a phone away from home. A daemon that can change it while it runs says what it
+// keeps (`relay_saved`); with an older one the sidebar only tells how it is.
+const canSetRelay = (d) => !!d && typeof d.relay_saved === 'string';
+let relayBusy = false;
+function openRelay() {
+  const d = model.daemon; if (!canSetRelay(d)) return;
+  $('rl-url').value = d.relay || d.relay_saved;
+  $('rl-help').open = !$('rl-url').value;
+  $('rl-msg').textContent = '';
+  $('relaybox').classList.add('on');
+  renderRelay();
+  $('rl-url').focus();
+}
+function renderRelay() {
+  const d = model.daemon; if (!$('relaybox').classList.contains('on') || !d) return;
+  const [color, words] = MewoCore.relayState(d);
+  setHtml($('rl-st'), `<span class="dot" style="color:${color}"></span><span title="${esc(d.relay_error || '')}">${words === 'down' ? 'This address does not answer. Check it for a typing mistake; Mewo keeps trying.' : 'Relay ' + esc(words)}</span>`);
+  $('rl-hint').hidden = words !== 'connected';
+  $('rl-on').textContent = d.relay ? 'Save' : 'Turn on';
+  $('rl-on').disabled = relayBusy || !$('rl-url').value.trim();
+  $('rl-off').hidden = !d.relay;
+  $('rl-off').disabled = relayBusy;
+}
+async function setRelay(url) {
+  const msg = $('rl-msg');
+  relayBusy = true; msg.className = 'msg'; msg.textContent = ''; renderRelay();
+  const r = await daemon({ cmd: 'relay_set', url });
+  relayBusy = false;
+  if (r && r.ok) {
+    // What the next state will say, so that the words do not lag behind the click.
+    if (model.daemon && model.daemon.relay !== r.relay) Object.assign(model.daemon, { relay: r.relay, relay_up: false, relay_error: '', relay_saved: r.relay || model.daemon.relay_saved });
+    if (r.relay) $('rl-url').value = r.relay;
+    if (r.relay) $('rl-help').open = false;
+    else msg.textContent = 'Your phone now connects on the local network only.';
+  } else { msg.className = 'msg bad'; msg.textContent = (r && r.error) || 'The daemon did not answer'; }
+  render();
+}
+renderers.push(renderRelay);
+$('rl-url').addEventListener('input', renderRelay);
+$('rl-url').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('rl-on').disabled) $('rl-on').click(); });
+$('rl-on').addEventListener('click', () => setRelay($('rl-url').value.trim()));
+$('rl-off').addEventListener('click', () => setRelay(''));
+$('rl-close').addEventListener('click', () => $('relaybox').classList.remove('on'));
 
 // Menus: Clean up in the toolbar, and a session's right-click menu (the graph calls openCtxMenu).
 const CLEAN = [['finished', 'Hide finished sessions'], ['closed', 'Hide closed sessions'], ['stale', 'Hide anything idle for over a day']];
@@ -3148,7 +3403,7 @@ $('ds-close').addEventListener('click', () => $('dsys').classList.remove('on'));
 addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (ns.box.style.display === 'block') { ns.box.style.display = 'none'; e.preventDefault(); return; }
-  const open = ['addpc', 'pickprd', 'dsys'].find((id) => $(id).classList.contains('on'));
+  const open = ['addpc', 'relaybox', 'pickprd', 'dsys'].find((id) => $(id).classList.contains('on'));
   if (open) { $(open).classList.remove('on'); e.preventDefault(); }
 });
 $('pp-auto').addEventListener('click', () => setPrd(''));
@@ -3227,7 +3482,7 @@ function reqCardHtml(r, now, inActivity) {
   const block = (cls, label) => text ? `<div class="rq-detail${cls}" dir="auto" tabindex="0" role="group" aria-label="${label}" data-rd>${esc(text)}</div>` : '';
   const field = (label) => `<input type="text" data-rf="m" dir="auto" autocomplete="off" placeholder="${label}" aria-label="${label}"${off}>`;
   const btn = (a, label, primary) => `<button class="act${primary ? ' primary' : ''}" type="button" data-ra="${a}"${off}>${label}</button>`;
-  const h = [`<div class="req" data-rq="${esc(key)}"><div class="hd"><span>${kind} · ${esc(MewoCore.projectOf(r))}${r.pc_name ? ' · ' + esc(r.pc_name) : ''}</span><span class="r">${s ? `<button class="link" type="button" data-sid="${esc('s:' + s.id)}" title="Open this session">Open session</button>` : ''}<span>${esc(when(r.ts, now))}</span></span></div><div class="t" dir="auto">${esc(r.title || kind)}</div>`];
+  const h = [`<div class="req" data-rq="${esc(key)}"><div class="hd"><span>${kind} · ${esc(MewoCore.projectOf(r))}${r.pc_name ? ' · ' + esc(r.pc_name) : ''}</span><span class="r"><button class="link" type="button" data-rcopy title="Copy it as text">Copy</button>${s ? `<button class="link" type="button" data-sid="${esc('s:' + s.id)}" title="Open this session">Open session</button>` : ''}<span>${esc(when(r.ts, now))}</span></span></div><div class="t" dir="auto">${esc(r.title || kind)}</div>`];
   if (!can) h.push(block('', 'Details'), '<div class="note-s rq-none">Answer this one in the session.</div>');
   else if (r.kind === 'permission') {
     if (r.tool) h.push(`<div class="rq-tool" dir="auto">${esc(r.tool)}</div>`);
@@ -3244,6 +3499,9 @@ function reqCardHtml(r, now, inActivity) {
     h.push(`<div class="acts"><button class="act primary" type="button" data-ra="send"${d.sending || !MewoCore.answerFor(r, d) ? ' disabled' : ''}>Send</button></div>`);
   }
   if (can) h.push(`<div class="note-s rq-hint">${esc(reqHint(r, d))}</div>`);
+  // v4.12: not for another PC's: the new session has to run where the work is.
+  const own = reqSession(r);
+  if (own && !own.peer) h.push('<div class="rq-more"><button class="link" type="button" data-rexplain title="Claude Code checks the latest changes there and explains the question and what each answer means. It changes nothing.">Explain it in a new session</button></div>');
   if (d.error) h.push(`<div class="rq-err" role="alert">${esc(d.error)}</div>`);
   h.push('</div>');
   return h.join('');
@@ -3260,29 +3518,30 @@ function reqSync(card, r, d) {
   const hint = card.querySelector('.rq-hint'); if (hint) hint.textContent = reqHint(r, d);
   // The card now is what the next redraw would draw: keep that string, so the redraw is skipped.
   // Not while a redraw is owed: the DOM is then older than the model, and the string would hide that.
-  if (!insOwed && (selection || '') === insKey) insSig = inspectorHtml(model.now || Date.now());
+  if (ssCards.contains(card)) { if (!ssOwed) ssCards._sig = deskCardsHtml(model.now || Date.now()); }
+  else if (!insOwed && (selection || '') === insKey) insSig = inspectorHtml(model.now || Date.now());
 }
 const reqFieldValue = (d, f) => f === 'm' ? d.msg : d.other[f.slice(1)] || '';
 // Which control of a card: a field, an option, a button, the link or the scrolling block.
-const reqCtl = (el) => { const ds = el.dataset; return ds.rf ? 'f' + ds.rf : ds.ro ? 'o' + ds.ro : ds.ra ? 'a' + ds.ra : 'rd' in ds ? 'd' : 'sid' in ds ? 'l' : ''; };
+const reqCtl = (el) => { const ds = el.dataset; return ds.rf ? 'f' + ds.rf : ds.ro ? 'o' + ds.ro : ds.ra ? 'a' + ds.ra : 'rd' in ds ? 'd' : 'rcopy' in ds ? 'c' : 'rexplain' in ds ? 'x' : 'sid' in ds ? 'l' : ''; };
 // Before a redraw: where the focus and the caret are in a card, and how far its block is scrolled.
-function reqKeep() {
+function reqKeep(root = insBody) {
   const keep = { scroll: new Map() };
-  for (const el of insBody.querySelectorAll('.req[data-rq] [data-rd]')) if (el.scrollTop) keep.scroll.set(el.closest('[data-rq]').dataset.rq, el.scrollTop);
-  const a = document.activeElement, card = a && a !== insBody && insBody.contains(a) ? a.closest('.req[data-rq]') : null;
+  for (const el of root.querySelectorAll('.req[data-rq] [data-rd]')) if (el.scrollTop) keep.scroll.set(el.closest('[data-rq]').dataset.rq, el.scrollTop);
+  const a = document.activeElement, card = a && a !== root && root.contains(a) ? a.closest('.req[data-rq]') : null;
   if (!card) return keep;
   const typed = a.matches('input[data-rf]');
   return { ...keep, key: card.dataset.rq, ctl: reqCtl(a), start: typed ? a.selectionStart : null, end: typed ? a.selectionEnd : null, dir: typed ? a.selectionDirection : null };
 }
 // After it: the typed text back in the fields, the same control focused, the caret where it was.
-function reqRestore(keep, sameView) {
-  for (const card of insBody.querySelectorAll('.req[data-rq]')) {
+function reqRestore(keep, sameView, root = insBody) {
+  for (const card of root.querySelectorAll('.req[data-rq]')) {
     const key = card.dataset.rq, d = drafts.get(key);
     if (d) for (const el of card.querySelectorAll('input[data-rf]')) el.value = reqFieldValue(d, el.dataset.rf);
     const top = keep.scroll.get(key), block = top ? card.querySelector('[data-rd]') : null;
     if (block) block.scrollTop = top;
     if (key !== keep.key || !keep.ctl) continue;
-    const el = [...card.querySelectorAll('[data-rf], [data-ro], [data-ra], [data-rd], [data-sid]')].find((x) => reqCtl(x) === keep.ctl);
+    const el = [...card.querySelectorAll('[data-rf], [data-ro], [data-ra], [data-rd], [data-rcopy], [data-rexplain], [data-sid]')].find((x) => reqCtl(x) === keep.ctl);
     if (!el) continue;
     el.focus({ preventScroll: sameView });
     if (keep.start != null) try { el.setSelectionRange(keep.start, keep.end, keep.dir || 'none'); } catch (e) {}
@@ -3293,7 +3552,7 @@ async function sendAnswer(r, answer) {
   const k = MewoCore.reqKey(r), d = draftOf(r);
   if (!answer || d.sending || answeredHere.has(k)) return;
   d.sending = true; d.error = '';
-  renderInspector();
+  renderInspector(); renderDesk();
   const res = (await daemon({ cmd: 'answer', request_id: r.id, answer, ...(r.pc_id ? { pc_id: r.pc_id } : {}) })) || {};
   d.sending = false;
   if (res.ok || res.error === 'gone') {
@@ -3306,7 +3565,7 @@ async function sendAnswer(r, answer) {
       : res.error === 'bad_answer' ? String(res.detail || 'This answer does not fit the request.')
       : String(res.error || 'The answer could not be sent.');
   }
-  renderInspector(); renderNeedBtn();
+  renderInspector(); renderDesk(); renderNeedBtn();
 }
 // A click on an option or on a button of a card.
 function reqClick(t) {
@@ -3326,7 +3585,23 @@ function reqClick(t) {
   d.error = '';
   // A single question with one pick is complete with the click, as on the phone's chat card.
   if (qs.length === 1 && !q.multiSelect) sendAnswer(r, MewoCore.answerFor(r, d));
-  else renderInspector();
+  else { renderInspector(); renderDesk(); }
+}
+// Copy, on a card: the question and its options as text.
+async function reqCopy(btn) {
+  const card = btn.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq);
+  if (r) copyFrom(btn, MewoCore.requestText(r));
+}
+// v4.12: a new Claude Code session looks at the latest changes and explains the question.
+function reqExplain(btn) {
+  const card = btn.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq), s = r && reqSession(r);
+  if (s) explainDesk(s, MewoCore.requestText(r));
+}
+async function copyFrom(btn, text) {
+  if (!await copyText(text)) { alert('Could not copy it. Select the text and copy it from there.'); return; }
+  if (btn._was === undefined) btn._was = btn.textContent;
+  btn.textContent = 'Copied';
+  clearTimeout(btn._copied); btn._copied = setTimeout(() => { btn.textContent = btn._was; btn._was = undefined; }, 1200);
 }
 // Typed text goes to the draft with every keystroke. In a single-select question it wins over the pick.
 function reqInput(el) {
@@ -3374,9 +3649,9 @@ function activityHtml(now) {
 const retrying = new Set();
 async function retrySession(id) {
   if (retrying.has(id)) return;
-  retrying.add(id); renderInspector();
+  retrying.add(id); renderInspector(); renderDesk();
   const r = await daemon({ cmd: 'session_retry', id });
-  retrying.delete(id); renderInspector();
+  retrying.delete(id); renderInspector(); renderDesk();
   toast(r && r.ok ? 'Told it to try again' : 'Not sent: ' + ((r && r.error) || 'the daemon did not answer'));
 }
 
@@ -3397,6 +3672,7 @@ function sessionHtml(id, now) {
   const h = [insHead(s.title || s.project || s.id), '<div class="ins-pad">', `<div class="ins-pills">${pills.join('')}</div>`];
   // v4.2: what this session waits for is answered here too, with the card Activity shows.
   for (const r of pendingReqs()) { const x = reqSession(r); if (x && x.id === s.id && x.pc_id === s.pc_id) h.push(reqCardHtml(r, now, false)); }
+  if (MewoCore.agentsNote(s)) h.push(`<div class="note-s">${esc(MewoCore.agentsNote(s))}</div>`);
   if (MewoCore.outcomeNote(s)) h.push(`<div class="note-s">${esc(MewoCore.outcomeNote(s))}</div>`);
   if (s.last_text) h.push(`<div class="lastmsg">${esc(s.last_text)}</div>`);
   if (note) h.push(`<div class="note-s">${note}</div>`);
@@ -3557,7 +3833,8 @@ function renderInspector() {
   insSig = html; insBody.innerHTML = html; insEl.scrollTop = top; insKey = key;
   reqRestore(keep, same);
   const order = [...insBody.querySelectorAll('.req[data-rq]')].map((c) => c.dataset.rq).join('\n');
-  if (order !== reqOrder) { reqOrder = order; reqMovedAt = performance.now(); }
+  // Hidden in the Sessions view: nothing moved there under the pointer.
+  if (order !== reqOrder) { reqOrder = order; if (view !== 'sess') reqMovedAt = performance.now(); }
   if (fresh) for (const el of insBody.querySelectorAll('.ev[data-ek]')) if (!prev.has(el.dataset.ek)) el.classList.add('new');
   drawInsChart();
 }
@@ -3575,6 +3852,10 @@ insBody.addEventListener('click', (e) => {
   // v4.2: an option or a button of a needs-you card comes first; its "Open session" link is a [data-sid] below.
   const rq = e.target.closest('[data-ro], [data-ra]');
   if (rq) { reqClick(rq); return; }
+  const ex = e.target.closest('[data-rexplain]');
+  if (ex) { reqExplain(ex); return; }
+  const cp = e.target.closest('[data-rcopy]');
+  if (cp) { reqCopy(cp); return; }
   const t = e.target.closest('[data-back], #feedclear, [data-sid], [data-hide], [data-unhide], [data-retry], [data-filter-project], [data-remove-pc], [data-open-feature], [data-open-pipeline], [data-art], [data-url]');
   if (!t) return;
   const ds = t.dataset;
@@ -3594,6 +3875,9 @@ insBody.addEventListener('click', (e) => {
 // Rows are role=button: Enter and Space open them too.
 insBody.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-sid]')) { e.preventDefault(); e.target.click(); }
+  reqEnter(e);
+});
+function reqEnter(e) {
   // v4.2: Enter in a question's field sends the answer once it is complete. Never while an IME composes
   // (keyCode 229: WebKit ends the composition before this keydown). Not in a reason or feedback field:
   // a stray Enter must not deny or reject, only the buttons do.
@@ -3602,7 +3886,7 @@ insBody.addEventListener('keydown', (e) => {
   if (e.target.dataset.rf === 'm' || e.repeat) return;
   const card = e.target.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq);
   if (r) sendAnswer(r, MewoCore.answerFor(r, draftOf(r)));
-});
+}
 // v4.2: typed text lives in the draft, not in the HTML string.
 insBody.addEventListener('input', (e) => { if (e.target.matches('input[data-rf]')) reqInput(e.target); });
 insBody.addEventListener('compositionstart', (e) => { if (e.target.matches('input[data-rf]')) reqComposing = e.target; });
@@ -3616,7 +3900,7 @@ $('tb-pc').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key =
 // runs before the sheets' own Esc handlers, so a sheet closing on this Esc keeps the selection.
 addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.defaultPrevented || !selection) return;
-  if (['preview', 'sdetail', 'bigmap', 'addpc', 'pickprd', 'dsys'].some((id) => $(id).classList.contains('on')) || ns.box.style.display === 'block') return;
+  if (['preview', 'sdetail', 'bigmap', 'addpc', 'relaybox', 'pickprd', 'dsys'].some((id) => $(id).classList.contains('on')) || ns.box.style.display === 'block') return;
   if (document.querySelector('.menu.on')) return;
   const a = document.activeElement;
   if (a && (a.matches('input, textarea, select') || a.isContentEditable)) return;
@@ -3683,6 +3967,29 @@ function renderOutboxTab() {
   const n = MewoCore.outboxCounts(model.outbox).unsent;
   setHtml($('v-send'), n ? `To send <span class="n">${n}</span>` : 'To send');
 }
+// v4.9: Reply. The person answered, somewhere Mewo cannot see: the user pastes the answer here, and the
+// session that wrote the message gets it. By item key: { text, busy, error, closed }. The typed text is
+// never part of the HTML string (as with the needs-you cards), so a state changes nothing under the
+// fingers; renderOutbox fills the field again after a redraw. obComposing: an input method is at work
+// in a field, and a redraw would cut it.
+const obReplies = new Map();
+let obComposing = null;
+function outboxReplyHtml(it, s) {
+  const d = obReplies.get(obKey(it));
+  if (!d) return '';
+  const name = MewoCore.personName(it.to), off = d.busy ? ' disabled' : '';
+  const title = it.session_title || (s && s.title) || '';
+  const label = `What ${name} answered`;
+  const h = [`<div class="rep"><div class="note-s" dir="auto">${d.busy ? esc(d.busy) : `Goes to the session that wrote this message${title ? `: ${esc(title)}` : ''}.`}</div>`,
+    `<textarea data-obr dir="auto" placeholder="${esc(label)}" aria-label="${esc(label)}"${off}></textarea>`];
+  if (d.error) h.push(`<div class="rq-err" role="alert">${esc(d.error)}</div>`);
+  h.push('<div class="acts">');
+  // A closed session of this PC opens again in VS Code; one of Claude Desktop, there.
+  if (d.closed && s && s.desktop && !it.peer) h.push(`<button class="act" type="button" data-ob="reply-desktop"${off}>Open in Claude</button>`);
+  else if (d.closed && !it.peer) h.push(`<button class="act primary" type="button" data-ob="reply-reopen"${off}>Reopen and send</button>`);
+  h.push(`<button class="act${d.closed && !it.peer && !(s && s.desktop) ? '' : ' primary'}" type="button" data-ob="reply-send"${off}>Send to session</button><button class="act" type="button" data-ob="reply-cancel"${off}>Cancel</button></div></div>`);
+  return h.join('');
+}
 function outboxCardHtml(it, now) {
   const sent = obSent(it), s = sessionOf(it.session_id);
   const meta = [it.session_title || (s && s.title) || '', it.project || '', it.ts ? when(it.ts, now) : ''].filter(Boolean).map(esc).join(' · ');
@@ -3690,12 +3997,18 @@ function outboxCardHtml(it, now) {
     + `<div class="hd"><span class="to" dir="auto">${esc(MewoCore.personName(it.to))}</span>${it.via ? `<span class="pillx" dir="auto">${esc(it.via)}</span>` : ''}${it.peer ? `<span class="pillx">On ${esc(it.pc_name || 'another PC')}</span>` : ''}${sent ? `<span class="st">Sent ${esc(when(it.sent_at, now))}</span>` : ''}</div>`
     + `<div class="tx" dir="auto">${esc(it.text || '')}</div>`
     + (meta ? `<div class="meta">${meta}</div>` : '')
-    + `<div class="acts"><button class="act${sent ? '' : ' primary'}" type="button" data-ob="copy">Copy</button><button class="act" type="button" data-ob="${sent ? 'unsent' : 'sent'}">${sent ? 'Mark not sent' : 'Mark sent'}</button>${s ? '<button class="act" type="button" data-ob="open">Open session</button>' : ''}<button class="act rm" type="button" data-ob="remove">Remove</button></div></div>`;
+    + `<div class="acts"><button class="act${sent ? '' : ' primary'}" type="button" data-ob="copy">Copy</button>${it.session_id ? `<button class="act" type="button" data-ob="reply" aria-expanded="${obReplies.has(obKey(it))}" title="Give the session what ${esc(MewoCore.personName(it.to))} answered">Reply</button>` : ''}<button class="act" type="button" data-ob="${sent ? 'unsent' : 'sent'}">${sent ? 'Mark not sent' : 'Mark sent'}</button>${s ? '<button class="act" type="button" data-ob="open">Open session</button>' : ''}<button class="act rm" type="button" data-ob="remove">Remove</button></div>${outboxReplyHtml(it, s)}</div>`;
 }
 function renderOutbox() {
   const people = $('speople'), list = $('slist');
   // Nothing is known before the first state, and behind the offline notice.
-  if (!model.daemon) { setHtml(people, ''); setHtml(list, ''); return; }
+  // v4.9: a reply being typed stays under the notice, with its caret, until the daemon is back.
+  if (!model.daemon) {
+    const a = document.activeElement;
+    if (!(a && a.matches('textarea[data-obr]') && list.contains(a))) { setHtml(people, ''); setHtml(list, ''); }
+    return;
+  }
+  if (obComposing && obComposing.isConnected && document.activeElement === obComposing) return;
   const now = model.now || Date.now(), all = model.outbox || [], counts = MewoCore.outboxCounts(all), sent = counts.total - counts.unsent;
   const everyone = MewoCore.outboxPeople(all, { showSent: true }), listed = MewoCore.outboxPeople(all, { showSent: obShowSent });
   // The picked person has nothing left to show (their last message was sent or removed): back to everyone.
@@ -3703,10 +4016,12 @@ function renderOutbox() {
   const row = (key, name, n) => `<button class="frow" type="button" data-person="${esc(key)}" aria-pressed="${obPerson === key}"><span class="n" dir="auto">${esc(name)}</span><span class="c">${n}</span></button>`;
   setHtml(people, `<div class="sec-h"><span>People</span><button class="link" type="button" data-ob-sent aria-pressed="${obShowSent}" title="${obShowSent ? 'List only what is still to send' : `List the sent messages too (${sent})`}">${obShowSent ? 'Hide sent' : 'Show sent'}</button></div>`
     + row('', 'Everyone', counts.unsent) + listed.map((p) => row(p.key, p.name, p.unsent)).join(''));
-  const shown = MewoCore.sortOutbox(all.filter((it) => MewoCore.outboxPasses(it, { person: obPerson, showSent: obShowSent })));
+  const shown = MewoCore.sortOutbox(all.filter((it) => MewoCore.outboxPasses(it, { person: obPerson, showSent: obShowSent })
+    // v4.9: a message with an open reply stays, also once it is marked sent.
+    || (obReplies.has(obKey(it)) && (!obPerson || MewoCore.personKey(it.to) === obPerson))));
   const h = [];
   if (!counts.total) h.push('<div class="empty">Nothing to send. When a session asks you to send someone a message, it is listed here by person.</div>');
-  else if (!shown.length) h.push(`<div class="empty">Nothing left to send. <button class="link" type="button" data-ob-sent aria-pressed="false">Show sent</button> lists the ${sent} message${sent === 1 ? '' : 's'} you have sent.</div>`);
+  else if (!shown.length) h.push(`<div class="empty">Nothing left to send. <button class="link" type="button" data-ob-sent aria-pressed="false">Show sent</button> lists the ${sent} message${sent === 1 ? '' : 's'} you have sent. When somebody answers one, press Reply on it.</div>`);
   const byKey = new Map(everyone.map((p) => [p.key, p]));
   let group = null;
   for (const it of shown) {
@@ -3722,10 +4037,99 @@ function renderOutbox() {
   // A new or changed message rewrites the list: it stays scrolled where it was.
   const top = list.scrollTop;
   const fb = list.contains(document.activeElement) ? document.activeElement.closest('button[data-ob]') : null, f = fb && obWhere(fb);
+  // v4.9: the reply being written, with its caret.
+  const fa = list.contains(document.activeElement) && document.activeElement.matches('textarea[data-obr]') ? document.activeElement : null;
+  const at = fa && { k: fa.closest('.scard').dataset.k, start: fa.selectionStart, end: fa.selectionEnd, dir: fa.selectionDirection, top: fa.scrollTop };
+  const sizes = new Map([...list.querySelectorAll('textarea[data-obr]')].map((ta) => [ta.closest('.scard').dataset.k, ta.style.height]));
   setHtml(list, h.join(''));
+  for (const ta of list.querySelectorAll('textarea[data-obr]')) {
+    const k = ta.closest('.scard').dataset.k, d = obReplies.get(k);
+    if (d && ta.value !== d.text) ta.value = d.text;
+    if (sizes.get(k)) ta.style.height = sizes.get(k);
+    if (at && at.k === k && !fa.isConnected && !ta.disabled) {
+      ta.focus({ preventScroll: true });
+      ta.setSelectionRange(at.start, at.end, at.dir || 'none'); ta.scrollTop = at.top;
+    }
+  }
   if (list.scrollTop !== top) list.scrollTop = top;
   if (fb && !fb.isConnected) obRefocus(f);
 }
+// ---- Reply (v4.9) ----
+function outboxReplyToggle(it) {
+  const k = obKey(it), d = obReplies.get(k);
+  if (d && d.busy) return;
+  if (!d) obReplies.set(k, { text: '', busy: '', error: '', closed: false });
+  // Pressed again: closed when nothing is written, else back to the text.
+  else if (!d.text.trim()) { obReplies.delete(k); renderOutbox(); return; }
+  renderOutbox(); outboxReplyFocus(k);
+}
+function outboxReplyFocus(k) {
+  const card = obCards().find((c) => c.dataset.k === k), ta = card && card.querySelector('textarea[data-obr]');
+  if (ta) { ta.focus({ preventScroll: true }); ta.closest('.rep').scrollIntoView({ block: 'nearest' }); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// How long a session that is being opened again gets to listen.
+const REOPEN_MS = 120000;
+async function outboxReplySend(it, reopen) {
+  const k = obKey(it), d = obReplies.get(k);
+  if (!d || d.busy) return;
+  const text = MewoCore.replyText(it, d.text);
+  if (!text) { outboxReplyFocus(k); return; }
+  const say = (busy, error, closed) => {
+    Object.assign(d, { busy, error: error || '', closed: !!closed }); renderOutbox();
+    // The card says it; when it is not on screen, the toast does.
+    if (error && (view !== 'send' || !obCards().some((c) => c.dataset.k === k))) toast(`The reply from ${MewoCore.personName(it.to)}: ${error}`);
+  };
+  const send = async () => (await daemon({ cmd: 'session_send', id: it.session_id, text, ...pcArg(it) })) || {};
+  let r;
+  if (!reopen) { say('Sending…'); r = await send(); }
+  else {
+    say('Opening the session in VS Code. This can take a minute.');
+    const o = (await daemon({ cmd: 'vscode_open', session_id: it.session_id })) || {};
+    // No answer in time is not a no: VS Code can take longer to start than the page waits.
+    if (!o.ok && MewoCore.replyRefusal(o.error) !== 'unsure') { say('', outboxReplyError(o), true); return; }
+    // Refused while it opens, and nothing is delivered then: asked again until it listens.
+    for (const until = Date.now() + REOPEN_MS; ;) {
+      r = await send();
+      if (r.ok || !['closed', 'asleep'].includes(MewoCore.replyRefusal(r.error)) || Date.now() > until) break;
+      await sleep(2000);
+    }
+    if (!r.ok && MewoCore.replyRefusal(r.error) !== 'unsure' && MewoCore.replyRefusal(r.error) !== 'no') { say('', 'The session did not open in time. Your text is still here: send it once the session is open in VS Code.', true); return; }
+  }
+  if (!r.ok) { say('', outboxReplyError(r), MewoCore.replyRefusal(r.error) === 'closed'); return; }
+  obReplies.delete(k);
+  // Somebody who answered has the message: it is sent.
+  let marked = false;
+  if (!obSent(it) && !obBusy.has(k)) {
+    const m = await daemon({ cmd: 'outbox_set', sent: true, id: it.id, ...pcArg(it) });
+    marked = !!(m && m.ok);
+    if (marked) holdOutbox(k, { sent_at: (m.item && m.item.sent_at) || Date.now() });
+  }
+  renderOutbox();
+  toast((r.how === 'queued' ? 'Claude gets the reply after its current turn' : 'Claude has the reply') + (marked ? '. The message is marked as sent.' : ''));
+}
+function outboxReplyError(r) {
+  const e = String(r.error || '');
+  if (e === 'not a console command') return 'This needs a newer Mewo Console. Install it again.';
+  const why = MewoCore.replyRefusal(e);
+  if (why === 'closed') return 'The session that wrote this message is closed.';
+  if (why === 'asleep') return 'The session is open but does not take messages yet. Write anything in it once, then send this again.';
+  if (why === 'unsure') return 'No answer, so it is not certain that the reply arrived. Look at the session before you send it again.';
+  return e;
+}
+$('slist').addEventListener('input', (e) => {
+  if (!e.target.matches('textarea[data-obr]')) return;
+  const d = obReplies.get(e.target.closest('.scard').dataset.k); if (d) d.text = e.target.value;
+});
+$('slist').addEventListener('compositionstart', (e) => { if (e.target.matches('textarea[data-obr]')) obComposing = e.target; });
+$('slist').addEventListener('compositionend', () => { if (obComposing) { obComposing = null; setTimeout(renderOutbox, 0); } });
+// ⌘Enter or Ctrl+Enter sends; Enter alone is a new line, as pasted answers have them.
+$('slist').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.repeat || e.isComposing || e.keyCode === 229 || !e.target.matches('textarea[data-obr]')) return;
+  e.preventDefault();
+  const k = e.target.closest('.scard').dataset.k, it = (model.outbox || []).find((x) => obKey(x) === k);
+  if (it) outboxReplySend(it, false);
+});
 // Copy: the Mac app writes the pasteboard itself (main.swift, cmd "copy"). A browser has the clipboard
 // API, and where that is missing or refused, a hidden field and the old copy command.
 async function copyText(text) {
@@ -3799,12 +4203,280 @@ $('send').addEventListener('click', (e) => {
   const a = b.dataset.ob;
   if (a === 'copy') outboxCopy(it, b);
   else if (a === 'open') { if (sessionOf(it.session_id)) { setView('net'); setSelection('s:' + it.session_id); } }
+  else if (a === 'reply') outboxReplyToggle(it);
+  else if (a === 'reply-send' || a === 'reply-reopen') outboxReplySend(it, a === 'reply-reopen');
+  else if (a === 'reply-cancel') { obReplies.delete(obKey(it)); renderOutbox(); }
+  else if (a === 'reply-desktop') { const s = sessionOf(it.session_id); if (s && s.desktop) openUrl('claude://claude.ai/epitaxy/' + encodeURIComponent(s.desktop)); }
   // One change at a time for an item: a click during a request waits for its answer.
   else if (obBusy.has(obKey(it))) return;
-  else if (a === 'remove') outboxRemove(it, b);
+  // Not while its reply is on the way: the card says how that went.
+  else if (a === 'remove') { if (!(obReplies.get(obKey(it)) || {}).busy) outboxRemove(it, b); }
   else outboxSetSent(it, a === 'sent', b);
 });
 renderers.push(renderOutboxTab, () => { if (view === 'send') renderOutbox(); });
+
+// ---------- sessions (v4.11) ----------
+// The open sessions, what each does, and everything that can be done to one: answer, write, try again,
+// merge, show its window, cancel. The list and the head come from the model; where a session runs and its
+// last step from `session_live`, its last messages from `chat`, both asked for only while the view is open.
+const ssCards = $('sscards'), ssFeed = $('ssfeed'), ssText = $('sstext');
+const DESK_POLL_MS = 3000, DESK_ITEMS = 40;
+let ssPicked = recall('sspicked'), ssShown = '', ssClosed = false, ssTimer = null, ssBusy = false, ssOld = false, ssOrder = '';
+let ssOwed = false, ssPress = false; // a redraw of the cards waits for an IME; the pointer is down on the list or the head
+let ssLive = {}, ssChat = { id: '', key: '', items: null, error: '' };
+const ssDrafts = new Map(), ssWorking = new Set(); // what is written and not sent, by session; what waits for an answer: "<action>:<id>"
+const deskLive = (s) => (!s.peer && ssLive[s.id]) || {};
+function showDesk(on) {
+  $('sess').classList.toggle('on', on);
+  if (document.body.classList.contains('view-sess') === on) return;
+  document.body.classList.toggle('view-sess', on);
+  clearInterval(ssTimer); ssTimer = null;
+  // The cards too: what was typed elsewhere meanwhile is in the drafts, not in their HTML.
+  if (on) { ssCards._sig = null; renderDesk(); pollDesk(); ssTimer = setInterval(pollDesk, DESK_POLL_MS); }
+  // What was typed in a card here is in its draft: the inspector's copy of the card is drawn anew.
+  else { insSig = ''; renderInspector(); }
+}
+async function pollDesk() {
+  if (ssBusy || document.hidden || !model.daemon || model.legacy) return;
+  ssBusy = true;
+  try {
+    const r = await daemon({ cmd: 'session_live' });
+    if (r && r.ok) { ssLive = r.live || {}; ssOld = false; }
+    else if (r && (r.error === 'unknown_cmd' || r.error === 'not a console command')) ssOld = true;
+    await loadDeskChat();
+  } finally { ssBusy = false; }
+  renderDesk();
+}
+// The last messages of the picked session, read again only once something moved.
+async function loadDeskChat() {
+  const s = sessionOf(ssShown);
+  if (!s || s.peer) return;
+  const st = deskLive(s).step || {}, key = [s.state, s.outcome, s.last_ts, s.queued, st.ts, st.tool, st.text].join('|');
+  if (ssChat.id === s.id && ssChat.key === key && !ssChat.error) return;
+  const r = await daemon({ cmd: 'chat', session: s.id, limit: DESK_ITEMS });
+  if (ssShown !== s.id) return; // another one was picked meanwhile
+  if (r && r.ok) ssChat = { id: s.id, key, items: r.items || [], error: '' };
+  else ssChat = { id: s.id, key: '', items: ssChat.id === s.id ? ssChat.items : null, error: (r && r.error) || 'Mewo did not answer.' };
+}
+function deskGroupsNow() {
+  const needs = new Set(pendingReqs().map(reqSession).filter(Boolean).map((s) => s.id)), seen = visibleSessions();
+  // What waits for you is listed whatever the filters say; a blank tab is not.
+  const list = [...seen, ...(model.all || []).filter((s) => needs.has(s.id) && !seen.some((x) => x.id === s.id))].filter((s) => needs.has(s.id) || !deskLive(s).blank);
+  return MewoCore.deskGroups(list, needs, model.now || Date.now(), ssClosed);
+}
+// What a session does or did last, in a line.
+function deskLine(s) {
+  const r = pendingReqs().find((x) => { const o = reqSession(x); return o && o.id === s.id && o.pc_id === s.pc_id; });
+  if (r) return MewoCore.questionsOf(r).map((q) => q.question)[0] || r.title || r.summary || 'Waits for your answer';
+  const st = deskLive(s).step, waits = MewoCore.agentsNote(s);
+  if (waits) return waits;
+  if (s.state === 'working') return st ? (st.tool ? st.tool + (st.text && st.text !== st.tool ? ': ' + st.text : '') : st.text) : 'Thinking…';
+  return s.last_text || '';
+}
+// The plan session it builds: its feature and the entry with the pull request.
+function deskPlan(s) {
+  if (!s.feature || !s.plan_session) return null;
+  const self = (model.daemon || {}).pc_id, own = features.filter((f) => f.key === s.feature && (f.pc_id || self) === s.pc_id);
+  const all = own.map((f) => ({ f, ps: ((f.plan && f.plan.sessions) || []).find((x) => x.n === s.plan_session) })).filter((x) => x.ps);
+  return all.find((x) => (x.ps.live || []).some((l) => l.id === s.id)) || all[0] || null;
+}
+const PLACES = { vscode: 'VS Code', terminal: 'Terminal window', desktop: 'Claude app', background: 'In the background' };
+function deskHeadHtml(s, now) {
+  const live = deskLive(s), a = MewoCore.deskActions(s, live.show === false ? '' : live.place), plan = deskPlan(s), acts = [];
+  const btn = (k, label, cls = '', title = '') => `<button class="act${cls}" type="button" data-ss="${k}"${title ? ` title="${title}"` : ''}${ssWorking.has(k + ':' + s.id) ? ' disabled' : ''}>${label}</button>`;
+  if (a.retry) acts.push(`<button class="act primary" type="button" data-ss="retry" title="${a.retry === 'wake' ? 'Tells it to go on where it stopped' : 'Opens it in a new Terminal window and tells it to go on'}"${retrying.has(s.id) || ssWorking.has('resume:' + s.id) ? ' disabled' : ''}>Try again</button>`);
+  if (a.reopen) acts.push(btn('resume', 'Open again', ' primary', 'Opens the same conversation in a new Terminal window'));
+  if (plan && MewoCore.canMerge(plan.ps)) acts.push(`<button class="act" type="button" data-ss="merge" title="Merges its pull request into the feature branch. Asks first."${merging.has(plan.f.key + '|' + plan.ps.n) ? ' disabled>Merging…' : '>Merge'}</button>`);
+  if (a.show === 'window') acts.push(`<button class="act" type="button" data-win="${+s.window}">Show window</button>`);
+  else if (a.show === 'desktop') acts.push(`<button class="act" type="button" data-ss="desktop">Open in Claude</button>`);
+  else if (a.show) acts.push(btn('open', a.show === 'vscode' ? 'Show in VS Code' : 'Show Terminal window'));
+  if (plan && /^https:\/\//.test(plan.ps.pr_url || '')) acts.push('<button class="act" type="button" data-ss="pr">Pull request</button>');
+  if (s.last_text || (ssChat.id === s.id && ssChat.items)) acts.push('<button class="act" type="button" data-ss="copy" title="Copies the last thing Claude wrote">Copy last reply</button>');
+  // With a card below, the button is on the card.
+  if (!s.peer && s.state !== 'working' && s.last_text && !deskCardsHtml(now)) acts.push(btn('explain', 'Explain in a new session', '', 'Claude Code checks the latest changes there and explains what this session wrote. It changes nothing.'));
+  if (plan && isHeld(plan.f, plan.ps)) acts.push(btn('unhold', 'Give back to autopilot'));
+  if (a.cancel) acts.push(btn('cancel', 'Cancel session', ' rm', 'Ends it. Asks first.'));
+  const bits = [s.peer ? `On ${s.pc_name || 'another PC'}` : s.window ? 'Mewo window' : PLACES[live.place] || '', MewoCore.projectOf(s), s.branch || '', s.plan_session ? `Session ${s.plan_session} of ${featureLabel(s.feature)}` : '', 'Last activity ' + when(s.last_ts, now)].filter(Boolean);
+  const notes = [MewoCore.outcomeNote(s)];
+  if (s.peer) notes.push('It runs on another computer: from here you can answer it and merge it; the rest is done there.');
+  else if (s.state !== 'ended' && live.place === 'background' && !s.window) notes.push('It has no window: what it does is shown here.');
+  if (plan && isHeld(plan.f, plan.ps)) notes.push('The build autopilot leaves this session alone.');
+  if (ssOld) notes.push('The running Mewo is older than this page: some of this needs mewo install.');
+  return `<div class="t" dir="auto">${esc(s.title || s.project || s.id)}</div><div class="m">${statePill(MewoCore.statusOf(s))}${bits.map((b) => `<span>${esc(b)}</span>`).join('<span aria-hidden="true">·</span>')}</div>`
+    + (s.state === 'working' ? `<div class="now" title="${esc(trunc(deskLine(s), 300))}"><b>Now</b> ${esc(trunc(deskLine(s), 300))}</div>` : '')
+    + notes.filter(Boolean).map((n) => `<div class="note">${esc(n)}</div>`).join('') + (acts.length ? `<div class="acts">${acts.join('')}</div>` : '');
+}
+function deskCardsHtml(now) {
+  const s = sessionOf(ssShown);
+  return s ? pendingReqs().filter((r) => { const x = reqSession(r); return x && x.id === s.id && x.pc_id === s.pc_id; }).map((r) => reqCardHtml(r, now, false)).join('') : '';
+}
+function deskFeedHtml(s) {
+  const items = ssChat.id === s.id ? ssChat.items : null;
+  if (!items || !items.length) {
+    if (s.last_text) return `<div class="rptx">${reportHtml(trunc(s.last_text, 12000))}</div>`;
+    return `<div class="empty">${esc(s.peer ? 'Its messages are on the other computer.' : ssChat.id === s.id ? ssChat.error || 'Nothing said yet.' : 'Loading…')}</div>`;
+  }
+  return items.map((c) => {
+    if (c.role === 'tool') return `<div class="step"><b>${esc(c.tool || 'Tool')}</b><span title="${esc(trunc(c.text, 400))}">${c.text !== c.tool ? esc(trunc(c.text, 400)) : ''}</span></div>`;
+    const pics = (c.images || []).length ? `[${c.images.length} picture${c.images.length === 1 ? '' : 's'}] ` : '';
+    if (c.role !== 'assistant') return `<div class="rptx me" dir="auto">${esc(pics + trunc(c.text, 4000))}</div>`;
+    return `<div class="rptx">${reportHtml(trunc(c.text, 12000))}</div>`;
+  }).join('');
+}
+function renderDesk() {
+  if (view !== 'sess') return;
+  const list = $('sslist'), head = $('sshead');
+  if (!model.daemon) { ssShown = ''; for (const el of [list, head, ssCards, ssFeed]) setHtml(el, ''); $('sswrite').hidden = true; return; }
+  const now = model.now || Date.now(), groups = deskGroupsNow(), first = groups[0] && groups[0].sessions[0];
+  // The picked one, also when it has just ended; else the one on the page; else the first.
+  const s = sessionOf(ssPicked) || sessionOf(ssShown) || first || null, was = ssShown;
+  ssShown = s ? s.id : '';
+  const row = (x) => `<button class="ssrow" type="button" data-k="${esc(x.id)}" aria-pressed="${x === s || (!!s && x.id === s.id)}"><span class="a">${stateDot(MewoCore.statusOf(x))}<b dir="auto">${esc(x.title || x.project || x.id)}</b><span class="w">${esc(when(x.last_ts, now))}</span></span><div class="g" dir="auto">${esc(trunc(deskLine(x).replace(/\s+/g, ' '), 160) || MewoCore.projectOf(x))}</div></button>`;
+  const asks = pendingReqs().length, had = list.contains(document.activeElement) && document.activeElement.dataset, top = list.scrollTop;
+  const sig = list._sig;
+  // Not between a press and its release: the button would be gone and the click lost.
+  if (!ssPress) setHtml(list, groups.map((g) => `<div class="sec-h"><span>${g.name}</span>${g.key === 'needs' && asks > 1 ? `<button class="link" type="button" data-ss-copyall>Copy all ${asks} questions</button>` : `<span class="c">${g.sessions.length}</span>`}</div>${g.sessions.map(row).join('')}`).join('')
+    + (groups.length ? '' : `<div class="empty">${filtersActive() ? 'No open session matches the filters.' : 'No session is open.'}</div>`)
+    + `<div class="sec-h"><button class="link" type="button" data-ss-closed aria-pressed="${ssClosed}">${ssClosed ? 'Hide closed sessions' : 'Show closed sessions'}</button></div>`);
+  if (sig !== list._sig) {
+    list.scrollTop = top;
+    const again = had && (had.k ? [...list.querySelectorAll('.ssrow')].find((b) => b.dataset.k === had.k) : list.querySelector('ssCopyall' in had ? '[data-ss-copyall]' : '[data-ss-closed]'));
+    if (again) again.focus({ preventScroll: true });
+  }
+  if (!s) { for (const el of [head, ssCards]) setHtml(el, ''); setHtml(ssFeed, '<div class="empty">Pick a session to see what it is doing.</div>'); $('sswrite').hidden = true; return; }
+  const act = head.contains(document.activeElement) ? document.activeElement.dataset.ss : '', hs = head._sig;
+  if (!ssPress) setHtml(head, deskHeadHtml(s, now));
+  if (act && hs !== head._sig) { const b = head.querySelector(`[data-ss="${act}"]`); if (b) b.focus({ preventScroll: true }); }
+  renderDeskCards(now, was === s.id);
+  renderDeskFeed(s, was === s.id);
+  renderDeskWrite(s, was === s.id);
+}
+function renderDeskCards(now, same) {
+  // As in the inspector: a redraw would cut an IME composition.
+  if (reqComposing && ssCards.contains(reqComposing) && document.activeElement === reqComposing) { ssOwed = true; return; }
+  if (ssOwed) { ssOwed = false; ssCards._sig = null; }
+  const html = deskCardsHtml(now);
+  if (html === ssCards._sig) return;
+  const keep = reqKeep(ssCards), top = same ? ssCards.scrollTop : 0;
+  setHtml(ssCards, html); ssCards.scrollTop = top;
+  reqRestore(keep, true, ssCards);
+  const order = [...ssCards.querySelectorAll('.req[data-rq]')].map((c) => c.dataset.rq).join('\n');
+  // Only a card that came or left under the pointer, not picking another session.
+  if (order !== ssOrder) { ssOrder = order; if (same) reqMovedAt = performance.now(); }
+}
+function renderDeskFeed(s, same) {
+  const html = deskFeedHtml(s);
+  if (html === ssFeed._sig) return;
+  // Text being selected here stays: the redraw waits for a later state.
+  const sel = getSelection();
+  if (same && sel && !sel.isCollapsed && ssFeed.contains(sel.anchorNode)) return;
+  const bottom = !same || ssFeed.dataset.k !== s.id || ssFeed.scrollHeight - ssFeed.scrollTop - ssFeed.clientHeight < 60, top = ssFeed.scrollTop;
+  setHtml(ssFeed, html);
+  ssFeed.dataset.k = ssChat.id === s.id ? s.id : '';
+  ssFeed.scrollTop = bottom ? ssFeed.scrollHeight : top;
+}
+function renderDeskWrite(s, same) {
+  const box = $('sswrite'), a = MewoCore.deskActions(s, deskLive(s).place), busy = ssWorking.has('send:' + s.id);
+  box.hidden = !!s.peer || s.state === 'ended';
+  if (!same) { ssText.value = ssDrafts.get(s.id) || ''; growDeskText(); }
+  // The box itself stays: what is being typed must not be lost when the session is busy for a moment.
+  $('sssend').disabled = !a.write || busy || !ssText.value.trim();
+  const why = a.write ? '' : s.read_only ? 'It runs agents: it can be written to when they are done' : 'It cannot be written to from here now: write in its own window';
+  if ($('sswhy').textContent !== why) $('sswhy').textContent = why;
+  ssText.placeholder = a.write ? (s.state === 'waiting' ? 'It waits for the answer above; this is read after it' : s.state === 'working' ? 'Write to it: it reads this when its turn is done' : 'Write to this session') : '';
+}
+function growDeskText() { ssText.style.height = 'auto'; ssText.style.height = Math.min(160, ssText.scrollHeight + 2) + 'px'; }
+function pickDesk(id) { ssPicked = id; remember('sspicked', id); renderDesk(); loadDeskChat().then(renderDesk); }
+// One request at a time for a session's button.
+async function deskAsk(k, s, req) {
+  const id = k + ':' + s.id;
+  if (ssWorking.has(id)) return null;
+  ssWorking.add(id); renderDesk();
+  try { return (await daemon(req)) || { ok: false, error: 'Mewo did not answer.' }; }
+  finally { ssWorking.delete(id); renderDesk(); }
+}
+const deskError = (r) => r.error === 'unknown_cmd' ? 'This needs the newer Mewo. Run mewo install.' : r.error === 'not a console command' ? 'This needs a newer Mewo Console. Install it again.' : String(r.error || 'Mewo did not answer.');
+async function cancelDesk(s) {
+  let r = await deskAsk('cancel', s, { cmd: 'session_cancel', id: s.id }), said = false;
+  while (r && r.ok && r.ask) {
+    if (!confirm((said ? 'Something changed since you looked. ' : '') + MewoCore.cancelQuestion(s, r))) return;
+    said = true;
+    r = await deskAsk('cancel', s, { cmd: 'session_cancel', id: s.id, seen: r.doubts || [] });
+  }
+  if (r) { if (r.ok) toast('Session ended'); else alert(deskError(r)); }
+}
+async function resumeDesk(s, retry) {
+  const r = await deskAsk('resume', s, { cmd: 'session_resume', id: s.id, retry });
+  if (r) { if (r.ok) toast('Opened in a Terminal window'); else alert(deskError(r)); }
+}
+// `text`: what it asks, or the last it wrote. Asked and answered in a window of its own; this session is not told.
+async function explainDesk(s, text) {
+  if (ssWorking.has('explain:' + s.id)) return;
+  toast('Opening a new session that explains it…');
+  const r = await deskAsk('explain', s, { cmd: 'session_explain', id: s.id, text });
+  if (r) { if (r.ok) toast('A new session explains it, in a window of its own'); else alert(deskError(r)); }
+}
+// The last thing Claude wrote in it, whole when it was loaded.
+function deskReply(s) {
+  const said = ssChat.id === s.id && ssChat.items ? [...ssChat.items].reverse().find((c) => c.role === 'assistant' && c.text) : null;
+  return said ? said.text : s.last_text || '';
+}
+async function openDesk(s) {
+  const r = await deskAsk('open', s, { cmd: 'session_open', id: s.id });
+  if (r && !r.ok) alert(deskError(r));
+}
+async function sendDesk() {
+  const s = sessionOf(ssShown), text = ssText.value.trim();
+  if (!s || !text || $('sssend').disabled) return;
+  const r = await deskAsk('send', s, { cmd: 'session_send', id: s.id, text });
+  if (!r) return;
+  if (!r.ok) { alert(deskError(r)); return; }
+  // Only what was sent goes: more may have been written meanwhile, or another session picked.
+  const now = ssShown === s.id ? ssText.value : ssDrafts.get(s.id) || '';
+  if (now.trim() === text) { ssDrafts.delete(s.id); if (ssShown === s.id) { ssText.value = ''; growDeskText(); } }
+  toast(r.how === 'queued' ? 'It reads this when its turn is done' : 'Sent');
+  renderDesk(); pollDesk();
+}
+for (const el of [$('sslist'), $('sshead')]) el.addEventListener('pointerdown', (e) => { if (e.button === 0 && !e.ctrlKey) ssPress = true; });
+for (const up of ['pointerup', 'pointercancel']) addEventListener(up, () => { if (ssPress) setTimeout(() => { ssPress = false; renderDesk(); }, 0); });
+// A release that never came here (a menu or another window took it).
+addEventListener('pointermove', (e) => { if (ssPress && !e.buttons) { ssPress = false; renderDesk(); } });
+$('sslist').addEventListener('click', (e) => {
+  ssPress = false; // the click has arrived: it may draw
+  const b = e.target.closest('button'); if (!b) return;
+  if ('ssClosed' in b.dataset) { ssClosed = !ssClosed; renderDesk(); }
+  else if ('ssCopyall' in b.dataset) copyFrom(b, pendingReqs().map((r) => { const s = reqSession(r); return `${s ? s.title || s.project : MewoCore.projectOf(r)}\n${MewoCore.requestText(r)}`; }).join('\n\n----\n\n'));
+  else if (b.dataset.k) pickDesk(b.dataset.k);
+});
+$('sshead').addEventListener('click', (e) => {
+  ssPress = false; // the click has arrived: it may draw
+  const b = e.target.closest('[data-ss]'), s = sessionOf(ssShown); if (!b || !s) return;
+  const k = b.dataset.ss, plan = deskPlan(s);
+  if (k === 'retry') { if (MewoCore.deskActions(s, '').retry === 'resume') resumeDesk(s, true); else retrySession(s.id); }
+  else if (k === 'resume') resumeDesk(s, false);
+  else if (k === 'open') openDesk(s);
+  else if (k === 'cancel') cancelDesk(s);
+  else if (k === 'unhold' && plan) { b.disabled = true; giveBack(plan.f, plan.ps); }
+  else if (k === 'desktop') openUrl(`claude://claude.ai/epitaxy/${encodeURIComponent(s.desktop)}`);
+  else if (k === 'pr' && plan) openUrl(plan.ps.pr_url);
+  else if (k === 'merge' && plan) mergeSession(plan.f, plan.ps, b, ['Checking…', 'Merging…', 'Merged', 'Merge']).then(() => { $('sshead')._sig = null; renderDesk(); });
+  else if (k === 'copy') {
+    copyFrom(b, deskReply(s));
+  } else if (k === 'explain') explainDesk(s, deskReply(s));
+});
+ssCards.addEventListener('click', (e) => {
+  const cp = e.target.closest('[data-rcopy]'), ex = e.target.closest('[data-rexplain]'), rq = e.target.closest('[data-ro], [data-ra]');
+  if (cp) reqCopy(cp); else if (ex) reqExplain(ex); else if (rq) reqClick(rq);
+});
+ssCards.addEventListener('keydown', reqEnter);
+ssCards.addEventListener('input', (e) => { if (e.target.matches('input[data-rf]')) reqInput(e.target); });
+ssCards.addEventListener('compositionstart', (e) => { if (e.target.matches('input[data-rf]')) reqComposing = e.target; });
+ssCards.addEventListener('compositionend', () => { if (reqComposing) { reqComposing = null; setTimeout(() => { renderInspector(); renderDesk(); }, 0); } });
+ssText.addEventListener('input', () => { if (ssShown) ssDrafts.set(ssShown, ssText.value); growDeskText(); const s = sessionOf(ssShown); if (s) renderDeskWrite(s, true); });
+// Enter sends, Shift+Enter is a new line; never while an IME composes.
+ssText.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); if (!e.repeat) sendDesk(); } });
+$('sswrite').addEventListener('submit', (e) => { e.preventDefault(); sendDesk(); });
+renderers.push(renderDesk);
 
 // The Mac app drags the window from the toolbar: it needs the toolbar's rect and every control's in it.
 if (window.mewoHost === 'mac' && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo) {
@@ -3925,12 +4597,64 @@ function applyPanelPrefs() {
   b.toggle('side-collapsed', c.side === true);
   // v4.2: not under an inspector that was just opened for the prompts (the settings can load after that click).
   b.toggle('ins-collapsed', c.inspector === true && !insForNeeds);
+  for (const k of Object.keys(GRIPS)) showPanelWidth(k);
   syncPanelBtns();
   requestAnimationFrame(() => requestAnimationFrame(() => { b.remove('panels-still'); dispatchEvent(new Event('resize')); }));
 }
 for (const k of Object.keys(PANELS)) {
   $(PANELS[k].btn).addEventListener('click', () => togglePanel(k));
   PANELS[k].narrow.addEventListener('change', syncPanelBtns);
+}
+// Their widths: drag the edge, or the arrow keys on it. Kept in the console settings (widths);
+// near the original width it sticks there, and a double-click goes back to it.
+const GRIPS = { side: { el: $('side-grip'), prop: '--side-user', dir: 1, share: 0.30 }, inspector: { el: $('ins-grip'), prop: '--ins-user', dir: -1, share: 0.36 } };
+const panelW = (k) => (prefs.widths || {})[k] || MewoCore.PANEL_W[k].home;
+// What the window has room for: the same share as in the stylesheet.
+const shownW = (k) => Math.min(panelW(k), innerWidth * GRIPS[k].share);
+function showPanelWidth(k) {
+  const g = GRIPS[k], p = MewoCore.PANEL_W[k], w = panelW(k);
+  document.querySelector('main').style.setProperty(g.prop, w + 'px');
+  g.el.classList.toggle('home', w === p.home);
+  for (const [a, v] of [['valuemin', p.min], ['valuemax', p.max], ['valuenow', w]]) g.el.setAttribute('aria-' + a, v);
+}
+function setPanelWidth(k, px, stick) {
+  const w = MewoCore.panelWidth(k, Math.min(px, innerWidth * GRIPS[k].share), stick), all = { ...(prefs.widths || {}) };
+  if (w === MewoCore.PANEL_W[k].home) delete all[k]; else all[k] = w;
+  if (Object.keys(all).length) prefs.widths = all; else delete prefs.widths;
+  showPanelWidth(k);
+}
+// Saved, and the views that only follow the window's size refit.
+function panelSized() { savePrefs(); dispatchEvent(new Event('resize')); }
+for (const k of Object.keys(GRIPS)) {
+  const g = GRIPS[k], el = g.el;
+  let from = null;
+  const end = () => {
+    if (!from) return;
+    const moved = from.moved; from = null;
+    el.classList.remove('on'); document.body.classList.remove('panels-sizing');
+    if (moved) panelSized();
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    el.setPointerCapture(e.pointerId);
+    from = { x: e.clientX, w: shownW(k), moved: false };
+    el.classList.add('on'); document.body.classList.add('panels-sizing');
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!from || (!from.moved && Math.abs(e.clientX - from.x) < 3)) return;
+    from.moved = true;
+    setPanelWidth(k, from.w + (e.clientX - from.x) * g.dir, MewoCore.STICK);
+  });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(t, end);
+  el.addEventListener('dblclick', () => { setPanelWidth(k, MewoCore.PANEL_W[k].home, 0); panelSized(); });
+  el.addEventListener('keydown', (e) => {
+    const step = e.key === 'ArrowRight' ? 10 : e.key === 'ArrowLeft' ? -10 : 0;
+    if (!step || e.metaKey || e.ctrlKey || e.altKey) return;
+    e.preventDefault();
+    setPanelWidth(k, shownW(k) + step * g.dir, 0); panelSized();
+  });
+  showPanelWidth(k);
 }
 // v4.2: the prompts that wait, counted in the toolbar. Their cards are in the inspector's Activity, which
 // can be out of sight: collapsed, closed in a narrow window, or showing a session. Nothing opens by
@@ -3951,6 +4675,12 @@ function renderNeedBtn() {
 }
 renderers.push(renderNeedBtn);
 $('needbtn').addEventListener('click', () => {
+  // v4.11: in the Sessions view the prompt is answered there; one of no known session is in Activity.
+  if (view === 'sess') {
+    const r = pendingReqs().find((x) => reqSession(x));
+    if (r) { pickDesk(reqSession(r).id); return; }
+    setView('net');
+  }
   const p = PANELS.inspector, b = document.body.classList;
   if (p.narrow.matches) b.add(p.open);
   else if (b.contains(p.collapsed)) { panelsMoving(); b.remove(p.collapsed); }
@@ -3969,7 +4699,7 @@ syncPanelBtns();
 $('fl-add').addEventListener('click', openAddPc);
 // The Mac app sets mewoHost: its traffic lights sit over the toolbar's left end.
 if (window.mewoHost === 'mac') document.body.classList.add('mac');
-{ const v = recall('view'); if (v === 'pipe' || v === 'reports' || v === 'feat' || v === 'send') setView(v); }
+{ const v = recall('view'); if (v === 'sess' || v === 'pipe' || v === 'reports' || v === 'feat' || v === 'send') setView(v); }
 // Inside the Mac app (pc/console) the page gets its state pushed instead of polling.
 const native = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo);
 window.__apply = apply;

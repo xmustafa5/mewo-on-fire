@@ -151,6 +151,8 @@ on the PC after updating it.
 - **Copy** copies the message. **Open WhatsApp** (or Email, SMS, Telegram,
   when Claude named one of them) opens that app with the text filled in; you
   pick the contact there.
+- **Reply**: paste what the person answered, and the session that wrote the
+  message gets it. A closed session can be reopened in VS Code on the PC first.
 - **Sent** takes it off the list, with **Undo**. The button at the top shows
   the sent ones again.
 - Hold a message to open its session or to remove it. The chat keeps it.

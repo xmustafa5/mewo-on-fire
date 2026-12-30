@@ -4,7 +4,7 @@
 //! the next `listen`, and the phone messages recorded for the chat.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,11 @@ const ENDED_TEXT: &str = "Stopped on an error: the connection dropped. Open the 
 const DROPPED_TEXT: &str = "The connection dropped.";
 const WAITING_TEXT: &str = "The internet dropped. Mewo tells it to carry on when it is back.";
 
+/// v4.13: agents that wrote nothing for this long are not waited for any
+/// more: they were stopped by hand, or died, and no hook tells of it. Longer
+/// than one command of theirs may take.
+const AGENTS_QUIET_MS: u64 = 30 * 60 * 1000;
+
 const REASON_CLOSED: &str = "Session is closed";
 const REASON_READ_ONLY: &str =
     "Claude is running agents at high effort — read-only until it finishes";
@@ -69,7 +74,7 @@ const REASON_STOPPED: &str = "The session was stopped on the PC — write in it 
 /// v4.8: "Try again" came late.
 const REASON_NOT_FAILED: &str = "This session is not stopped on an error any more";
 /// v4.8: what "Try again" says to the session: the user's words, by a button.
-const RETRY_TEXT: &str = "Try again";
+pub const RETRY_TEXT: &str = "Try again";
 const REASON_EMPTY: &str = "Empty message";
 const REASON_TOO_LONG: &str = "Message is too long";
 
@@ -126,11 +131,19 @@ pub struct Session {
     /// carry on once it is back.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retrying: bool,
+    /// v4.13: `working` only in that Claude ended its reply and waits for
+    /// this many agents that run in the background. 0 otherwise.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub agents: u32,
     /// No prompt and no reply yet, and not working: a blank Claude tab
     /// (VS Code opens one with a folder's window). The phone is not sent
     /// these; never on the wire.
     #[serde(skip)]
     pub empty: bool,
+    /// v4.12: it only explains to the user what another session asks
+    /// (desk.rs): no work on the feature, whose next step waits for none.
+    #[serde(skip)]
+    pub explains: bool,
 }
 
 fn is_zero_u8(n: &u8) -> bool {
@@ -157,6 +170,8 @@ pub struct Meta {
     pub end_reason: String,
     /// The prompt is Mewo's own, after a dropped connection (v4.6).
     pub carry_on: bool,
+    /// Agents still running in the background at a Stop (v4.13).
+    pub agents: u32,
 }
 
 impl Meta {
@@ -179,6 +194,7 @@ impl Meta {
             branch: s("branch"),
             end_reason: String::new(),
             carry_on: req.get("carry_on").and_then(Value::as_bool).unwrap_or(false),
+            agents: req.get("agents").and_then(Value::as_u64).unwrap_or(0) as u32,
         }
     }
 }
@@ -270,6 +286,8 @@ pub struct ScanResult {
     /// v4.3: the messages to send the transcript holds, for the list in
     /// outbox.rs (they are not kept on the session).
     pub outbox: Vec<crate::outbox::Draft>,
+    /// v4.11: the last thing it did, for the console (`live`).
+    pub last_step: Option<transcript::Step>,
 }
 
 /// Blocking (spawn_blocking): stat each target's transcript and re-read the
@@ -294,9 +312,30 @@ pub fn scan(targets: Vec<ScanTarget>) -> Vec<ScanResult> {
                 cut: tr.cut,
                 unanswered: tr.unanswered,
                 outbox: tr.outbox,
+                last_step: tr.last_step,
             })
         })
         .collect()
+}
+
+/// v4.13: blocking. Whether the agents of the session with this transcript
+/// have written nothing for AGENTS_QUIET_MS (Claude Code keeps what they do
+/// in `<session>/subagents`, a workflow's in folders below that).
+pub fn agents_quiet(transcript_path: &str) -> bool {
+    fn newest(dir: &Path, depth: u8) -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+        entries
+            .flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() && depth > 0 => newest(&e.path(), depth - 1),
+                Ok(m) => m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0),
+                Err(_) => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    let dir = Path::new(transcript_path).with_extension("").join("subagents");
+    now_ms().saturating_sub(newest(&dir, 3)) > AGENTS_QUIET_MS
 }
 
 struct Listener {
@@ -388,6 +427,9 @@ struct Entry {
     turn_failed: bool,
     /// v4.6: the user ended it: an error found later is not taken up.
     by_hand: bool,
+    /// v4.11: the last thing it did. Not on the session: it changes with
+    /// every step, and a changed session is pushed to the phones.
+    last_step: Option<transcript::Step>,
 }
 
 impl Entry {
@@ -417,6 +459,7 @@ impl Entry {
             lost: None,
             turn_failed: false,
             by_hand: false,
+            last_step: None,
         }
     }
 
@@ -464,6 +507,8 @@ impl Entry {
         self.session.queued = self.queue.len();
         if matches!(self.session.state.as_str(), "working" | "waiting") {
             self.session.outcome.clear();
+        } else {
+            self.session.agents = 0;
         }
         self.session.retrying = self.session.outcome == "failed" && self.lost.as_ref().is_some_and(|l| !l.gave_up);
         let effort = self.session.effort.to_ascii_lowercase();
@@ -679,6 +724,7 @@ impl Sessions {
         // Ended by the user's hand: nobody has to be told of the error.
         let by_hand = left || matches!(meta.end_reason.as_str(), "clear" | "logout" | "resume");
         let carry_on = meta.carry_on;
+        let agents = meta.agents;
         self.update(meta, move |e| {
             e.session.last_ts = now_ms();
             if let Some(text) = last_text {
@@ -691,7 +737,9 @@ impl Sessions {
                         .map(|t| t.elapsed() < FLUSH_GRACE)
                         .unwrap_or(false);
                     if !(e.session.state == "working" && just_flushed) {
-                        e.session.state = "idle".to_string();
+                        // v4.13: its agents still run: not finished yet.
+                        e.session.state = if agents > 0 { "working" } else { "idle" }.to_string();
+                        e.session.agents = agents;
                         e.session.outcome.clear();
                         e.lost = None;
                         e.turn_failed = false;
@@ -700,6 +748,7 @@ impl Sessions {
                 "working" => {
                     e.release_listener("cancelled");
                     e.session.state = "working".to_string();
+                    e.session.agents = 0;
                     e.turn_failed = false;
                     e.by_hand = false;
                     if !carry_on {
@@ -753,6 +802,7 @@ impl Sessions {
                     .collect::<Vec<String>>()
                     .join("\n\n");
                 e.session.state = "working".to_string();
+                e.session.agents = 0;
                 e.session.last_ts = now_ms();
                 e.flushed_at = Some(Instant::now());
                 start = Some(ListenStart::Now(text));
@@ -997,6 +1047,7 @@ impl Sessions {
         }
         let outcome = if delivered {
             entry.session.state = "working".to_string();
+            entry.session.agents = 0;
             entry.lost = None;
             SendOutcome::Delivered
         } else if matches!(entry.session.state.as_str(), "working" | "waiting") {
@@ -1133,9 +1184,56 @@ impl Sessions {
             return None;
         }
         entry.session.state = "idle".to_string();
+        entry.session.agents = 0;
         let snapshot = entry.session.clone();
         self.persist();
         Some(snapshot)
+    }
+
+    /// v4.13: the sessions that have waited for their agents for a while
+    /// (id, transcript): whether those still do anything is on the disk.
+    pub fn waiting_long(&self) -> Vec<(String, String)> {
+        let now = now_ms();
+        self.entries
+            .values()
+            .filter(|e| e.session.state == "working" && e.session.agents > 0 && now.saturating_sub(e.session.last_ts) > AGENTS_QUIET_MS)
+            .map(|e| (e.session.id.clone(), e.transcript_path.clone()))
+            .collect()
+    }
+
+    /// v4.13: its agents are gone without a word: finished. None if it went
+    /// on meanwhile.
+    pub fn agents_gone(&mut self, id: &str) -> Option<Session> {
+        if !self.waiting_long().iter().any(|(x, _)| x == id) {
+            return None;
+        }
+        self.mark_idle(id)
+    }
+
+    /// v4.11: the console's Cancel ended it (its process is gone). Like
+    /// leaving it by hand: it shows as stopped, nothing takes it up again,
+    /// and nobody is told of a crash.
+    pub fn cancelled(&mut self, id: &str) -> Option<Session> {
+        let e = self.entries.get_mut(id)?;
+        e.release_listener("cancelled");
+        e.queue.clear();
+        e.by_hand = true;
+        e.turn_failed = false;
+        e.lost = None;
+        e.missing_since = None;
+        e.session.state = "ended".to_string();
+        e.session.outcome = "stopped".to_string();
+        e.session.last_ts = now_ms();
+        e.sync();
+        let snapshot = e.session.clone();
+        self.persist();
+        Some(snapshot)
+    }
+
+    /// v4.11: what the console shows of each session beside its record: the
+    /// last step of one at work, and whether it is a blank tab.
+    pub fn steps(&self) -> Vec<(String, Option<transcript::Step>, bool)> {
+        self.entries.values().map(|e| (e.session.id.clone(), e.last_step.clone(), e.session.empty)).collect()
     }
 
     /// v4.4: a running Claude Code holds this session, as far as is known.
@@ -1159,6 +1257,7 @@ impl Sessions {
             if matches!(e.session.state.as_str(), "working" | "waiting") {
                 e.session.state = "ended".to_string();
                 e.session.outcome = "restart".to_string();
+                e.session.agents = 0;
                 closed += 1;
             }
         }
@@ -1193,7 +1292,7 @@ impl Sessions {
                     e.drop_lost();
                     e.sync();
                     changed.push((e.session.clone(), false));
-                } else if e.session.state == "working" && held.status == "idle" && held.since > e.session.last_ts && now.saturating_sub(held.since) > GONE_AFTER.as_millis() as u64 {
+                } else if e.session.state == "working" && e.session.agents == 0 && held.status == "idle" && held.since > e.session.last_ts && now.saturating_sub(held.since) > GONE_AFTER.as_millis() as u64 {
                     // Done, and no Stop hook said so. Stopped before Claude
                     // said a word: that leaves no line in the transcript.
                     // Else the hook was lost (the daemon was down).
@@ -1283,6 +1382,7 @@ impl Sessions {
         entry.applied = Some(r.key);
         entry.agents_running = r.agents_running;
         entry.unanswered = r.unanswered;
+        entry.last_step = r.last_step;
         if let Some(title) = r.title {
             entry.session.title = plan_title(&title, entry.session.plan_session);
         }
@@ -1293,6 +1393,7 @@ impl Sessions {
         }
         if !r.first_prompt.is_empty() && r.first_prompt != entry.first_prompt {
             entry.first_prompt = r.first_prompt;
+            entry.session.explains = policy::explains(&entry.first_prompt);
             entry.needs_match = true;
         }
         // v4.1: the turn was stopped or failed after the last hook, and no
@@ -1479,6 +1580,7 @@ mod outcome_tests {
             cut: Some(transcript::Cut { ts, error: error.map(str::to_string), offline: false, progressed: false }),
             unanswered: false,
             outbox: Vec::new(),
+            last_step: None,
         }
     }
 
@@ -1594,6 +1696,72 @@ mod outcome_tests {
         // Its Stop hook may be on its way; idle since before the prompt.
         assert_eq!(shown(&s, "just"), is("working", ""));
         assert_eq!(shown(&s, "before"), is("working", ""));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// v4.13: Claude ended its reply to wait for agents in the background.
+    #[test]
+    fn a_session_that_waits_for_its_agents_is_not_finished() {
+        let (path, mut s) = registry("agents");
+        let stop = |n: u32| Meta { agents: n, ..meta("a") };
+        let of = |s: &Sessions| { let x = s.get("a").unwrap(); (x.state, x.agents) };
+        let at = |state: &str, n: u32| (state.to_string(), n);
+        s.hook_state(&meta("a"), "working", None);
+        s.hook_state(&stop(2), "idle", Some("Waiting for both."));
+        assert_eq!(of(&s), at("working", 2));
+        assert_eq!(s.get("a").unwrap().last_text, "Waiting for both.");
+        // It can be written to, whatever its effort.
+        s.entries.get_mut("a").unwrap().session.effort = "max".to_string();
+        assert!(!s.get("a").unwrap().read_only);
+        // Claude Code calls its process idle meanwhile: that ends nothing.
+        s.entries.get_mut("a").unwrap().session.last_ts -= 60_000;
+        let idle = Presence { sessions: [("a".to_string(), Held { status: "idle".to_string(), since: now_ms() - 20_000 })].into_iter().collect(), unsure: false };
+        assert!(s.reconcile(&idle).is_empty());
+        // An agent's question, answered: it waits for the agents again.
+        s.request_pending("a");
+        assert_eq!(of(&s), at("waiting", 2));
+        s.requests_done("a");
+        assert_eq!(of(&s), at("working", 2));
+        // Kept over a restart of the daemon.
+        let mut s = Sessions::load(path.clone());
+        assert_eq!(of(&s), at("working", 2));
+        // One reports: a turn like any other; then the last one.
+        s.hook_state(&meta("a"), "working", None);
+        assert_eq!(of(&s), at("working", 0));
+        s.hook_state(&stop(1), "idle", None);
+        assert_eq!(of(&s), at("working", 1));
+        s.hook_state(&meta("a"), "working", None);
+        s.hook_state(&stop(0), "idle", Some("Done."));
+        assert_eq!(of(&s), at("idle", 0));
+        // Closed while it waits.
+        s.hook_state(&stop(1), "idle", None);
+        s.hook_state(&meta("a"), "ended", None);
+        assert_eq!(of(&s), at("ended", 0));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn agents_that_went_silent_are_not_waited_for() {
+        let (path, mut s) = registry("silent");
+        let dir = path.with_extension("dir");
+        let run = dir.join("a/subagents/workflows/wf_1");
+        std::fs::create_dir_all(&run).unwrap();
+        let file = std::fs::File::create(run.join("agent-1.jsonl")).unwrap();
+        let transcript = dir.join("a.jsonl").to_string_lossy().into_owned();
+        s.hook_state(&Meta { agents: 1, transcript_path: transcript.clone(), ..meta("a") }, "idle", Some("Waiting."));
+        // Just begun to wait: not looked at.
+        assert!(s.waiting_long().is_empty() && s.agents_gone("a").is_none());
+        s.entries.get_mut("a").unwrap().session.last_ts -= AGENTS_QUIET_MS + 1000;
+        assert_eq!(s.waiting_long(), [("a".to_string(), transcript.clone())]);
+        // Deep in a workflow's folder one still writes.
+        assert!(!agents_quiet(&transcript));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_millis(AGENTS_QUIET_MS + 60_000);
+        file.set_modified(old).unwrap();
+        assert!(agents_quiet(&transcript));
+        let x = s.agents_gone("a").expect("finished");
+        assert_eq!((x.state.as_str(), x.agents), ("idle", 0));
+        assert!(s.agents_gone("a").is_none());
+        let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_file(path);
     }
 

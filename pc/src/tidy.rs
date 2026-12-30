@@ -273,21 +273,28 @@ pub fn wanted(st: &FlowState) -> bool {
 
 const DENIED: &str = "macOS does not let Mewo control Terminal. Allow it in System Settings > Privacy & Security > Automation > mewo > Terminal, then tick it again (macOS may ask again after an update of Mewo)";
 
-enum Fail {
+/// The same, for "open its window".
+pub(crate) const DENIED_SHOW: &str = "macOS does not let Mewo control Terminal. Allow it in System Settings > Privacy & Security > Automation > mewo > Terminal";
+
+pub(crate) enum Fail {
     /// The user said no to "mewo wants to control Terminal".
     Denied,
     /// No answer yet (the question may still be on the screen), or Terminal is busy: tried again later.
     Later(String),
 }
 
-const NO_ANSWER: &str = "Terminal did not answer";
+pub(crate) const NO_ANSWER: &str = "Terminal did not answer";
 
 /// Runs an AppleScript. The first time, macOS asks the user whether Mewo may
 /// control Terminal; the script waits for the answer, but not forever.
 fn script(text: &str, args: &[&str]) -> Result<String, Fail> {
+    script_within(text, args, Duration::from_secs(120))
+}
+
+pub(crate) fn script_within(text: &str, args: &[&str], wait: Duration) -> Result<String, Fail> {
     let later = |e: std::io::Error| Fail::Later(e.to_string());
     let mut child = Command::new("/usr/bin/osascript").args(["-e", text]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(later)?;
-    let until = Instant::now() + Duration::from_secs(120);
+    let until = Instant::now() + wait;
     while child.try_wait().map_err(later)?.is_none() {
         if Instant::now() >= until {
             let _ = child.kill();

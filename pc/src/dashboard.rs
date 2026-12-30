@@ -65,6 +65,24 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
+/// A page that is shown apart has no localStorage: asking for it throws,
+/// and the rest of its script would not run. It gets one that lasts as long
+/// as it is shown.
+const STORAGE: &str = "<script>for(const k of ['localStorage','sessionStorage'])try{window[k]}catch(e){const m=new Map();Object.defineProperty(window,k,{value:{getItem:n=>m.has(''+n)?m.get(''+n):null,setItem:(n,v)=>{m.set(''+n,''+v)},removeItem:n=>{m.delete(''+n)},clear:()=>m.clear(),key:i=>[...m.keys()][i]??null,get length(){return m.size}}})}</script>";
+
+/// `STORAGE` before the page's first script: after its doctype, or in front.
+fn with_storage(page: Vec<u8>) -> Vec<u8> {
+    let start = page.iter().position(|b| !b.is_ascii_whitespace() && !matches!(b, 0xEF | 0xBB | 0xBF)).unwrap_or(0);
+    let has_doctype = page[start..].get(..9).is_some_and(|d| d.eq_ignore_ascii_case(b"<!doctype"));
+    let at = if has_doctype { page[start..].iter().position(|b| *b == b'>').map_or(start, |i| start + i + 1) } else { start };
+    [&page[..at], STORAGE.as_bytes(), &page[at..]].concat()
+}
+
+/// v4.11: what a session published is shown apart from the console: its
+/// scripts run, but not as this page, so they cannot send it commands
+/// (own_page). Its own files still load, as they may be read from anywhere.
+const APART: &str = "Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads\r\nAccess-Control-Allow-Origin: *\r\n";
+
 fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -81,7 +99,7 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
         }
         let h = h.to_ascii_lowercase();
         if let Some(v) = h.strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0).min(65536);
+            content_length = v.trim().parse().unwrap_or(0).min(1 << 20);
         } else if let Some(v) = h.strip_prefix("host:") {
             host = Some(v.trim().to_string());
         } else if let Some(v) = h.strip_prefix("origin:") {
@@ -96,6 +114,14 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
     let target = parts.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
+        // v4.11: what changes something is only for this page: another site's
+        // page can send a POST here too, and it would reach the sessions.
+        ("POST", _) if !own => {
+            // Read all the same: closing with something unread resets the
+            // connection before the answer arrives.
+            let _ = std::io::copy(&mut std::io::Read::take(&mut reader, content_length as u64), &mut std::io::sink());
+            ("403 Forbidden", "text/plain; charset=utf-8", b"only for the console's own page".to_vec())
+        }
         ("GET", "/") | ("GET", "/index.html") => ("200 OK", "text/html; charset=utf-8", HTML.as_bytes().to_vec()),
         ("GET", "/api/state") => ("200 OK", "application/json; charset=utf-8", state_json(cache, page_seen(query) && own).into_bytes()),
         // A copy the daemon kept of what a session published (v1.6).
@@ -103,6 +129,7 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
             let rest = &p["/artifact/".len()..];
             let (id, rel) = rest.split_once('/').unwrap_or((rest, "index.html"));
             match artifacts::file(id, &unpercent(rel)) {
+                Some((mime, bytes)) if mime.starts_with("text/html") => ("200 OK", mime, with_storage(bytes)),
                 Some((mime, bytes)) => ("200 OK", mime, bytes),
                 None => ("404 Not Found", "text/plain; charset=utf-8", b"not found".to_vec()),
             }
@@ -140,8 +167,9 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}Connection: close\r\n\r\n",
+        body.len(),
+        if path.starts_with("/artifact/") { APART } else { "" }
     )?;
     stream.write_all(&body)?;
     stream.flush()
@@ -225,7 +253,7 @@ fn console_here() {
 
 /// The commands the page is meant to send (v4.3: with the messages to send).
 fn allowed(cmd: &str) -> bool {
-    matches!(cmd, "features" | "reports" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set" | "answer" | "outbox" | "outbox_set" | "outbox_remove" | "auto_continue" | "session_retry")
+    matches!(cmd, "features" | "reports" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set" | "answer" | "outbox" | "outbox_set" | "outbox_remove" | "auto_continue" | "session_retry" | "vscode_open" | "relay_set" | "chat" | "session_live" | "session_open" | "session_cancel" | "session_resume" | "session_explain")
 }
 
 /// A control request of the page, to this daemon only, commands the page
@@ -401,8 +429,24 @@ mod tests {
 
     #[test]
     fn the_page_may_list_mark_and_remove_the_messages_to_send() {
-        for cmd in ["outbox", "outbox_set", "outbox_remove"] {
+        for cmd in ["outbox", "outbox_set", "outbox_remove", "chat", "session_live", "session_open", "session_cancel", "session_resume"] {
             assert!(allowed(cmd), "{cmd}");
+        }
+        // v4.9: a person's answer goes to the session, opened again if need be.
+        assert!(allowed("session_send") && allowed("vscode_open"));
+        assert!(allowed("relay_set"));
+        let page = |s: &str| String::from_utf8(with_storage(s.as_bytes().to_vec())).unwrap();
+        assert_eq!(page("\n<!DOCTYPE html>\n<p>a"), format!("\n<!DOCTYPE html>{STORAGE}\n<p>a"));
+        assert_eq!(page("<p>a"), format!("{STORAGE}<p>a"));
+        assert_eq!(page(""), STORAGE);
+        // The Mac app has a list of its own: whatever works here works there.
+        let source = include_str!("dashboard.rs").split_once("matches!(cmd, ").unwrap().1.split_once(')').unwrap().0;
+        let mac = include_str!("../console/Sources/DaemonClient.swift").split_once("let allowed = [").unwrap().1.split_once(']').unwrap().0;
+        let names = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        let mac = names(mac);
+        assert!(mac.len() > 20);
+        for cmd in names(source) {
+            assert!(allowed(&cmd) && mac.contains(&cmd), "{cmd} is missing in DaemonClient.swift");
         }
         // What it could before, and what it never could.
         assert!(allowed("features") && allowed("answer") && allowed("console_set") && allowed("session_merge"));

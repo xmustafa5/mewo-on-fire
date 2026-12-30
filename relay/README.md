@@ -20,7 +20,8 @@ npx wrangler login      # opens the browser once
 npx wrangler deploy     # prints https://mewo-on-fire-relay.<you>.workers.dev
 ```
 
-Then, on the PC:
+Then paste the address in the console (**Turn on**, next to "Relay off" at the
+bottom of the sidebar), or on the PC:
 
 ```sh
 mewo relay wss://mewo-on-fire-relay.<you>.workers.dev

@@ -29,6 +29,9 @@ pub struct Config {
     /// `mewo relay <url>`); empty = none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay: String,
+    /// v4.10: the relay is turned off; its address is kept for the next time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_off: bool,
     /// Secret that keeps this PC's place on the relay.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay_key: String,
@@ -142,17 +145,38 @@ fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Sets (or with an empty `url` removes) the relay; the daemon reads it when
-/// it starts. The key is made once and kept, so the place on a relay stays
-/// this PC's.
+impl Config {
+    /// The relay in use: its address, or empty when there is none or it is
+    /// turned off.
+    pub fn active_relay(&self) -> &str {
+        if self.relay_off { "" } else { &self.relay }
+    }
+}
+
+/// Sets the relay, or with an empty `url` turns it off (its address stays in
+/// the file, v4.10). The key is made once and kept, so the place on a relay
+/// stays this PC's.
 pub fn set_relay(url: &str) -> Result<Config> {
     let mut cfg = load_or_create()?;
-    cfg.relay = url.trim().trim_end_matches('/').to_string();
-    if !cfg.relay.is_empty() && cfg.relay_key.is_empty() {
-        cfg.relay_key = random_hex(24);
+    let url = url.trim().trim_end_matches('/');
+    cfg.relay_off = url.is_empty() && !cfg.relay.is_empty();
+    if !url.is_empty() {
+        cfg.relay = url.to_string();
+        if cfg.relay_key.is_empty() {
+            cfg.relay_key = random_hex(24);
+        }
     }
     save_config(&cfg)?;
     Ok(cfg)
+}
+
+/// v4.10: the address in config.json, also while the relay is off.
+pub fn saved_relay() -> String {
+    fs::read_to_string(paths::config_file())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+        .map(|cfg| cfg.relay)
+        .unwrap_or_default()
 }
 
 /// Whether the hooks should ask Claude for suggestions. Read by the hooks on
@@ -275,6 +299,7 @@ pub fn load_or_create() -> Result<Config> {
                 port: DEFAULT_PORT,
                 extra_hosts: Vec::new(),
                 relay: String::new(),
+                relay_off: false,
                 relay_key: String::new(),
                 suggestions: false,
                 github_user: String::new(),
@@ -385,6 +410,21 @@ mod auto_continue_tests {
         assert!(!serde_json::to_string(&cfg).expect("json").contains("auto_continue"));
         cfg.auto_continue = true;
         assert!(serde_json::to_string(&cfg).expect("json").contains("\"auto_continue\":true"));
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::Config;
+
+    /// v4.10: off keeps the address; a config.json from before is on.
+    #[test]
+    fn a_relay_that_is_off_is_kept_but_not_used() {
+        let mut cfg: Config = serde_json::from_str("{\"relay\":\"wss://relay.example\"}").expect("a config");
+        assert_eq!(cfg.active_relay(), "wss://relay.example");
+        assert!(!serde_json::to_string(&cfg).expect("json").contains("relay_off"));
+        cfg.relay_off = true;
+        assert_eq!((cfg.active_relay(), cfg.relay.as_str()), ("", "wss://relay.example"));
     }
 }
 

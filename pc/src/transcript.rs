@@ -108,7 +108,21 @@ pub struct Transcript {
     /// v4.3: the messages Claude's replies ask the user to send to other
     /// people (outbox.rs), oldest first, each with the time of its line.
     pub outbox: Vec<outbox::Draft>,
+    /// v4.11: the last thing Claude did or said, also when no items are read.
+    pub last_step: Option<Step>,
 }
+
+/// v4.11: one step of a session, for the console's Sessions view.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Step {
+    pub ts: u64,
+    /// The tool's name; empty for something Claude said.
+    pub tool: String,
+    pub text: String,
+}
+
+/// How much of a step is kept.
+const MAX_STEP_CHARS: usize = 300;
 
 /// v4.1: a turn that ended without the Stop hook: the user stopped it, or
 /// it ended on an API error (the connection dropped, a limit…).
@@ -195,6 +209,7 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
     let mut unanswered = false;
     let mut progressed = false;
     let mut to_send: VecDeque<outbox::Draft> = VecDeque::new();
+    let mut last_step: Option<Step> = None;
 
     for (n, line) in bytes.split(|&b| b == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -294,6 +309,13 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             }
             *text = rest;
         }
+        // What was asked of it last starts a new turn: no step of it yet.
+        if found.iter().any(|f| f.0 == "user" || f.0 == "phone") {
+            last_step = None;
+        }
+        if let Some((_, text, tool)) = found.iter().rev().find(|f| matches!(f.0, "assistant" | "tool") && !f.1.trim().is_empty()) {
+            last_step = Some(Step { ts: last_ts, tool: tool.clone().unwrap_or_default(), text: truncate_chars(text.trim(), MAX_STEP_CHARS) });
+        }
 
         if limit == 0 {
             continue;
@@ -341,6 +363,7 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
         cut,
         unanswered,
         outbox: to_send.into_iter().collect(),
+        last_step,
     }
 }
 

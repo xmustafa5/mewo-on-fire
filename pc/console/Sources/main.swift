@@ -183,6 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
   /// The page says "ready" once its script is up; from then on it gets the
   /// state every two seconds.
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    // Only the console itself: a page that a session published is shown in a frame of it.
+    guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.protocol != "mewo-artifact" else { return }
     if message.body as? String == "ready" {
       ready = true
       // A new page has no features yet.
@@ -196,7 +198,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     // {"cmd": "daemon", "id", "req"}: a control request for the daemon (the pipeline view).
     if let m = message.body as? [String: Any], m["cmd"] as? String == "daemon",
        let id = m["id"] as? String, let req = m["req"] as? [String: Any] {
-      queue.async { [weak self] in
+      // v4.9: opening VS Code can take as long as the request may: beside the
+      // queue, or no state and no other command gets through meanwhile.
+      let slow = ["vscode_open", "session_open", "session_cancel", "session_resume", "session_explain"]
+      let line = slow.contains(req["cmd"] as? String ?? "") ? DispatchQueue.global(qos: .userInitiated) : queue
+      line.async { [weak self] in
         let reply = DaemonClient.forward(req)
         let json = (try? JSONSerialization.data(withJSONObject: reply)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false}"
         let safeId = id.filter { $0.isLetter || $0.isNumber }
@@ -251,6 +257,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     if let url = action.request.url, let scheme = url.scheme, scheme != "file", scheme != "mewo-artifact" {
       NSWorkspace.shared.open(url)
+      decisionHandler(.cancel)
+      return
+    }
+    // What a session published stays in its frame: it never takes the console's place.
+    if action.request.url?.scheme == "mewo-artifact", action.targetFrame?.isMainFrame != false {
       decisionHandler(.cancel)
       return
     }

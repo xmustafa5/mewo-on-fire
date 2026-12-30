@@ -152,6 +152,7 @@ pub fn map_request(v: &Value) -> Option<Value> {
     Some(json!({
         "cmd": "emit",
         "event": event,
+        "agents": if name == "Stop" { background_agents(v) } else { 0 },
         "session_id": session_id,
         "transcript_path": transcript_path,
         "effort": effort,
@@ -200,6 +201,21 @@ fn effort_level(v: &Value) -> String {
         Some(effort) => field(effort, "level").trim().to_string(),
         None => String::new(),
     }
+}
+
+/// v4.13: how many agents and workflows still run in the background at a
+/// Stop: Claude ended its reply to wait for them, and goes on by itself when
+/// one reports. Background shell commands do not count: a dev server never
+/// ends. 0 from a Claude Code that does not list them.
+fn background_agents(v: &Value) -> u32 {
+    let Some(tasks) = v.get("background_tasks").and_then(Value::as_array) else { return 0 };
+    tasks
+        .iter()
+        .filter(|t| {
+            let kind = field(t, "type");
+            field(t, "status") == "running" && (kind.contains("agent") || kind.contains("workflow"))
+        })
+        .count() as u32
 }
 
 /// `cwd` from the hook input, else the current directory.
@@ -303,6 +319,22 @@ mod context_tests {
         assert_eq!(text(true, false), outbox::INSTRUCTION);
         assert_eq!(text(false, true), suggest::INSTRUCTION);
         assert_eq!(text(true, true), format!("{}\n\n{}", outbox::INSTRUCTION, suggest::INSTRUCTION));
+    }
+
+    /// v4.13: as Claude Code 2.1.358 sends it.
+    #[test]
+    fn a_stop_tells_how_many_agents_still_run() {
+        let stop = |tasks: Value| {
+            let v = json!({"hook_event_name": "Stop", "session_id": "s1", "cwd": "/w/shop", "last_assistant_message": "WAITING", "background_tasks": tasks});
+            map_request(&v).expect("forwarded")["agents"].clone()
+        };
+        let task = |kind: &str, status: &str| json!({"id": "a9d4", "type": kind, "status": status, "description": "x"});
+        assert_eq!(stop(json!([task("subagent", "running"), task("workflow", "running")])), 2);
+        assert_eq!(stop(json!([task("local_workflow", "running")])), 1);
+        assert_eq!(stop(json!([task("shell", "running"), task("subagent", "completed")])), 0);
+        assert_eq!(stop(json!([])), 0);
+        // An older Claude Code does not list them.
+        assert_eq!(stop(Value::Null), 0);
     }
 
     /// v4.3: the notification of a finished reply shows the message, not

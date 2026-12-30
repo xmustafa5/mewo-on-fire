@@ -29,6 +29,16 @@ pub struct Presence {
     pub unsure: bool,
 }
 
+/// v4.11: a running Claude Code that holds a session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Process {
+    pub pid: u32,
+    /// `cli`, `claude-vscode`, `claude-desktop`, `sdk-cli`…
+    pub entrypoint: String,
+    /// Unix ms; 0 when it does not say.
+    pub started: u64,
+}
+
 fn records_dir() -> PathBuf {
     std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| crate::paths::home().join(".claude")).join("sessions")
 }
@@ -36,13 +46,47 @@ fn records_dir() -> PathBuf {
 /// Blocking (spawn_blocking). None when it cannot tell: no such folder (an
 /// older Claude Code), or `ps` did not answer.
 pub fn read() -> Option<Presence> {
+    Some(presence(&records()?, &running()?))
+}
+
+/// v4.11: the processes by the session they hold, the newest last. Blocking.
+/// None as for `read`.
+pub fn processes() -> Option<HashMap<String, Vec<Process>>> {
+    Some(by_session(&records()?, &running()?))
+}
+
+fn by_session(records: &[(u32, Option<Value>)], running: &HashMap<u32, String>) -> HashMap<String, Vec<Process>> {
+    let mut out: HashMap<String, Vec<Process>> = HashMap::new();
+    for (pid, record) in records {
+        let (Some(began), Some(record)) = (running.get(pid), record) else { continue };
+        let s = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("");
+        if s("sessionId").is_empty() || !same_start(s("procStart"), began) {
+            continue;
+        }
+        let started = record.get("startedAt").and_then(Value::as_u64).unwrap_or(0);
+        out.entry(s("sessionId").to_string()).or_default().push(Process { pid: *pid, entrypoint: s("entrypoint").to_string(), started });
+    }
+    for list in out.values_mut() {
+        list.sort_by_key(|p| p.started);
+    }
+    out
+}
+
+/// Another program got the pid of one that was killed: the start times
+/// differ. (Linux writes the start time another way: there the pid alone
+/// counts.)
+fn same_start(recorded: &str, began: &str) -> bool {
+    !cfg!(target_os = "macos") || recorded.is_empty() || recorded.split_whitespace().eq(began.split_whitespace())
+}
+
+fn records() -> Option<Vec<(u32, Option<Value>)>> {
     let mut records: Vec<(u32, Option<Value>)> = Vec::new();
     for entry in std::fs::read_dir(records_dir()).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(pid) = name.strip_suffix(".json").and_then(|n| n.parse::<u32>().ok()) else { continue };
         records.push((pid, std::fs::read(entry.path()).ok().and_then(|b| serde_json::from_slice(&b).ok())));
     }
-    Some(presence(&records, &running()?))
+    Some(records)
 }
 
 /// Every process that runs, with its start time as `ps` shows it (UTC).
@@ -80,9 +124,7 @@ fn presence(records: &[(u32, Option<Value>)], running: &HashMap<u32, String>) ->
             continue;
         };
         let s = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("");
-        // Another program got the pid of one that was killed. (Linux writes
-        // the start time another way: there the pid alone counts.)
-        if cfg!(target_os = "macos") && !s("procStart").is_empty() && !s("procStart").split_whitespace().eq(began.split_whitespace()) {
+        if !same_start(s("procStart"), began) {
             continue;
         }
         if !s("sessionId").is_empty() {
@@ -124,6 +166,16 @@ mod tests {
         let running: HashMap<u32, String> = [(10, "Fri Jan 1 08:00:00 2027".to_string())].into();
         assert_eq!(presence(&[(10, record("open", "Fri Jan  1 08:00:00 2027"))], &running).sessions.len(), 1);
         assert_eq!(presence(&[(10, Some(json!({"sessionId": "old"})))], &running).sessions.len(), 1);
+    }
+
+    #[test]
+    fn the_processes_of_a_session_the_newest_last() {
+        let began = "Tue Dec 29 22:18:31 2026";
+        let running: HashMap<u32, String> = [(10, began.to_string()), (30, began.to_string())].into();
+        let rec = |id: &str, entry: &str, at: u64| Some(json!({"sessionId": id, "entrypoint": entry, "startedAt": at, "procStart": began}));
+        let found = by_session(&[(30, rec("a", "cli", 9)), (10, rec("a", "claude-vscode", 5)), (20, rec("gone", "cli", 1)), (10, None)], &running);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found["a"].iter().map(|p| (p.pid, p.entrypoint.as_str())).collect::<Vec<_>>(), [(10, "claude-vscode"), (30, "cli")]);
     }
 
     #[test]

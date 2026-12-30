@@ -271,16 +271,23 @@ pub fn status() -> Result<()> {
 /// LAN connect through. Paired phones learn it the next time they connect.
 pub fn relay(url: &str) -> Result<()> {
     let off = matches!(url, "off" | "none" | "");
-    if !off && !(url.starts_with("wss://") || url.starts_with("ws://")) {
-        bail!("a relay address starts with wss:// (got {url})");
+    let url = if off { String::new() } else { crate::relay::parse_url(url)? };
+    // v4.10: a running daemon changes over by itself; an older one, or one
+    // that does not answer, reads its config when it starts.
+    let live = control::request(&json!({"cmd": "relay_set", "url": url}), CLI_TIMEOUT)
+        .is_ok_and(|r| r.get("ok").and_then(Value::as_bool) == Some(true));
+    if !live {
+        crate::config::set_relay(&url)?;
     }
-    let cfg = crate::config::set_relay(if off { "" } else { url })?;
     if off {
-        println!("Relay removed: phones connect on the local network only.");
+        println!("Relay off: phones connect on the local network only.");
     } else {
-        println!("Relay set to {}.", cfg.relay);
+        println!("Relay set to {url}.");
     }
-    // The daemon reads its config when it starts.
+    if live {
+        println!("`mewo status` shows whether it is connected.");
+        return Ok(());
+    }
     let restart = install::restart_command();
     let restarted = std::process::Command::new("sh")
         .arg("-c")

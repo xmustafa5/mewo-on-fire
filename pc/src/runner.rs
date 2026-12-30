@@ -262,6 +262,117 @@ pub fn spawn_visible(folder: &str, prompt: &str, model: Option<&str>, tag: &str,
     Err(format!("No window opened on {HERE} for the session"))
 }
 
+/// v4.11: a session that has ended goes on in a terminal window: the same
+/// conversation (`claude --resume`), with `prompt` as the next message when
+/// given. Permissions are asked for as usual. The pid of its Claude Code.
+/// `reads`: one that only explains (`explain`) gets no tools to edit files now either.
+pub fn resume(folder: &str, session: &str, prompt: Option<&str>, title: &str, reads: bool) -> Result<u32, String> {
+    ready()?;
+    let bin = claude_bin().ok_or_else(|| format!("Claude Code is not installed on {HERE}"))?;
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Err("Not a session id".to_string());
+    }
+    let mut args = vec!["--resume", session];
+    if reads {
+        args.push(NO_EDITS);
+    }
+    args.extend(prompt);
+    in_terminal(&bin, folder, &format!("resume-{}", session.chars().take(8).collect::<String>()), title, &args)
+}
+
+/// v4.12: a new session in a terminal window that explains something in
+/// `folder`. It has no tools to edit files, and asks before it runs
+/// anything that is not only reading: another session may be at work there.
+pub fn explain(folder: &str, prompt: &str, title: &str) -> Result<u32, String> {
+    ready()?;
+    let bin = claude_bin().ok_or_else(|| format!("Claude Code is not installed on {HERE}"))?;
+    in_terminal(&bin, folder, "explain", title, &explain_args(prompt))
+}
+
+/// With `=`: the option takes every word after it otherwise, the prompt too.
+const NO_EDITS: &str = "--disallowedTools=Edit,Write,NotebookEdit";
+
+fn explain_args(prompt: &str) -> [&str; 2] {
+    [NO_EDITS, prompt]
+}
+
+/// Claude Code with `args` in a terminal window of its own, in `folder`.
+/// Its pid.
+fn in_terminal(bin: &std::path::Path, folder: &str, tag: &str, title: &str, args: &[&str]) -> Result<u32, String> {
+    if !std::path::Path::new(folder).is_dir() {
+        return Err(format!("Its folder is gone: {folder}"));
+    }
+    let dir = paths::state_dir().join("runs");
+    let _ = fs::create_dir_all(&dir);
+    let base = format!("{tag}-{}", now_ms());
+    let (script, pid_file) = (dir.join(format!("{base}.sh")), dir.join(format!("{base}.pid")));
+    fs::write(&script, terminal_script(folder, args, title, &bin.to_string_lossy(), &pid_file.to_string_lossy())).map_err(|e| e.to_string())?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    }
+    open_terminal(&script.to_string_lossy())?;
+    for _ in 0..48 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(pid) = fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|p| *p != 0) {
+            return Ok(pid);
+        }
+    }
+    // A window that opens after all must not go on with it: by then it may
+    // have been opened another way. (Or it came just now: pid first, then
+    // the look for this file, so one of the two sees the other.)
+    let _ = fs::write(pid_file.with_extension("pid.late"), "");
+    if let Some(pid) = fs::read_to_string(&pid_file).ok().and_then(|t| t.trim().parse::<u32>().ok()).filter(|p| *p != 0) {
+        return Ok(pid);
+    }
+    Err(format!("No window opened on {HERE} for the session"))
+}
+
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn terminal_script(folder: &str, args: &[&str], title: &str, bin: &str, pid_file: &str) -> String {
+    // No control characters: they would end the title's escape sequence.
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let words: String = args.iter().map(|a| format!(" {}", quoted(a))).collect();
+    format!(
+        "#!/bin/sh\n# Mewo on Fire: a session opened from the console's Sessions view.\nexport PATH={}\necho $$ > {}\n[ -e {} ] && {{ echo 'This window opened too late. Press the button in the Mewo Console again.'; exit 1; }}\nprintf '\\033]0;%s\\007' {}\n{COLOURS}\ncd {} || exit 1\nexec {}{words}\n",
+        quoted(&session_path()), quoted(pid_file), quoted(&format!("{pid_file}.late")), quoted(&title), quoted(folder), quoted(bin)
+    )
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    /// The script itself, run with a stand-in for Claude Code.
+    #[test]
+    fn the_script_resumes_the_conversation_in_its_folder() {
+        let dir = std::env::temp_dir().join(format!("mewo-resume-{}/it's a folder", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (folder, pid) = (dir.to_string_lossy().into_owned(), dir.join("pid"));
+        let run = |args: &[&str]| {
+            let sh = terminal_script(&folder, args, "It's $(touch bad)\u{7}", "/bin/echo", &pid.to_string_lossy());
+            let out = Command::new("/bin/sh").arg("-c").arg(sh).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").rsplit('\u{7}').next().unwrap_or("").to_string()
+        };
+        assert_eq!(run(&["--resume", "5e55-01"]), "--resume 5e55-01");
+        assert_eq!(run(&["--resume", "5e55-01", "Try again"]), "--resume 5e55-01 Try again");
+        // What another session wrote is only text here, whatever is in it.
+        assert_eq!(run(&explain_args("Why \"$(touch bad)\" or `touch bad`; it's $HOME?")), "--disallowedTools=Edit,Write,NotebookEdit Why \"$(touch bad)\" or `touch bad`; it's $HOME?");
+        assert!(fs::read_to_string(&pid).unwrap().trim().parse::<u32>().is_ok());
+        // Given up on: a window that comes late starts nothing.
+        fs::write(dir.join("pid.late"), "").unwrap();
+        let sh = terminal_script(&folder, &["--resume", "5e55-01"], "x", "/bin/echo", &pid.to_string_lossy());
+        let late = Command::new("/bin/sh").arg("-c").arg(sh).output().unwrap();
+        assert!(!late.status.success() && !String::from_utf8_lossy(&late.stdout).contains("--resume"));
+        assert!(!dir.join("bad").exists() && !std::path::Path::new("bad").exists());
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+}
+
 /// A new session in a Mewo Session window, in `folder` (the home folder
 /// when empty), with `prompt` as its first message: what the console's
 /// New session, a flow step, the design notes and the phone open. Mewo

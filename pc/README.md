@@ -236,9 +236,21 @@ session (`claude -p`, the Agent SDKs) is never kept waiting for the
 console alone. When a paired PC does not confirm an answer within 6
 seconds, the card stays and says that the answer may still apply.
 
+**Sessions** lists the open sessions, those that need you first, with what
+each is doing now. Pick one to read along, answer its questions, write to it,
+and to: copy its questions or its last reply, **Try again** after an error,
+**Merge** its pull request, show its VS Code tab or terminal window, or
+**Cancel session**. Cancelling ends it as closing its window does and asks
+first; the conversation is kept, and **Open again** goes on with it in a new
+terminal window. **Explain it in a new session**, on a question, opens a new
+Claude Code window in the same folder: it checks the latest changes and
+explains the question and what each answer means. It cannot edit files, and
+the session that asks is not told. A session on a paired PC can only be
+answered and merged from here.
+
 **To send** lists the messages your sessions asked you to send to other
 people, from this PC and its paired PCs, grouped by person: pick a name to
-see only theirs. Each has Copy, Mark sent, Remove and Open session. See
+see only theirs. Each has Copy, Reply, Mark sent, Remove and Open session. See
 [Messages to send](#messages-to-send).
 
 **As a Mac app** (no browser, no server): [`console/`](console/) wraps the
@@ -338,6 +350,11 @@ mewo outbox off         # or: on (the default)
 Mewo on Fire never sends these itself. You copy one (or open it in its app
 from the phone) and mark it sent.
 
+When the person answers, press **Reply** on the message and paste what they
+wrote: it goes to the session that wrote the message, and Claude carries on
+from there. A message you marked sent is under **Show sent**. If the session
+is closed, **Reopen and send** opens it in VS Code first.
+
 It works by asking Claude, with every prompt you type, to mark such messages
 with a line that Markdown does not display. That costs about 240 tokens per
 prompt, in every Claude Code session on this PC. In a plain terminal the line
@@ -390,11 +407,14 @@ connect out to a small relay on the internet, which passes the (still
 encrypted) connection between them. This also works when the PC cannot be
 reached from the internet at all, which is the usual case at home.
 [`relay/`](../relay/) has the relay (free on Cloudflare, or on a machine of
-your own) and how to deploy it; then:
+your own) and how to deploy it. Then paste its address in the console: **Turn
+on**, next to "Relay off" at the bottom of the sidebar. Or in a terminal:
 
 ```sh
 mewo relay wss://mewo-on-fire-relay.<you>.workers.dev
 ```
+
+Either way it applies at once, without a restart of the daemon.
 
 **A VPN** — with [Tailscale](https://tailscale.com) on the PC and the phone,
 the daemon finds its Tailscale address by itself. For another VPN or a DNS

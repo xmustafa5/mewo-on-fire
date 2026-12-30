@@ -334,13 +334,13 @@ fn feature_words(slug: &str) -> String {
 fn busy(f: &Feature, sessions: &[Session]) -> Option<String> {
     sessions
         .iter()
-        .find(|s| s.feature == f.key && matches!(s.state.as_str(), "working" | "waiting"))
+        .find(|s| s.feature == f.key && !s.explains && matches!(s.state.as_str(), "working" | "waiting"))
         .map(|s| s.short.clone())
 }
 
 /// A session of this feature that started after `since` has finished.
 fn finished_since(f: &Feature, sessions: &[Session], since: u64) -> bool {
-    sessions.iter().any(|s| s.feature == f.key && s.last_ts > since && matches!(s.state.as_str(), "idle" | "ended"))
+    sessions.iter().any(|s| s.feature == f.key && !s.explains && s.last_ts > since && matches!(s.state.as_str(), "idle" | "ended"))
 }
 
 /// The run of `step` is still fresh: started under 15 minutes ago, so its
@@ -2064,5 +2064,19 @@ mod release_tests {
         let (auto, why) = next(&ws, &feature(mustafa()), &flow);
         assert!(!auto && why.contains("No PRD file"), "{why}");
         let _ = fs::remove_dir_all(&ws);
+    }
+}
+
+#[cfg(test)]
+mod explains_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_that_only_explains_holds_nothing_up() {
+        let f = Feature { key: "app/x".into(), ..Default::default() };
+        let one = |explains: bool, state: &str| vec![Session { short: "5e55".into(), feature: "app/x".into(), state: state.into(), last_ts: 9, explains, ..Default::default() }];
+        assert!(busy(&f, &one(false, "waiting")).is_some() && busy(&f, &one(true, "waiting")).is_none());
+        assert!(finished_since(&f, &one(false, "idle"), 1) && !finished_since(&f, &one(true, "idle"), 1));
+        assert!(policy::explains(&format!("{} Check", policy::EXPLAINS)) && !policy::explains("Explain the plan"));
     }
 }

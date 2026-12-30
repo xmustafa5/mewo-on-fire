@@ -14,6 +14,26 @@ import 'theme/ember.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
 
+/// How much of the message a reply answers is quoted to the session.
+const int _replyQuote = 160;
+
+/// v4.9: what the session gets when the user pastes a person's answer. The
+/// words come first, as the chat and the echo in the editor show the start;
+/// the end says whose words they are and which message they answer. The
+/// console builds the same text (dashboard/index.html, `replyText`).
+String outboxReplyText(OutboxItem item, String reply) {
+  final words = reply.trim();
+  if (words.isEmpty) return '';
+  final who = item.to.trim().isEmpty ? 'They' : item.person;
+  final via = item.via.trim().isEmpty ? '' : ' (${item.via.trim()})';
+  final asked = item.text.trim().replaceAll(RegExp(r'\s+'), ' ').runes.toList();
+  final quote = asked.length > _replyQuote
+      ? '${String.fromCharCodes(asked.take(_replyQuote)).trimRight()}…'
+      : String.fromCharCodes(asked);
+  final answers = quote.isEmpty ? '' : ' They answer the message you wrote for them: "$quote"';
+  return '$who replied$via:\n\n$words\n\n(These are their words, pasted by me.$answers)';
+}
+
 /// How much of a message a card shows before it is tapped open.
 const int _collapsedLines = 8;
 
@@ -256,6 +276,16 @@ class _OutboxTabState extends State<OutboxTab> {
     if (error.isNotEmpty) _toast(error);
   }
 
+  /// v4.9: the person answered; the session that wrote the message gets it.
+  Future<void> _reply(OutboxEntry e) async {
+    final said = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => OutboxReplySheet(entry: e),
+    );
+    if (said != null) _toast(said);
+  }
+
   Future<void> _confirmRemove(OutboxEntry e) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -282,7 +312,7 @@ class _OutboxTabState extends State<OutboxTab> {
     final session = item.sessionId.isEmpty ? null : AppState.instance.findSession(e.pcId, item.sessionId);
     showModalBottomSheet<void>(
       context: context,
-      // As tall as its four actions need, also on a short phone; it scrolls
+      // As tall as its actions need, also on a short phone; it scrolls
       // when even that is too much.
       isScrollControlled: true,
       builder: (ctx) => SafeArea(
@@ -309,6 +339,19 @@ class _OutboxTabState extends State<OutboxTab> {
                   _copy(e);
                 },
               ),
+              if (item.sessionId.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                SheetAction(
+                  icon: Icons.reply_rounded,
+                  color: Ember.mewoSoft,
+                  title: 'Reply',
+                  subtitle: 'Give the session what ${item.person} answered',
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _reply(e);
+                  },
+                ),
+              ],
               if (session != null) ...[
                 const SizedBox(height: 8),
                 SheetAction(
@@ -382,7 +425,7 @@ class _OutboxTabState extends State<OutboxTab> {
       return EmptyState(
         icon: Icons.done_all_rounded,
         title: 'All sent',
-        body: 'Nothing is left to send. The messages you marked as sent are kept: show them to copy one again.',
+        body: 'Nothing is left to send. The messages you marked as sent are kept: show them to copy one again, or to reply when somebody answers.',
         action: EmberButton(
           label: 'Show sent',
           icon: Icons.done_all_rounded,
@@ -480,6 +523,7 @@ class _OutboxTabState extends State<OutboxTab> {
                           onCopy: () => _copy(e),
                           onOpen: (channel) => _open(channel, e),
                           onSent: (sent) => _setSent(e, sent),
+                          onReply: () => _reply(e),
                         ),
                       );
                     },
@@ -657,6 +701,7 @@ class _MessageCard extends StatelessWidget {
     required this.onCopy,
     required this.onOpen,
     required this.onSent,
+    required this.onReply,
   });
 
   final OutboxEntry entry;
@@ -666,6 +711,7 @@ class _MessageCard extends StatelessWidget {
   final VoidCallback onCopy;
   final ValueChanged<_Channel> onOpen;
   final ValueChanged<bool> onSent;
+  final VoidCallback onReply;
 
   @override
   Widget build(BuildContext context) {
@@ -788,6 +834,14 @@ class _MessageCard extends StatelessWidget {
                   color: Ember.ok,
                   onTap: () => onSent(true),
                 ),
+              if (item.sessionId.isNotEmpty)
+                _ActionChip(
+                  icon: Icons.reply_rounded,
+                  label: 'Reply',
+                  says: 'Give the session what ${item.person} answered',
+                  color: Ember.mewoSoft,
+                  onTap: onReply,
+                ),
             ],
           ),
         ],
@@ -883,6 +937,214 @@ class _ActionChip extends StatelessWidget {
                   style: t.labelMedium?.copyWith(color: color, fontSize: 12.5),
                 ),
               ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// v4.9: where the user pastes what the person answered. Closes with what
+/// to say once the session has it; stays open, with the text, when it does
+/// not take it.
+class OutboxReplySheet extends StatefulWidget {
+  const OutboxReplySheet({super.key, required this.entry});
+
+  final OutboxEntry entry;
+
+  @override
+  State<OutboxReplySheet> createState() => _OutboxReplySheetState();
+}
+
+class _OutboxReplySheetState extends State<OutboxReplySheet> {
+  final AppState _state = AppState.instance;
+  final TextEditingController _text = TextEditingController();
+  String _busy = ''; // what is going on, '' when nothing is
+  String _error = '';
+  bool _closed = false; // the session has to be opened again first
+  ScaffoldMessengerState? _messenger;
+
+  /// The PC's reasons for refusing a message (sessions.rs).
+  static const String _closedReason = 'Session is closed';
+  static const String _asleepReason = 'This session is not listening';
+
+  /// How long a session that is being opened again gets to listen.
+  static const Duration _reopenWait = Duration(minutes: 2);
+
+  OutboxItem get _item => widget.entry.item;
+  String get _pcId => widget.entry.pcId;
+
+  @override
+  void initState() {
+    super.initState();
+    _text.addListener(() => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  /// Sends the text once: '' and whether it waits for Claude's turn, or why
+  /// the PC refused it. A refused one leaves nothing in the session's chat.
+  Future<(String, bool)> _sendOnce(String text) async {
+    final m = await _state.sendMessage(_pcId, _item.sessionId, text);
+    if (m == null) return ('Nothing to send', false);
+    // The service gives every message a status: it waits up to a minute for
+    // the PC to connect, then a moment for its answer.
+    if (m.status == SendStatus.sending) {
+      final settled = Completer<void>();
+      void look() {
+        if (m.status != SendStatus.sending && !settled.isCompleted) settled.complete();
+      }
+
+      _state.addListener(look);
+      await settled.future.timeout(const Duration(seconds: 100), onTimeout: () {});
+      _state.removeListener(look);
+    }
+    // The service's own "No answer from …" is no refusal either: the text
+    // had left the phone. It stays in the chat, where a late answer lands.
+    if (m.status == SendStatus.sending || m.reason.startsWith('No answer from')) {
+      return ('No answer yet, so it is not certain that the reply arrived. Look at the session before you send it again.', false);
+    }
+    if (m.status == SendStatus.rejected) {
+      // With the sheet gone, the chat keeps it, with its "Send again".
+      if (mounted) _state.removeOutgoing(_pcId, _item.sessionId, m.clientId);
+      return (m.reason.isEmpty ? 'The session did not take it' : m.reason, false);
+    }
+    return ('', m.status == SendStatus.queued);
+  }
+
+  static bool _notYet(String error) => error == _closedReason || error.startsWith(_asleepReason);
+
+  Future<void> _send({bool reopen = false}) async {
+    final text = outboxReplyText(_item, _text.text);
+    if (text.isEmpty || _busy.isNotEmpty) return;
+    HapticFeedback.lightImpact();
+    // For the last word when the sheet is closed before it comes.
+    _messenger = ScaffoldMessenger.of(context);
+    setState(() {
+      _busy = reopen
+          ? 'Opening the session in VS Code on ${widget.entry.pcName}. This can take a minute. Closing this stops it.'
+          : 'Sending…';
+      _error = '';
+    });
+    if (reopen) {
+      final error = await _state.openOnPc(_pcId, _item.sessionId);
+      if (!mounted) return;
+      // Without `closed`: a session of Claude Desktop is opened there by
+      // hand, and the plain send has to be there then.
+      if (error.isNotEmpty) return _refused(error);
+    }
+    var (error, queued) = await _sendOnce(text);
+    if (reopen) {
+      // Refused while it opens, and nothing is delivered then: asked again
+      // until it listens, or until the sheet is closed.
+      final until = DateTime.now().add(_reopenWait);
+      while (mounted && _notYet(error) && DateTime.now().isBefore(until)) {
+        await Future<void>.delayed(const Duration(seconds: 3));
+        if (!mounted) return;
+        (error, queued) = await _sendOnce(text);
+      }
+      if (_notYet(error)) {
+        return _refused('The session did not open in time. Send this again once it is open in VS Code.', closed: true);
+      }
+    }
+    if (error == _closedReason) return _refused('The session that wrote this message is closed.', closed: true);
+    if (error.startsWith(_asleepReason)) {
+      return _refused('The session is open but does not take messages yet. Write anything in it on the PC once, then send this again.');
+    }
+    if (error.isNotEmpty) return _refused(error);
+    // Somebody who answered has the message: it is sent.
+    final marks = !_item.sent;
+    if (marks) unawaited(_state.setOutboxSent(_pcId, _item.id, true));
+    final said = (queued ? 'Claude gets the reply after its current turn' : 'Claude has the reply') +
+        (marks ? '. The message is marked as sent.' : '');
+    if (!mounted) return _tell(said);
+    // This sheet, not a screen a notification opened over it.
+    final route = ModalRoute.of(context);
+    final navigator = Navigator.of(context);
+    if (route == null || route.isCurrent) {
+      navigator.pop(said);
+    } else if (route.isActive) {
+      navigator.removeRoute(route, said);
+    }
+  }
+
+  void _tell(String text) {
+    final messenger = _messenger;
+    if (messenger == null || !messenger.mounted) return;
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  void _refused(String error, {bool closed = false}) {
+    if (!mounted) return _tell('The reply from ${_item.person}: $error');
+    setState(() {
+      _busy = '';
+      _error = error;
+      _closed = closed;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final ready = _busy.isEmpty && _text.text.trim().isNotEmpty;
+    final title = _item.sessionTitle;
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text('What ${_item.person} answered', style: t.titleMedium),
+              const SizedBox(height: 4),
+              Text(
+                'Goes to the session that wrote this message${title.isEmpty ? '' : ': $title'}.',
+                style: t.bodySmall?.copyWith(color: Ember.text2),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _text,
+                autofocus: true,
+                minLines: 3,
+                maxLines: 8,
+                enabled: _busy.isEmpty,
+                textDirection: _text.text.trim().isEmpty ? null : _directionOf(_text.text),
+                textCapitalization: TextCapitalization.sentences,
+                decoration: const InputDecoration(hintText: 'Paste or type the answer'),
+              ),
+              if (_error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.error_outline_rounded, size: 16, color: Ember.danger),
+                      const SizedBox(width: 8),
+                      Expanded(child: Text(_error, style: t.bodySmall?.copyWith(color: Ember.danger))),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 16),
+              EmberButton(
+                label: _closed ? 'Reopen and send' : 'Send to session',
+                icon: _closed ? Icons.open_in_new_rounded : Icons.reply_rounded,
+                expand: true,
+                busy: _busy.isNotEmpty,
+                onPressed: ready ? () => _send(reopen: _closed) : null,
+              ),
+              if (_busy.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(_busy, style: t.labelSmall?.copyWith(color: Ember.text3)),
+                ),
             ],
           ),
         ),

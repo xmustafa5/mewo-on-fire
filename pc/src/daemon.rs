@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio::time::MissedTickBehavior;
 
 use crate::config::{self, now_ms, random_hex, Config, Device};
@@ -59,6 +59,9 @@ pub enum Push {
     Session(Session),
     /// v4.3: a message to send that is new, changed, or removed (`removed`).
     Outbox(outbox::Item),
+    /// v4.10: the addresses of this PC changed: a phone connects again to
+    /// learn them (`hosts` of `hello`).
+    Hosts,
 }
 
 /// What a new subscriber starts from (see subscribe_since).
@@ -90,6 +93,10 @@ pub struct AppState {
     pub console_seen: AtomicU64,
     /// Connected to the relay right now (see relay.rs).
     pub relay_up: AtomicBool,
+    /// v4.10: the relay in use, changed while the daemon runs (`set_relay`).
+    pub relay: watch::Sender<relay::Target>,
+    /// v4.10: why the relay is not connected; empty when it is, or is off.
+    pub relay_error: Mutex<String>,
     /// Pull requests by repository (prs.rs, v1.6).
     pub prs: prs::PrCache,
     /// The other PCs this one is paired with (peers.rs, v2.0).
@@ -164,6 +171,10 @@ pub async fn vscode_start(starts: Starts, cwd: String, client_id: String, done: 
 /// v4.0: opens session `id` in VS Code, in the folder it started in.
 pub async fn vscode_open(id: String, fallback_cwd: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        // v4.9: also one the daemon does not keep any more.
+        if crate::desktop::map().contains_key(&id) {
+            return Err("This session runs in Claude Desktop: open it there.".to_string());
+        }
         let cwd = crate::history::find(&id).map(|p| p.cwd).filter(|c| !c.is_empty()).unwrap_or(fallback_cwd);
         if cwd.is_empty() {
             return Err("The folder of this session is not known".to_string());
@@ -251,13 +262,21 @@ impl AppState {
     /// then update the session (`meta`: the hook's private fields).
     /// Broadcast happens under the store lock so subscribe_since() snapshots
     /// are consistent with the live stream.
-    /// Returns None when the event was dropped as a duplicate: a permission /
+    /// Returns None when the event was dropped: a reply that only waits for
+    /// its agents (v4.13), or a duplicate: a permission /
     /// elicitation notification for a session that has a pending request.
     /// v4.2: the requests keep that one, for give_back_request.
     pub fn emit(&self, ev: Event, meta: &Meta) -> Option<Event> {
         // v4.4: "waiting for your input", a minute after a turn that failed:
         // the phones know, and the session goes on showing that it failed.
-        let told = ev.kind == "needs_input" && ev.detail == "idle_prompt" && lock(&self.sessions).has_failed(&meta.session_id);
+        // v4.13: nor while it waits for its agents: it needs nothing.
+        let told = ev.kind == "needs_input" && ev.detail == "idle_prompt" && {
+            let sessions = lock(&self.sessions);
+            sessions.has_failed(&meta.session_id) || sessions.get(&meta.session_id).is_some_and(|s| s.agents > 0)
+        };
+        // v4.13: a reply that ended to wait for agents: not finished, and
+        // nobody is told so. Claude goes on when they report.
+        let waits = ev.kind == "stop" && meta.agents > 0;
         let duplicate = told
             || (ev.kind == "needs_input"
                 && matches!(ev.detail.as_str(), "permission_prompt" | "elicitation_dialog")
@@ -275,7 +294,7 @@ impl AppState {
             None
         };
         let end_reason = ev.detail.clone();
-        let stored = if duplicate {
+        let stored = if duplicate || waits {
             None
         } else {
             let mut store = lock(&self.store);
@@ -367,7 +386,7 @@ impl AppState {
                     "autopilot": st.autopilot,
                     "estimates": st.estimates,
                     "estimates_done": st.estimates_done,
-                    "build": {"on": st.build_auto, "parallel": if st.build_parallel == 0 { 2 } else { st.build_parallel }, "review": !st.build_no_review, "resume_at": st.build_resume_at, "within_hours": crate::clock::within_now(), "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended, "model": st.build_model, "close_done": if crate::tidy::supported() { json!(st.build_close_done) } else { Value::Null }},
+                    "build": {"on": st.build_auto, "parallel": if st.build_parallel == 0 { 2 } else { st.build_parallel }, "review": !st.build_no_review, "resume_at": st.build_resume_at, "within_hours": crate::clock::within_now(), "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended, "model": st.build_model, "hold": st.build_hold, "close_done": if crate::tidy::supported() { json!(st.build_close_done) } else { Value::Null }},
                     "log": st.log,
                     "released_at": st.released_at,
                     "closed_at": st.closed_at,
@@ -1123,6 +1142,24 @@ impl AppState {
         self.reconcile(&now);
     }
 
+    /// v4.13: a session whose agents have been silent for long is not
+    /// waiting for them any more: finished, and the phones hear of it.
+    pub async fn check_agents(&self) {
+        let waiting = lock(&self.sessions).waiting_long();
+        if waiting.is_empty() {
+            return;
+        }
+        let work = tokio::task::spawn_blocking(move || waiting.into_iter().filter(|(_, path)| sessions::agents_quiet(path)).map(|(id, _)| id).collect::<Vec<String>>());
+        let Ok(Ok(silent)) = tokio::time::timeout(Duration::from_secs(10), work).await else { return };
+        for id in silent {
+            let update = lock(&self.sessions).agents_gone(&id);
+            self.push_session(update.clone());
+            if let Some(s) = update {
+                self.tell(session_event(&s, "stop", "", "It was waiting for its agents, but they have done nothing for 30 minutes."));
+            }
+        }
+    }
+
     fn reconcile(&self, now: &presence::Presence) {
         let changed = {
             let mut sessions = lock(&self.sessions);
@@ -1215,6 +1252,7 @@ impl AppState {
                         unanswered: tr.unanswered,
                         // Fed below, with the title this read gives.
                         outbox: Vec::new(),
+                        last_step: tr.last_step,
                     };
                     let failure = self.apply_scan(&mut lock(&self.sessions), result, config::auto_continue());
                     if let Some(ev) = failure {
@@ -1302,6 +1340,24 @@ impl AppState {
         let (outcome, update) = sessions.retry(session_id, &format!("retry-{}", now_ms()));
         self.push_session(update);
         outcome
+    }
+
+    /// v4.11: the last step of each session (sessions.rs `steps`).
+    pub fn session_steps(&self) -> Vec<(String, Option<transcript::Step>, bool)> {
+        lock(&self.sessions).steps()
+    }
+
+    /// v4.11: the console's Cancel ended this session's process.
+    pub fn session_cancelled(&self, session_id: &str) {
+        let ended = {
+            let mut sessions = lock(&self.sessions);
+            let ended = sessions.cancelled(session_id);
+            self.push_session(ended.clone());
+            ended
+        };
+        if let Some(s) = ended {
+            self.cancel_session_requests(&s.short, "cancelled in the console");
+        }
     }
 
     /// An image of a session's chat (PROTOCOL.md v1.3): (media type, base64).
@@ -1397,11 +1453,40 @@ impl AppState {
     /// configured extras, then the relay (`wss://…`).
     pub fn hosts(&self) -> Vec<String> {
         let mut hosts = net::all_hosts(&self.config.extra_hosts);
-        let relay = relay::base_url(&self.config.relay);
+        let relay = self.relay.borrow().url.clone();
         if !relay.is_empty() {
             hosts.push(relay);
         }
         hosts
+    }
+
+    /// v4.10: turns the relay on at `url`, or off when it is empty, and saves
+    /// it. Applies at once: relay.rs connects anew, and the phones that are
+    /// connected do too, so they learn the address while they are at home.
+    pub fn set_relay(&self, url: &str) -> Result<()> {
+        let url = if url.trim().is_empty() { String::new() } else { relay::parse_url(url)? };
+        let cfg = config::set_relay(&url)?;
+        if self.use_relay(relay::Target::of(&cfg)) {
+            eprintln!("mewo: relay {}", if url.is_empty() { "off" } else { &url });
+        }
+        Ok(())
+    }
+
+    /// True when `target` is not the one in use already.
+    pub(crate) fn use_relay(&self, target: relay::Target) -> bool {
+        let changed = self.relay.send_if_modified(|now| {
+            let new = *now != target;
+            if new {
+                *now = target;
+                self.relay_up.store(false, Ordering::SeqCst);
+                lock(&self.relay_error).clear();
+            }
+            new
+        });
+        if changed {
+            let _ = self.tx.send(Push::Hosts);
+        }
+        changed
     }
 
     pub fn pair_payload(&self, code: &str) -> String {
@@ -1488,8 +1573,11 @@ impl AppState {
             "devices": device_count,
             "last_id": self.last_id(),
             "connected": self.connected.load(Ordering::SeqCst),
-            "relay": relay::base_url(&self.config.relay),
+            "relay": self.relay.borrow().url.clone(),
+            // v4.10: the address that is kept while it is off.
+            "relay_saved": config::saved_relay(),
             "relay_up": self.relay_up.load(Ordering::SeqCst),
+            "relay_error": lock(&self.relay_error).clone(),
             "pending": self.pending_count(),
             "sessions": session_count,
             "listening": listening,
@@ -1590,6 +1678,8 @@ async fn run_async() -> Result<()> {
         prs: prs::PrCache::default(),
         peers: peers::Peers::new(),
         starts: Arc::new(Mutex::new(Vec::new())),
+        relay: watch::Sender::new(relay::Target::of(&config)),
+        relay_error: Mutex::new(String::new()),
     });
     // v4.0: read Claude Code's history once now, so a phone's first look at
     // the projects does not wait for it.
@@ -1830,6 +1920,10 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
     let tries = |s: &policy::PlanSession| s.attempts.saturating_sub(if st.attempts_reset.contains(&s.n) { s.attempts } else { st.attempts_base.get(&s.n).copied().unwrap_or(0) });
     // v3.3: held sessions never start; the run's order comes first, then the plan's.
     let held = |n: u32| st.build_hold.contains(&n);
+    // v4.11: the same, read again right before something starts: `st` is
+    // from the start of this look, and a cancel holds a session back before
+    // it ends it.
+    let held_now = |n: u32| flow::get(ws, &f.key).build_hold.contains(&n);
     let mut ordered: Vec<&policy::PlanSession> = plan.sessions.iter().collect();
     ordered.sort_by_key(|s| st.build_order.iter().position(|n| *n == s.n).unwrap_or(usize::MAX));
     // Work hours: outside them, statuses still follow GitHub, but nothing starts.
@@ -1897,7 +1991,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             let dead_review = review_n.map(|n| { let p = review_pid_of(n); p != 0 && !runner::alive(p) }).unwrap_or(false);
             // v4.4: not while it is open somewhere else (VS Code) after its own window closed.
             let elsewhere = lock(&state.sessions).is_running(&x.id);
-            if ((dead_run || dead_review) && !elsewhere && quiet > 3 * min) || (x.state == "working" && quiet > 90 * min) {
+            if ((dead_run || dead_review) && !elsewhere && quiet > 3 * min) || (x.state == "working" && x.agents == 0 && quiet > 90 * min) {
                 let update = lock(&state.sessions).mark_idle(&x.id);
                 state.push_session(update);
             }
@@ -1922,8 +2016,9 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
     // Merge on pass (v2.9): a pull request whose review ended with PASS is
     // merged by the daemon itself, on your setting. Never one of a session
     // that is blocked, or whose review says that the merge waits.
+    // Nor of a held one (v4.11).
     if st.build_merge_on_pass {
-        for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty()) {
+        for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty() && !held_now(s.n)) {
             let Some(started) = st.reviews.get(&s.n).copied() else { continue };
             let review_pid = st.history.iter().rev().find(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(s.n as u64)).and_then(|j| j.data.get("pid").and_then(Value::as_u64)).unwrap_or(0) as u32;
             if review_pid != 0 && runner::alive(review_pid) {
@@ -1981,6 +2076,9 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
                     continue;
                 }
             }
+            if held_now(s.n) {
+                continue;
+            }
             let (folder, url) = (s.folder.clone(), s.pr_url.clone());
             let merged = tokio::task::spawn_blocking(move || prs::merge_pr(&folder, &url)).await.unwrap_or_else(|e| Err(e.to_string()));
             match merged {
@@ -2002,8 +2100,9 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         pid != 0 && runner::alive(pid)
     };
     // Pull requests open: a reviewer session for each, that merges.
+    // Not for a held one (v4.11): cancelled by hand, its pull request is the user's.
     if !st.build_no_review {
-        for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty()) {
+        for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty() && !held(s.n)) {
             // Its own session is still at work: it merges the pull request itself.
             if sessions.iter().any(|x| x.feature == f.key && x.plan_session == s.n && (x.state == "working" || x.retrying)) {
                 continue;
@@ -2014,7 +2113,8 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             }
             // v4.6: the last review, or the run that builds it (it merges
             // the pull request itself), may still wait for the internet.
-            let builds = || st.runs.iter().rev().find(|r| r.step == 9 && r.note == s.n.to_string()).is_some_and(|r| r.pid != 0 && runner::alive(r.pid));
+            // An idle window does not: one opened again by hand (v4.11).
+            let builds = || st.runs.iter().rev().find(|r| r.step == 9 && r.note == s.n.to_string()).is_some_and(|r| crate::tidy::at_work(r.pid));
             if config::auto_continue() && (review_alive(s.n) || (!st.build_attended && builds())) {
                 continue;
             }
@@ -2045,6 +2145,9 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
                         Err(_) => {}
                     }
                 }
+            }
+            if held_now(s.n) {
+                continue;
             }
             match runner::spawn(&folder, &prompt, None, &format!("{}-S{}-review", f.slug, s.n)) {
                 Ok(pid) => {
@@ -2082,6 +2185,10 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         if lives.iter().any(|x| matches!(x.state.as_str(), "working" | "waiting") || x.retrying) {
             continue; // busy, or asking you: the phone has the question; or waiting for the internet (v4.6)
         }
+        // v4.11: its conversation goes on in a window that was opened again by hand.
+        if headless_ended && lives.iter().any(|x| lock(&state.sessions).is_running(&x.id) && tokio::task::block_in_place(|| crate::reports::stands(&x.id, &f.key, s.n, last_run)).is_some_and(|d| d.own)) {
+            continue;
+        }
         let latest = lives.iter().map(|x| x.last_ts).max().unwrap_or(last_run);
         let nudged = st.nudged.get(&s.n).copied().unwrap_or(0);
         let finished: Option<&Session> = lives.iter().filter(|x| x.state == "finished").max_by_key(|x| x.last_ts).copied();
@@ -2099,6 +2206,9 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         let gone = headless_ended || lives.is_empty() || lives.iter().all(|x| x.state == "ended");
         let reminded_in_vain = nudged > 0 && now.saturating_sub(nudged) > 30 * min;
         if !(gone || reminded_in_vain) {
+            continue;
+        }
+        if held_now(s.n) {
             continue;
         }
         if tries(s) < 3 {
@@ -2130,13 +2240,15 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
     // gone: a Stop event lost in a daemon restart). Merged sessions never.
     let hook_running = |s: &policy::PlanSession| s.running && last_of(s.n).map(|r| r.pid == 0 || runner::alive(r.pid)).unwrap_or(true);
     // A window you watch stays open after its pull request: from then on it holds no slot.
-    let active = |s: &policy::PlanSession| s.effective != "merged" && (hook_running(s) || (live(s.n) && !(st.build_attended && s.effective == "review")) || (s.effective == "progress" && fresh(s.n)));
+    // Nor does one that was opened again by hand, once it is idle (v4.11).
+    let works = |s: &policy::PlanSession| if matches!(s.effective.as_str(), "review" | "blocked") { last_of(s.n).is_some_and(|r| crate::tidy::at_work(r.pid)) } else { live(s.n) };
+    let active = |s: &policy::PlanSession| s.effective != "merged" && (hook_running(s) || (works(s) && !(st.build_attended && s.effective == "review")) || (s.effective == "progress" && fresh(s.n)));
     let busy = plan.sessions.iter().filter(|s| active(s)).count();
     if busy >= parallel {
         return;
     }
     // Every session runs in its own worktree, so the only limit is `parallel`.
-    if let Some(s) = ordered.iter().copied().find(|s| s.effective == "ready" && !s.prompt.is_empty() && !fresh(s.n) && !live(s.n) && !held(s.n)) {
+    if let Some(s) = ordered.iter().copied().find(|s| s.effective == "ready" && !s.prompt.is_empty() && !fresh(s.n) && !live(s.n) && !held(s.n) && !held_now(s.n)) {
         if let Err(e) = start_build_session(&state, ws, f, s, &s.prompt, s.tier, &format!("Start session {}", s.n), st.build_attended).await {
             flow::update(ws, &f.key, |x| x.note(format!("Could not start session {}: {e}", s.n)));
         }
@@ -2349,6 +2461,7 @@ async fn sessions_loop(state: Arc<AppState>) {
         state.prune_sessions();
         state.refresh_sessions(None).await;
         state.check_presence().await;
+        state.check_agents().await;
     }
 }
 
@@ -2425,6 +2538,8 @@ pub(crate) fn test_state(name: &str) -> AppState {
         prs: prs::PrCache::default(),
         peers: peers::Peers::default(),
         starts: Arc::new(Mutex::new(Vec::new())),
+        relay: watch::Sender::new(relay::Target::default()),
+        relay_error: Mutex::new(String::new()),
     }
 }
 

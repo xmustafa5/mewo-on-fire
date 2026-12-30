@@ -27,10 +27,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::{StatusCode, Uri};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::Connector;
 
+use crate::config::Config;
 use crate::daemon::AppState;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -44,6 +45,40 @@ const CHUNK: usize = 32 * 1024;
 /// config, without a trailing slash.
 pub fn base_url(configured: &str) -> String {
     configured.trim().trim_end_matches('/').to_string()
+}
+
+/// The relay in use, and the key of this PC's place on it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Target {
+    /// `wss://…`; empty = no relay.
+    pub url: String,
+    pub key: String,
+}
+
+impl Target {
+    pub fn of(cfg: &Config) -> Target {
+        Target { url: base_url(cfg.active_relay()), key: cfg.relay_key.clone() }
+    }
+}
+
+/// v4.10: a relay address as a person has it: `wss://…`, the `https://…`
+/// that Cloudflare prints, or the name alone.
+pub fn parse_url(typed: &str) -> Result<String> {
+    let (scheme, rest) = match typed.trim().split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), base_url(rest)),
+        None => ("wss".to_string(), base_url(typed)),
+    };
+    let scheme = match scheme.as_str() {
+        "wss" | "https" => "wss",
+        "ws" | "http" => "ws",
+        _ => bail!("A relay address starts with wss://"),
+    };
+    let url = format!("{scheme}://{rest}");
+    let host_ok = url.parse::<Uri>().ok().and_then(|u| u.host().map(|h| !h.is_empty())).unwrap_or(false);
+    if !host_ok || rest.contains(['?', '#', '@']) {
+        bail!("This is not a relay address. It looks like wss://mewo-on-fire-relay.name.workers.dev");
+    }
+    Ok(url)
 }
 
 fn frame(id: u32, data: &[u8]) -> Message {
@@ -83,21 +118,34 @@ fn connector() -> Result<Connector> {
     Ok(Connector::Rustls(Arc::new(config)))
 }
 
-/// Stays connected to the configured relay for as long as the daemon runs.
+/// Stays connected to the relay in use for as long as the daemon runs, and
+/// follows it when it is changed or turned off (v4.10).
 pub async fn run(state: Arc<AppState>) {
-    let base = base_url(&state.config.relay);
-    if base.is_empty() {
-        return;
+    let mut target = state.relay.subscribe();
+    loop {
+        let now = target.borrow_and_update().clone();
+        tokio::select! {
+            // Dropping `keep` closes the connection and the phones on it.
+            _ = keep(&state, &now), if !now.url.is_empty() => {}
+            changed = target.changed() => if changed.is_err() {
+                return;
+            },
+        }
     }
+}
+
+/// Connects to `target` again and again; never returns.
+async fn keep(state: &Arc<AppState>, target: &Target) {
     let mut backoff = Duration::from_secs(1);
     loop {
         let started = Instant::now();
-        let result = session(&state, &base).await;
-        state.relay_up.store(false, Ordering::SeqCst);
-        match result {
-            Ok(()) => eprintln!("mewo: relay closed the connection"),
-            Err(e) => eprintln!("mewo: relay: {e:#}"),
-        }
+        let result = session(state, target).await;
+        let why = match result {
+            Ok(()) => "the relay closed the connection".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        eprintln!("mewo: relay: {why}");
+        report(state, target, false, why);
         if started.elapsed() > Duration::from_secs(30) {
             backoff = Duration::from_secs(1);
         }
@@ -106,11 +154,19 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
-async fn session(state: &Arc<AppState>, base: &str) -> Result<()> {
-    let url = format!(
-        "{base}/pc/{}/listen?key={}",
-        state.config.pc_id, state.config.relay_key
-    );
+/// How the connection to `target` is, for `status`; not when the relay was
+/// changed meanwhile, which reset both (held, so it cannot change in between).
+fn report(state: &AppState, target: &Target, up: bool, why: String) {
+    let now = state.relay.borrow();
+    if *now == *target {
+        state.relay_up.store(up, Ordering::SeqCst);
+        *state.relay_error.lock().unwrap_or_else(|e| e.into_inner()) = why;
+    }
+}
+
+async fn session(state: &Arc<AppState>, target: &Target) -> Result<()> {
+    let base = &target.url;
+    let url = format!("{base}/pc/{}/listen?key={}", state.config.pc_id, target.key);
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(20),
         tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(connector()?)),
@@ -119,7 +175,7 @@ async fn session(state: &Arc<AppState>, base: &str) -> Result<()> {
     .map_err(|_| anyhow!("no answer from {base}"))?
     .with_context(|| format!("connecting to {base}"))?;
     eprintln!("mewo: relay connected: {base}");
-    state.relay_up.store(true, Ordering::SeqCst);
+    report(state, target, true, String::new());
 
     let (mut sink, mut stream) = ws.split();
     // Everything the phones' connections send goes through here.
@@ -409,5 +465,69 @@ mod tests {
         assert_eq!(control_id(r#"{"open":7}"#, "close"), None);
         assert_eq!(control_id("nonsense", "open"), None);
         assert_eq!(base_url(" wss://relay.example/ "), "wss://relay.example");
+    }
+
+    #[test]
+    fn an_address_is_taken_as_a_person_has_it() {
+        let ok = |s: &str| parse_url(s).expect(s);
+        assert_eq!(ok("wss://relay.example"), "wss://relay.example");
+        assert_eq!(ok(" https://mewo.me.workers.dev/ "), "wss://mewo.me.workers.dev");
+        assert_eq!(ok("mewo.me.workers.dev"), "wss://mewo.me.workers.dev");
+        assert_eq!(ok("ws://127.0.0.1:8787"), "ws://127.0.0.1:8787");
+        assert_eq!(ok("wss://relay.example/mewo"), "wss://relay.example/mewo");
+        for bad in ["", "wss://", "ftp://relay.example", "not an address", "wss://relay.example/?key=1", "wss://me@relay.example"] {
+            assert!(parse_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    async fn until(what: &str, ok: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not in time: {what}");
+    }
+
+    /// v4.10: on, off and to a dead address, without a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_daemon_follows_the_relay_while_it_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bound");
+        let url = format!("ws://{}", listener.local_addr().expect("an address"));
+        let pcs: Pcs = Arc::default();
+        let relay = pcs.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(serve_one(tcp, relay.clone()));
+            }
+        });
+        let mut state = crate::daemon::test_state("relay-live");
+        state.config.pc_id = "0123456789abcdef".to_string();
+        let state = Arc::new(state);
+        let to = |url: &str| Target { url: url.to_string(), key: "k".repeat(48) };
+        let up = || state.relay_up.load(Ordering::SeqCst);
+        let error = || state.relay_error.lock().unwrap().clone();
+        let listening = || lock(&pcs).get("0123456789abcdef").is_some_and(|pc| pc.host.is_some());
+        tokio::spawn(run(state.clone()));
+        assert!(!state.hosts().iter().any(|h| h.contains("://")));
+
+        assert!(state.use_relay(to(&url)));
+        until("connected", || up() && listening()).await;
+        assert!(state.hosts().contains(&url) && error().is_empty());
+        // The same again is no change: nobody is disconnected for it.
+        assert!(!state.use_relay(to(&url)) && up());
+
+        assert!(state.use_relay(Target::default()));
+        until("off", || !up() && !listening()).await;
+        assert!(!state.hosts().contains(&url) && error().is_empty());
+
+        assert!(state.use_relay(to("ws://127.0.0.1:1")));
+        until("the reason", || !error().is_empty()).await;
+        assert!(!up());
+
+        assert!(state.use_relay(to(&url)));
+        until("connected again", || up() && listening()).await;
+        assert!(error().is_empty());
     }
 }

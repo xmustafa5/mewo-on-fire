@@ -191,6 +191,13 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                 // v2.5: the open notes of a design go to the session that made
                 // it, as one review message; to a new session when that one
                 // is gone. `dry` only shows the message.
+                // v4.9: a person's answer for a session of another PC goes as
+                // a phone's message does, which a daemon of any version takes.
+                "session_send" if is_for_peer(&state, &req) => {
+                    let s = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let frame = json!({"type": "send", "session_id": s("id"), "text": s("text")});
+                    peer_sent(&state.peers.forward(&s("pc_id"), frame).await)
+                }
                 "session_send" => {
                     let id = req.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                     let text = req.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -208,6 +215,15 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                         _ => json!({"ok": true}),
                     }
                 }
+                // v4.11: the console's Sessions view (desk.rs).
+                "session_live" => tokio::task::block_in_place(|| crate::desk::live(&state)),
+                "session_open" => crate::desk::open(&state, req.get("id").and_then(Value::as_str).unwrap_or("")).await,
+                "session_cancel" => {
+                    let seen = req.get("seen").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+                    crate::desk::cancel(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), seen).await
+                }
+                "session_explain" => crate::desk::explain(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), req.get("text").and_then(Value::as_str).unwrap_or("")).await,
+                "session_resume" => crate::desk::resume(&state, req.get("id").and_then(Value::as_str).unwrap_or(""), req.get("retry").and_then(Value::as_bool).unwrap_or(false)).await,
                 "notes_send" => {
                     let artifact = req.get("artifact").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let all = notes::list(&artifact);
@@ -387,6 +403,7 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
                     "mewo: event #{} {} [{}] {}",
                     stored.id, stored.kind, stored.project, stored.detail
                 ),
+                None if kind == "stop" => eprintln!("mewo: session {session} waits for {} background agents", meta.agents),
                 None => eprintln!(
                     "mewo: dropped needs_input for session {session} (request pending)"
                 ),
@@ -492,6 +509,13 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
             }
             json!({"ok": true, "on": crate::config::auto_continue()})
         }
+        // v4.10: the relay from the console: an address turns it on, an
+        // empty one off. `status` says whether it is connected.
+        "relay_set" => match req.get("url").and_then(Value::as_str).map(|url| state.set_relay(url)) {
+            Some(Ok(())) => json!({"ok": true, "relay": state.relay.borrow().url.clone()}),
+            Some(Err(e)) => json!({"ok": false, "error": format!("{e:#}")}),
+            None => json!({"ok": false, "error": "url missing"}),
+        },
         // v4.6: `mewo headless` about its own run.
         "reconnect" => {
             let meta = Meta::from_request(req);
@@ -707,6 +731,17 @@ fn finished_session(req: &Value, resp: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// v4.9: a peer's `send_result` as the reply to `session_send`. What
+/// `forward` says itself (not connected, no answer) stays as it is.
+fn peer_sent(reply: &Value) -> Value {
+    let s = |k: &str| reply.get(k).and_then(Value::as_str).unwrap_or("");
+    match s("status") {
+        how @ ("delivered" | "queued") => json!({"ok": true, "how": how}),
+        "rejected" => json!({"ok": false, "error": s("reason")}),
+        _ => json!({"ok": false, "error": if s("error").is_empty() { "No answer" } else { s("error") }}),
+    }
+}
+
 /// A request carrying another PC's `pc_id` (v2.0).
 fn is_for_peer(state: &AppState, req: &Value) -> bool {
     // The peer list itself is managed here, never forwarded.
@@ -871,6 +906,17 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
             Some(f) if req.get("close_done").is_some() => match req.get("close_done").and_then(Value::as_bool) {
                 Some(on) => crate::tidy::set(&ws, &f, on),
                 None => json!({"ok": false, "error": "close_done is true or false"}),
+            },
+            // v4.11: a session that was held back is the autopilot's again.
+            Some(f) if req.get("unhold").is_some() => match req.get("unhold").and_then(Value::as_u64) {
+                Some(n) => {
+                    flow::update(&ws, &f.key, |x| {
+                        x.build_hold.retain(|h| u64::from(*h) != n);
+                        x.note(format!("Session {n} given back to the autopilot"));
+                    });
+                    json!({"ok": true})
+                }
+                None => json!({"ok": false, "error": "unhold is a session number"}),
             },
             // So is the model of the sessions still to start.
             Some(f) if req.get("model").is_some() => match req.get("model").and_then(Value::as_str) {
@@ -1098,7 +1144,11 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
             // a Mewo session window; the plan says In progress and the run is remembered. Never Claude Desktop.
             let title = format!("Start session {n}");
             match tokio::runtime::Handle::current().block_on(crate::daemon::start_build_session(state, &ws, &f, &ps, &ps.prompt, ps.tier, &title, true)) {
-                Ok(pid) => json!({"ok": true, "folder": ps.folder, "pid": pid}),
+                Ok(pid) => {
+                    // v4.11: started by hand, so no longer held back (Cancel does that).
+                    flow::update(&ws, &f.key, |x| x.build_hold.retain(|h| *h != n));
+                    json!({"ok": true, "folder": ps.folder, "pid": pid})
+                }
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -1863,6 +1913,49 @@ mod tests {
         serde_json::from_str(reply.trim()).unwrap()
     }
 
+    /// v4.13: the hooks as Claude Code 2.1.358 runs them around an agent in
+    /// the background: one "finished", when the agent has reported.
+    #[tokio::test]
+    async fn a_reply_that_waits_for_its_agents_is_not_told_as_finished() {
+        let name = "control-agents";
+        let dir = crate::daemon::test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(test_state(name));
+        let id = "5e550000-0000-4000-8000-000000000013";
+        let hook = |mut v: Value| {
+            v["session_id"] = json!(id);
+            v["cwd"] = json!("/w/shop");
+            hook::map_request(&v).expect("forwarded")
+        };
+        let stop = |text: &str, tasks: Value| hook(json!({"hook_event_name": "Stop", "last_assistant_message": text, "background_tasks": tasks}));
+        let shown = || state.find_session(id).map(|s| (s.state, s.agents, s.last_text)).unwrap();
+        let is = |state: &str, agents: u32, text: &str| (state.to_string(), agents, text.to_string());
+        let running = json!([{"id": "a9d40719898bbf959", "type": "subagent", "status": "running", "description": "Run sleep 25", "agent_type": "general-purpose"}]);
+        let first = state.last_id();
+        let ok = json!({"ok": true});
+
+        assert_eq!(over_the_socket(&state, hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}))).await, ok);
+        assert_eq!(over_the_socket(&state, stop("WAITING", running)).await, ok);
+        assert_eq!(shown(), is("working", 1, "WAITING"));
+        // A minute later: Claude Code says it waits for you. It does not.
+        let idle = hook(json!({"hook_event_name": "Notification", "message": "Claude is waiting for your input", "notification_type": "idle_prompt"}));
+        assert_eq!(over_the_socket(&state, idle.clone()).await, ok);
+        assert_eq!(shown(), is("working", 1, "WAITING"));
+        assert_eq!(state.last_id(), first, "nobody is told");
+        // It reports: Claude goes on, and is done.
+        assert_eq!(over_the_socket(&state, hook(json!({"hook_event_name": "UserPromptSubmit", "prompt": "<task-notification>"}))).await, ok);
+        assert_eq!(shown(), is("working", 0, "WAITING"));
+        assert_eq!(over_the_socket(&state, stop("FINISHED", json!([]))).await, ok);
+        assert_eq!(shown(), is("idle", 0, "FINISHED"));
+        assert_eq!(state.last_id(), first + 1);
+        // Then it does wait for you.
+        assert_eq!(over_the_socket(&state, idle).await, ok);
+        assert_eq!(shown().0, "waiting");
+        assert_eq!(state.last_id(), first + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn the_stop_hook_of_a_reply_lists_its_messages_to_send_with_nobody_polling() {
         let name = "control-stop-scan";
@@ -1904,6 +1997,17 @@ mod tests {
         assert_eq!((list[0].session_id.as_str(), list[0].project.as_str()), (id, "shop"));
         assert_eq!(state.find_session(id).map(|s| s.state), Ok("ended".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peers_word_on_a_persons_answer_is_the_reply_to_session_send() {
+        let sent = |status: &str, reason: &str| peer_sent(&json!({"type": "send_result", "client_id": "hub-1-ab", "status": status, "reason": reason}));
+        assert_eq!(sent("delivered", ""), json!({"ok": true, "how": "delivered"}));
+        assert_eq!(sent("queued", ""), json!({"ok": true, "how": "queued"}));
+        assert_eq!(sent("rejected", "Session is closed"), json!({"ok": false, "error": "Session is closed"}));
+        // What the hub says itself, and a reply that says nothing.
+        assert_eq!(peer_sent(&json!({"ok": false, "error": "No answer from office"})), json!({"ok": false, "error": "No answer from office"}));
+        assert_eq!(peer_sent(&json!({})), json!({"ok": false, "error": "No answer"}));
     }
 
     #[test]

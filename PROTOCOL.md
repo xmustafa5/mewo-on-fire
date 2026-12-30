@@ -378,8 +378,8 @@ are and how the phone picks one.
 2. the PC's Tailscale addresses: IPv4 in `100.64.0.0/10` on any interface;
 3. `extra_hosts` of `config.json` (`["mac.example.ts.net", "10.8.0.2"]`):
    other VPN addresses, or DNS names;
-4. the relay of `config.json` (`relay`, set with `mewo relay <url>`), as
-   its URL: `wss://relay.example`. See "Relay" below.
+4. the relay of `config.json` (`relay`, set with `mewo relay <url>` or in the
+   console, v4.10; not while `relay_off` is true), as its URL: `wss://relay.example`. See "Relay" below.
 
 mDNS still advertises LAN addresses only.
 
@@ -2094,3 +2094,118 @@ words "Try again" as the user's message, so the same conversation goes on.
   turn. This PC's sessions only, not a paired PC's.
 - Phone: an ordinary `send` (v1.2) with the text "Try again". Nothing new on
   the wire; the app now reads `retrying`.
+
+# v4.9 — a person's answer
+
+Each message of the list has a **Reply** button, in the console and on the
+phone: the user pastes what the person answered, and the session that wrote
+the message (`session_id` of the OutboxItem) gets it as the user's message.
+Mewo on Fire does not read the other person's reply anywhere itself.
+
+The client builds the text, the same in both:
+
+```text
+Ahmed Ali replied (WhatsApp):
+
+Signed, go ahead.
+
+(These are their words, pasted by me. They answer the message you wrote for them: "Hi Ahmed, the PRD is ready…")
+```
+
+Without a channel the brackets are left out; without a name it says "They".
+The quote is on one line, cut at 160 characters. Once the session has taken
+the text, an unsent message is marked sent (`outbox_set`).
+
+- Phone: an ordinary `send` (v1.2). Nothing new on the wire.
+- Console: control command `{"cmd": "session_send", "id", "text"}` →
+  `{"ok": true, "how": "delivered"|"queued"}` or `{"ok": false, "error"}`.
+  With a peer's `pc_id` the hub sends that PC a `send` and answers in this
+  form with its `send_result`.
+- A closed session refuses it ("Session is closed"). **Reopen and send**
+  opens it in VS Code (`open_on_pc`, `vscode_open`, v4.0) and sends again
+  until the session listens, for at most two minutes. A paired PC's session
+  is reopened on that PC, a Claude Desktop session in Claude.
+
+# v4.10 — the relay in the console
+
+The relay (v1.4) is turned on and off in the console, and a running daemon
+changes over without a restart.
+
+- Control command `{"cmd": "relay_set", "url"}` → `{"ok": true, "relay"}` or
+  `{"ok": false, "error"}`. An address turns it on: `wss://…`, the
+  `https://…` that Cloudflare prints, or the name alone (`ws://` and
+  `http://` stay without TLS). An empty one turns it off; `config.json` keeps
+  the address and says `relay_off: true`. `mewo relay` sends the same command.
+- `status` has `relay_saved` (the address that is kept, `""` when there never
+  was one; absent from older daemons) and `relay_error` (why it is not
+  connected, `""` while it connects, is connected or is off).
+- When the relay changes, the daemon closes the connections of its phones and
+  paired PCs. They connect again by themselves, and the new `hello` has the
+  new `hosts`. Nothing new on the wire.
+- `mewo dashboard` takes the command from its own page only.
+
+# v4.11 — the Sessions view
+
+The console has a **Sessions** view: the open sessions with what each is doing
+now, and what can be done to one. Control commands only; nothing new on the
+wire to a phone or a paired PC. This PC's sessions only.
+
+- `{"cmd": "session_live"}` → `{"ok": true, "live": {"<id>": {"place"?,
+  "step"?: {"ts", "tool", "text"}, "blank"?}}}`. `place` is where it runs:
+  `vscode`, `desktop`, `terminal` or `background` (no window); with `"show":
+  false` that window cannot be brought forward (a terminal on Linux). `step` is the
+  last thing it did in this turn. `blank`: opened, nothing asked yet. The page
+  asks every three seconds while the view is open.
+- `{"cmd": "session_open", "id"}` → `{"ok": true, "place"}`: brings its window
+  forward (the VS Code tab, or the terminal window). Refused for one without a
+  window and for one that has ended.
+- `{"cmd": "session_cancel", "id", "seen"?}` ends it, as closing its window
+  does (SIGTERM). Without `seen`, or when a doubt is new since, nothing is done
+  and the answer is `{"ok": true, "ask": true, "doubts": [text]}`: the page
+  shows them and sends them back as `seen`. Then `{"ok": true, "cancelled":
+  true}`; the session is `ended` with the outcome `stopped`. A session of a
+  plan is put in `build_hold`: the autopilot does not start it again, and (new)
+  neither checks nor merges the pull request of a held session; a check that
+  runs is ended with it. Starting it by hand takes it out, and so does
+  `{"cmd": "build_set", …, "unhold": n}` (**Give back to autopilot**), which
+  changes nothing else about the build. The held ones are in a feature's
+  `flow.build.hold`. It stays held when it did not end within ten seconds.
+- `{"cmd": "session_resume", "id", "retry"?}`: a session that has ended goes on
+  in a new terminal window (`claude --resume`), in the same conversation and
+  with Claude Code's ordinary permissions. With `retry` it is told "Try again".
+  Refused while it is open, or while Mewo or the autopilot restarts it itself.
+  A plan session's run goes on under the new pid.
+- `chat` (v1.2) is now also open to the page.
+- The page's server answers a POST only to its own page (403 to others): until
+  now another website open in the same browser could send commands to it.
+  What a session published (`/artifact/`) is served with a sandbox policy, and
+  the Mac app listens to its main frame only, so its scripts cannot either.
+
+# v4.12 — a question explained by a new session
+
+- Control command `{"cmd": "session_explain", "id", "text"}` → `{"ok": true}`
+  or `{"ok": false, "error"}`. A new Claude Code session opens in a terminal
+  window, in the folder of session `id`, checks the latest changes there and
+  explains `text`: what the session asks with its options, or its last reply
+  (cut at 12000 characters). Mewo writes the first message around it.
+- It has no tools to edit files (`--disallowedTools`) and Claude Code's
+  ordinary permissions. The session that asks is not told or answered.
+- Mewo knows it by the start of its first message and counts it to the
+  feature, never to a plan session: the autopilot leaves it alone.
+- This PC's sessions only. Console only; nothing new on the wire.
+
+# v4.13 — a session that waits for its agents is at work
+
+- Claude can start agents in the background, end its reply and go on when they
+  report. The Stop hook lists what still runs (`background_tasks`). While a
+  subagent or a workflow is among it, the session stays `working` and carries
+  `agents`: how many it waits for (left out when 0). Background shell commands
+  do not count: a dev server never ends.
+- Such a reply makes no `stop` event, and the "waiting for your input" note
+  that may follow makes no `needs_input` event. The reply that ends with no
+  agents running does, as before.
+- Agents that have written nothing for 30 minutes are not waited for any more:
+  the session is `idle`, with a `stop` event. They were stopped by hand, or
+  died.
+- An app from before ignores `agents` and shows Working. A Claude Code that
+  does not send `background_tasks` works as before.

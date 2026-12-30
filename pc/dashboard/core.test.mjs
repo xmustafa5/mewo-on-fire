@@ -208,6 +208,20 @@ test('eventPasses: cleared feed, range, hidden session', () => {
   assert.equal(C.eventPasses(E('1', { session_id: undefined }), f, NOW, new Set(['a']), 0), true);
 });
 
+test('panelWidth: limits, and sticking to the original width', () => {
+  const { home, min, max } = C.PANEL_W.side;
+  assert.equal(C.panelWidth('side', 5, C.STICK), min);
+  assert.equal(C.panelWidth('side', 5000, C.STICK), max);
+  assert.equal(C.panelWidth('side', home + C.STICK, C.STICK), home);
+  assert.equal(C.panelWidth('side', home + C.STICK + 1, C.STICK), home + C.STICK + 1);
+  assert.equal(C.panelWidth('side', home + 5, 0), home + 5);
+});
+
+test('normPrefs keeps the widths that differ from the original ones', () => {
+  assert.deepEqual(C.normPrefs({ widths: { side: 280, inspector: 9999, other: 5 } }).widths, { side: 280, inspector: C.PANEL_W.inspector.max });
+  assert.equal(C.normPrefs({ widths: { side: C.PANEL_W.side.home, inspector: 'wide' } }).widths, undefined);
+});
+
 test('eventPasses: project, computer and search; status does not apply', () => {
   assert.equal(C.eventPasses(E('1'), F({ projects: ['mobile'] }), NOW, null, 0), true);
   assert.equal(C.eventPasses(E('1'), F({ projects: ['pc'] }), NOW, null, 0), false);
@@ -799,4 +813,93 @@ test('Merge: only an open pull request, and the question says what speaks agains
   assert.match(C.mergeQuestion(s, { base: 'feature/x', number: 61, doubts: [] }), /#61 of session 19 .* into feature\/x\?[^]*nothing blocks it/);
   const q = C.mergeQuestion(s, { base: 'feature/x', number: 61, doubts: ['It is a draft.', 'No review has checked it.'] });
   assert.match(q, /• It is a draft\.\n• No review/); assert.doesNotMatch(q, /nothing blocks/);
+});
+
+// ---------- Reply: a person's answer for the session (v4.9) ----------
+
+test('replyText: the answer first, then whose words they are and what they answer', () => {
+  const it = { to: ' Ahmed  Ali ', via: 'WhatsApp', text: 'Hi Ahmed,\n\nthe PRD is ready.' };
+  assert.equal(C.replyText(it, '  Signed.\nGo ahead. \n'), 'Ahmed Ali replied (WhatsApp):\n\nSigned.\nGo ahead.\n\n(These are their words, pasted by me. They answer the message you wrote for them: "Hi Ahmed, the PRD is ready.")');
+  assert.equal(C.replyText({ text: '' }, 'Yes'), 'They replied:\n\nYes\n\n(These are their words, pasted by me.)');
+  assert.ok(C.replyText({ to: 'أحمد علي', via: 'واتساب', text: 'مرحبا' }, 'تم التوقيع').startsWith('أحمد علي replied (واتساب):\n\nتم التوقيع\n\n'));
+  for (const nothing of ['', '  \n ', null, undefined]) assert.equal(C.replyText(it, nothing), '');
+});
+
+test('replyText: a long message is quoted by its start, never cut inside a character', () => {
+  const quoted = (text) => C.replyText({ to: 'A', text }, 'ok').match(/for them: "(.*)"\)$/)[1];
+  assert.equal(quoted('x'.repeat(160)), 'x'.repeat(160));
+  assert.equal(quoted('🙏'.repeat(161)), '🙏'.repeat(160) + '…');
+});
+
+test('replyRefusal tells the closed, the not listening and the uncertain apart', () => {
+  assert.equal(C.replyRefusal('Session is closed'), 'closed');
+  assert.equal(C.replyRefusal('This session is not listening — run `mewo install` on the PC and send a message from the PC once'), 'asleep');
+  for (const e of ['', undefined, 'No answer from the Mac app', 'No answer from office', 'The daemon did not answer', 'The console process did not answer', 'Resource temporarily unavailable (os error 35)']) assert.equal(C.replyRefusal(e), 'unsure', String(e));
+  for (const e of ['The daemon is not running', 'office is not connected', 'not a console command', 'Claude is running agents at high effort — read-only until it finishes']) assert.equal(C.replyRefusal(e), 'no', e);
+});
+
+test('relayState: off, connected, connecting, and down once there is a reason', () => {
+  const words = (d) => C.relayState(d)[1];
+  assert.equal(words(null), 'off');
+  assert.equal(words({ relay: '' }), 'off');
+  assert.equal(words({ relay: 'wss://r', relay_up: true, relay_error: '' }), 'connected');
+  assert.equal(words({ relay: 'wss://r', relay_up: false, relay_error: '' }), 'connecting…');
+  assert.equal(words({ relay: 'wss://r', relay_up: false, relay_error: 'no answer' }), 'down');
+  // An older daemon gives no reason.
+  assert.equal(words({ relay: 'wss://r', relay_up: false }), 'down');
+});
+
+// ---------- the Sessions view (v4.11) ----------
+
+test('deskGroups: what needs you first, then at work, broken off, still open; closed only when asked', () => {
+  const list = [
+    S('idle'), S('old', { state: 'ended', last_ts: NOW - 2 * DAY }), S('shut', { state: 'ended' }), S('work', { state: 'working' }),
+    S('ask', { state: 'waiting' }), S('prompt', { state: 'working', last_ts: NOW }), S('err', { outcome: 'failed' }),
+    S('crash', { state: 'ended', outcome: 'gone' }), S('oldcrash', { state: 'ended', outcome: 'gone', last_ts: NOW - 2 * DAY }), S('halt', { outcome: 'stopped' }),
+  ];
+  const show = (closed) => C.deskGroups(list, new Set(['prompt']), NOW, closed).map((g) => [g.key, ids(g.sessions)]);
+  assert.deepEqual(show(false), [['needs', ['prompt', 'ask']], ['working', ['work']], ['failed', ['crash', 'err']], ['idle', ['halt', 'idle']]]);
+  assert.deepEqual(show(true).at(-1), ['closed', ['shut']]);
+  assert.deepEqual(C.deskGroups([], new Set(), NOW, true), []);
+});
+
+test('deskActions: what can be done follows the state and the place', () => {
+  const a = (o, place = '') => C.deskActions(S('x', o), place);
+  assert.deepEqual(a({ state: 'working' }, 'terminal'), { retry: '', reopen: false, cancel: true, show: 'terminal', write: true });
+  assert.equal(a({ state: 'working' }, 'background').show, '');
+  assert.equal(a({ outcome: 'failed', listening: true }, 'vscode').retry, 'wake');
+  // Failed, but nothing listens: its own window is the way.
+  assert.deepEqual([a({ outcome: 'failed' }, 'vscode').retry, a({ outcome: 'failed' }, 'vscode').write], ['', false]);
+  for (const outcome of ['failed', 'gone', 'restart']) assert.equal(a({ state: 'ended', outcome }).retry, 'resume', outcome);
+  assert.deepEqual([a({ state: 'ended', outcome: 'stopped' }).retry, a({ state: 'ended', outcome: 'stopped' }).reopen], ['', true]);
+  // Mewo sees to it by itself.
+  assert.equal(a({ state: 'ended', outcome: 'failed', retrying: true }).retry, '');
+  assert.equal(a({ state: 'ended' }).cancel, false);
+  assert.equal(a({ state: 'working', read_only: true }).write, false);
+  assert.equal(a({ window: 12 }, 'terminal').show, 'window');
+  assert.equal(a({ desktop: 'local_1' }).show, 'desktop');
+  // Nothing on another computer's session.
+  assert.deepEqual(a({ state: 'working', peer: true }, 'terminal'), { retry: '', reopen: false, show: '', cancel: false, write: false });
+});
+
+test('requestText: the question with its options, or what is asked for', () => {
+  const q = { kind: 'question', title: 'Question', questions: [{ question: 'Which one?', options: [{ label: 'A', description: 'the first' }, 'B'] }, { question: 'And?', multiSelect: true, options: [] }] };
+  assert.equal(C.requestText(q), 'Which one?\n1. A: the first\n2. B\n\nAnd? (more than one can be picked)');
+  assert.equal(C.requestText({ kind: 'permission', title: 'Run a command', tool: 'Bash', detail: 'npm test' }), 'Run a command\nBash\nnpm test');
+  assert.equal(C.requestText({ kind: 'plan', title: 'Plan', detail: 'Plan' }), 'Plan');
+  assert.equal(C.requestText(null), '');
+});
+
+test('cancelQuestion: says what is lost, and never offers "Cancel" as the way to cancel', () => {
+  const q = C.cancelQuestion({ id: 'a', title: 'Fix login' }, { doubts: ['It is blocked.', 'It is still at work.'] });
+  assert.match(q, /^End the session "Fix login" now\?/); assert.match(q, /• It is blocked\.\n• It is still at work\./); assert.match(q, /OK ends it\.$/);
+  assert.doesNotMatch(C.cancelQuestion({ id: 'a' }, {}), /•|[Cc]ancel/);
+});
+
+test('agentsNote: only while it waits for its agents (v4.13)', () => {
+  assert.equal(C.agentsNote(S('a', { state: 'working', agents: 1 })), 'Waiting for 1 agent');
+  assert.equal(C.agentsNote(S('a', { state: 'working', agents: 2 })), 'Waiting for 2 agents');
+  assert.equal(C.agentsNote(S('a', { state: 'working' })), '');
+  assert.equal(C.agentsNote(S('a', { state: 'waiting', agents: 2 })), '');
+  assert.equal(C.deskGroup(S('a', { state: 'working', agents: 2 }), new Set(), NOW, false), 'working');
 });
