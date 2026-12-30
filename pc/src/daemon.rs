@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -1861,9 +1861,11 @@ async fn flow_loop(state: Arc<AppState>) {
                     continue;
                 }
                 let mut prs: Vec<Value> = Vec::new();
+                let mut known = true;
                 for repo in &f.fetched_repos {
                     let dir = ws.join(repo).to_string_lossy().into_owned();
                     prs.extend(state.prs.list_base(&dir, &f.branch).await);
+                    known &= state.prs.knows_base(&dir, &f.branch);
                 }
                 policy::enrich(&mut f, &sessions, &prs);
                 // Before the build autopilot writes over the plan's Blocked.
@@ -1873,7 +1875,7 @@ async fn flow_loop(state: Arc<AppState>) {
                 }
                 if st.build_auto && f.plan.is_some() {
                     building = true;
-                    build_tick(state.clone(), &ws, &f, &st, &sessions).await;
+                    build_tick(state.clone(), &ws, &f, &st, &sessions, known).await;
                 }
                 if !st.autopilot {
                     continue;
@@ -1921,7 +1923,10 @@ async fn flow_loop(state: Arc<AppState>) {
 /// follow GitHub, open pull requests get a reviewer session, a session
 /// without a pull request is reminded, run again, then handed to a
 /// person, and ready sessions start, so many at a time.
-async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &flow::FlowState, sessions: &[Session]) {
+/// `known`: GitHub's pull requests were read. Until then (Mewo just started,
+/// no internet) a session that ran before is not started again: it may be
+/// merged, and the working copy's plan may be too old to say so (v4.20).
+async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &flow::FlowState, sessions: &[Session], known: bool) {
     let Some(plan) = &f.plan else { return };
     // Nothing can run headless: stop, say why, once.
     if let Err(e) = runner::ready() {
@@ -2142,6 +2147,20 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
                 continue;
             }
             let started = st.reviews.get(&s.n).copied().unwrap_or(0);
+            // v4.20: it passed, and the owner merges: said once, and not reviewed again.
+            if !st.build_merge_on_pass && started > 0 && !review_alive(s.n) {
+                let (slug, n) = (f.slug.clone(), s.n);
+                let passed = tokio::task::spawn_blocking(move || reports::review_lets_merge(&control::run_log_tail(&format!("{slug}-S{n}-"), true, usize::MAX).0, n)).await.unwrap_or(false);
+                if passed {
+                    if !st.history.iter().any(|j| j.kind == "merge_yours" && j.ts >= started && j.data.get("pr").and_then(Value::as_str) == Some(s.pr_url.as_str())) {
+                        let text = format!("Session {} passed its review and waits for you to merge it", s.n);
+                        flow::update(ws, &f.key, |x| x.note(text.clone()));
+                        flow::journal(ws, &f.key, "merge_yours", &text, Vec::new(), "", false, json!({"session": s.n, "pr": s.pr_url}));
+                        let _ = state.emit(Event { kind: "warning".to_string(), project: f.app.clone(), cwd: ws.to_string_lossy().into_owned(), message: format!("{} / {}: session {} passed its review and waits for you to merge it: {}", f.app, f.slug, s.n, s.pr_url), detail: format!("{}|session|{}", f.key, s.n), ..Event::default() }, &Meta::default());
+                    }
+                    continue;
+                }
+            }
             if started > 0 && now.saturating_sub(started) < 3 * 60 * min {
                 continue;
             }
@@ -2161,7 +2180,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
                 }
                 continue;
             }
-            let mut prompt = review_prompt(f, s);
+            let mut prompt = review_prompt(f, s, st.build_merge_on_pass);
             let mut folder = s.folder.clone();
             if !s.repo.is_empty() && !s.pr_url.is_empty() {
                 // The pull request's branch, in a worktree of its own.
@@ -2200,7 +2219,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         }
     }
     // Sessions that ran and have no pull request: remind, run again, then a person.
-    for s in ordered.iter().copied().filter(|s| s.effective == "progress" && s.pr_url.is_empty() && s.pr.is_empty() && !held(s.n)) {
+    for s in ordered.iter().copied().filter(|s| known && s.effective == "progress" && s.pr_url.is_empty() && s.pr.is_empty() && !held(s.n)) {
         let lives: Vec<&Session> = sessions.iter().filter(|x| x.feature == f.key && x.plan_session == s.n).collect();
         let last = st.runs.iter().rev().find(|r| r.step == 9 && r.note == s.n.to_string());
         let last_run = last.map(|r| r.started).unwrap_or(0);
@@ -2292,7 +2311,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         return;
     }
     // Every session runs in its own worktree, so the only limit is `parallel`.
-    if let Some(s) = ordered.iter().copied().find(|s| s.effective == "ready" && !s.prompt.is_empty() && !fresh(s.n) && !live(s.n) && !held(s.n) && !held_now(s.n)) {
+    if let Some(s) = ordered.iter().copied().find(|s| s.effective == "ready" && !s.prompt.is_empty() && (known || last_of(s.n).is_none()) && !fresh(s.n) && !live(s.n) && !held(s.n) && !held_now(s.n)) {
         if let Err(e) = start_build_session(&state, ws, f, s, &s.prompt, s.tier, &format!("Start session {}", s.n), st.build_attended).await {
             flow::update(ws, &f.key, |x| x.note(format!("Could not start session {}: {e}", s.n)));
         }
@@ -2304,11 +2323,18 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
 /// says In progress, the run is remembered with its pid, History gets the
 /// start.
 pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy::Feature, s: &policy::PlanSession, prompt: &str, tier: u8, title: &str, attended: bool) -> Result<u32, String> {
-    // The repository on the feature branch first (policy 7.2).
-    if s.folder != ws.to_string_lossy() {
-        let (folder, branch) = (PathBuf::from(&s.folder), f.branch.clone());
-        let done = tokio::task::spawn_blocking(move || policy::prepare_repo(&folder, &branch)).await.map_err(|e| e.to_string())??;
-        if done != "already on the branch" {
+    // v4.20: the owner lifts a hold, in the plan: neither the autopilot nor START goes over it.
+    if policy::on_hold(&s.status) {
+        return Err(format!("Session {} is on hold in the plan. To lift the hold, set its Status there to Not started", s.n));
+    }
+    // The repository on the feature branch first (policy 7.2). In a second folder
+    // of the workspace the code folders are empty until the first session needs one.
+    let first = policy::main_checkout(ws);
+    let in_repo = !s.repo.is_empty() && (first.is_some() || s.folder != ws.to_string_lossy());
+    if in_repo {
+        let (ws2, repo, branch, from) = (ws.to_path_buf(), s.repo.clone(), f.branch.clone(), f.plan.as_ref().map(|p| p.made_from.clone()).unwrap_or_default());
+        let done = tokio::task::spawn_blocking(move || policy::ready_repo(&ws2, &repo, &branch, &from)).await.map_err(|e| e.to_string())??;
+        if done != policy::READY {
             flow::update(ws, &f.key, |x| x.note(format!("{}: {done}", s.repo)));
         }
     }
@@ -2316,7 +2342,7 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
     let mut folder = s.folder.clone();
     let mut prompt = prompt.to_string();
     let mut run_branch = f.branch.clone();
-    if !s.repo.is_empty() && s.folder != ws.to_string_lossy() {
+    if in_repo {
         let branch = format!("{}-s{}", f.branch, s.n);
         run_branch = branch.clone();
         let (ws2, repo, n, b2, base) = (ws.to_path_buf(), s.repo.clone(), s.n, branch.clone(), f.branch.clone());
@@ -2326,14 +2352,15 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
         } else {
             format!("It runs unattended: nobody is there to answer a question tonight. Where the brief says to ask, or to run grill-me, take the most reasonable reading, write the choice and its reason into app-notebooks/{}/features/{}/OPEN_QUESTIONS.md with you as owner, and continue; stop without a pull request only for a blocker you truly cannot work around, and say exactly what it is.", f.app, f.slug)
         };
-        prompt = format!("This session runs in its own git worktree of {} at {} , on branch {branch} made from {}; other sessions work in other worktrees of the same repository at the same time. The workspace root (torch-main, with context/, app-notebooks/ and code/) is {}; paths in the brief that start with code/{}/ mean this worktree. Commit on {branch} and open the pull request into {}. {who}\n\n{prompt}", s.repo, wt.display(), f.branch, ws.display(), s.repo.trim_start_matches("code/"), f.branch);
+        prompt = format!("This session runs in its own git worktree of {} at {} , on branch {branch} made from {}; other sessions work in other worktrees of the same repository at the same time. The workspace root (torch-main, with context/, app-notebooks/ and code/) is {}; paths in the brief that start with code/{}/ mean this worktree.{} Commit on {branch} and open the pull request into {}. {who}\n\n{prompt}", s.repo, wt.display(), f.branch, ws.display(), s.repo.trim_start_matches("code/"), first.map(|first| second_folder(ws, &first, &s.repo)).unwrap_or_default(), f.branch);
         folder = wt.to_string_lossy().into_owned();
     }
     // The builder merges its own pull request (policy V1.5): the session
     // does not stop at "in review" and wait for another one.
-    prompt = format!("{prompt}\n\n{}", own_merge(&f.branch, s.n));
-    // v3.3: what this run of the build tells every session after its prompt.
+    // v4.20: only when the owner lets Mewo merge.
     let st = flow::get(ws, &f.key);
+    prompt = format!("{prompt}\n\n{}", if st.build_merge_on_pass { own_merge(&f.branch, s.n) } else { owner_merges(&f.branch, s.n) });
+    // v3.3: what this run of the build tells every session after its prompt.
     let note = st.build_note;
     if !note.trim().is_empty() {
         prompt = format!("{prompt}\n\n{}", note.trim());
@@ -2371,6 +2398,14 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
     Ok(pid)
 }
 
+/// v4.20: what a session in a second folder of the workspace is told beside
+/// where it is: its brief may be written for someone who starts in the first.
+fn second_folder(ws: &Path, first: &Path, repo: &str) -> String {
+    let name = repo.trim_start_matches("code/");
+    let root = ws.strip_prefix(first).ok().map(|p| format!(" So does a path that starts with {}/: it means the workspace root.", p.display())).unwrap_or_default();
+    format!("{root} Where the brief or the plan names or has you make another folder or branch of {name} for this work (such as code/.worktrees/{name}-…), this worktree and its branch are it: make no other. {}/{repo} belongs to another branch, and its owner works there: change nothing in it and never switch its branch.", first.display())
+}
+
 /// A plan session's goal, short enough for a window's title.
 fn short_goal(goal: &str) -> String {
     let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2388,19 +2423,34 @@ pub fn own_merge(branch: &str, n: u32) -> String {
     format!("Your pull request does not wait for a review: nobody else reads it (TORCH Agentic Development Policy V1.5), you are the builder and you merge it yourself. Once it is open: read your whole diff, run the repository's lint, type check and full test suite, run Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md, tick them in the pull request's description, and merge it with `gh pr merge <number> --squash` into {branch}; never into main. When something does not hold: fix it, push, check again, then merge. Then set this session's Status in SESSION_PLAN.md to Merged with the pull request's link, and end. Only when it truly cannot be fixed in this session: mark the pull request as a draft, leave a comment that lists what blocks it, and start your closing report with \"Session {n} BLOCKED\". When nothing blocks you any more, start that reply with \"Session {n} UNBLOCKED\" (or make it the closing report of a merged session), and correct the Status and the pull request's draft mark if it is not merged: until you do, this window stays open and Mewo does not merge it.\n\n{}", build_report(n))
 }
 
+/// v4.20: the same while "Merge on pass" is off: the pull request stays open
+/// for the owner.
+pub fn owner_merges(branch: &str, n: u32) -> String {
+    format!("Do not merge your pull request, also where the brief or the repository's rules say that the builder does: the owner merges it. Never run `gh pr merge`, unless the owner tells you to in this window. Once it is open, into {branch}, never into main: read your whole diff, run the repository's lint, type check and full test suite, run Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md, and tick them in the pull request's description. When something does not hold: fix it, push, check again. Then set this session's Status in SESSION_PLAN.md to In review with the pull request's link, and end. Only when it truly cannot be fixed in this session: mark the pull request as a draft, leave a comment that lists what blocks it, and start your closing report with \"Session {n} BLOCKED\". When nothing blocks you any more, start that reply with \"Session {n} UNBLOCKED\", and correct the Status and the pull request's draft mark: until you do, this window stays open.\n\n{} That the pull request waits for the merge does not belong under \"Waiting for you\": Mewo shows it.", report_after(n, &format!("Session {n} ready to merge: pull request #<number> into the feature branch, not main.")))
+}
+
 /// How a build session ends: one report, the same parts in the same order,
 /// what needs the owner first. Its first line is what the phone shows.
 pub fn build_report(n: u32) -> String {
+    report_after(n, &format!("Session {n} merged: pull request #<number> into the feature branch, not main."))
+}
+
+fn report_after(n: u32, first: &str) -> String {
     format!(
-        "Make your last reply this closing report, nothing else. It is read on its own, later, maybe on a phone, and this window may close: plain words, no tables.\n\nFirst line, no bold, no link: \"Session {n} merged: pull request #<number> into the feature branch, not main.\" Otherwise: \"Session {n} BLOCKED: pull request #<number or none>: <what blocks it>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice. The window stays open while anything stands here; once the owner has settled it all, reply with this whole report again, with \"Nothing\" here.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not run or see for real (no limit).\n**Choices I made**: numbered; where the plan or design was open, or you differ from it (no limit).\n**Worth knowing for the later sessions**: name each session.\n**For release day**: new settings, steps on the server.\n**Checks**: one line; what fails, and whether it failed before.\n**Recap**: what works now; the pull request's link."
+        "Make your last reply this closing report, nothing else. It is read on its own, later, maybe on a phone, and this window may close: plain words, no tables.\n\nFirst line, no bold, no link: \"{first}\" Otherwise: \"Session {n} BLOCKED: pull request #<number or none>: <what blocks it>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice. The window stays open while anything stands here; once the owner has settled it all, reply with this whole report again, with \"Nothing\" here.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not run or see for real (no limit).\n**Choices I made**: numbered; where the plan or design was open, or you differ from it (no limit).\n**Worth knowing for the later sessions**: name each session.\n**For release day**: new settings, steps on the server.\n**Checks**: one line; what fails, and whether it failed before.\n**Recap**: what works now; the pull request's link."
     )
 }
 
 /// The same for the check of a pull request. Its last line is the verdict
 /// the daemon reads.
-pub fn review_report(n: u32) -> String {
+pub fn review_report(n: u32, merges: bool) -> String {
+    let (merged, yes, command) = if merges {
+        (format!("\"Session {n} review PASS: pull request #<number> merged into the feature branch, not main.\" or "), "when only the owner's yes is missing (Mewo may then merge it by itself)", ", and the exact command when the merge waits for your yes")
+    } else {
+        (String::new(), "when it holds: the owner merges it", "; not the merge itself, Mewo shows it")
+    };
     format!(
-        "Make your last reply this report, nothing else. It is read on its own, later, maybe on a phone: plain words, no tables.\n\nFirst line, no bold, no link, one of: \"Session {n} review PASS: pull request #<number> merged into the feature branch, not main.\" or \"Session {n} review PASS, ready to merge: pull request #<number>.\" when only the owner's yes is missing (Mewo may then merge it by itself), or \"Session {n} review PASS, not merged: pull request #<number> waits for <what>.\" when anything else has to happen first or \"Session {n} review BLOCKED: pull request #<number>: <the problem that remains>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice, and the exact command when the merge waits for your yes.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not read, run or see for real (no limit).\n**What I found**: each problem, what it would have caused, and whether it is fixed and pushed.\n**Worth knowing for the later sessions**: name each session.\n**Checks**: one line; what fails, whether it failed before, any done-when item not met.\n**Recap**: what the pull request does; its link.\n\nThen, alone on the last line of the report, the bare word PASS or BLOCKED: no bold, no full stop, and nothing after it except the hidden suggestion line when you were asked for one. PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains."
+        "Make your last reply this report, nothing else. It is read on its own, later, maybe on a phone: plain words, no tables.\n\nFirst line, no bold, no link, one of: {merged}\"Session {n} review PASS, ready to merge: pull request #<number>.\" {yes}, or \"Session {n} review PASS, not merged: pull request #<number> waits for <what>.\" when anything else has to happen first or \"Session {n} review BLOCKED: pull request #<number>: <the problem that remains>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice{command}.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not read, run or see for real (no limit).\n**What I found**: each problem, what it would have caused, and whether it is fixed and pushed.\n**Worth knowing for the later sessions**: name each session.\n**Checks**: one line; what fails, whether it failed before, any done-when item not met.\n**Recap**: what the pull request does; its link.\n\nThen, alone on the last line of the report, the bare word PASS or BLOCKED: no bold, no full stop, and nothing after it except the hidden suggestion line when you were asked for one. PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains."
     )
 }
 
@@ -2424,7 +2474,7 @@ fn merge_waits(s: &policy::PlanSession, review_lets: bool, blocked_at: Option<u6
         return Some("its pull request is a draft");
     }
     if policy::says_blocked(&s.status) {
-        return Some("the plan says it is Blocked");
+        return Some(if policy::on_hold(&s.status) { "the plan says it is on hold" } else { "the plan says it is Blocked" });
     }
     // Started by hand: there is no conversation to ask.
     let at = blocked_at?;
@@ -2441,12 +2491,18 @@ fn merge_waits(s: &policy::PlanSession, review_lets: bool, blocked_at: Option<u6
 /// Checklist F and the pull request template's "Before merging" list (the
 /// signs of slop of section 8.5), and merges it. This session does that
 /// check for the builder; the builder stays the one who answers for it.
-fn review_prompt(f: &policy::Feature, s: &policy::PlanSession) -> String {
+/// `merges`: "Merge on pass" is on. Off (v4.20), the owner merges what passed.
+fn review_prompt(f: &policy::Feature, s: &policy::PlanSession, merges: bool) -> String {
+    let (check, holds, fixed) = if merges {
+        ("You do that check for the builder.", format!("and merge it with `gh pr merge {} --squash` into {}; never into main", s.pr_url, f.branch), ", then merge")
+    } else {
+        ("You do that check for the builder, who merges it by hand: never run `gh pr merge` yourself.", "and leave it open".to_string(), "")
+    };
     let ds = f.design["name"].as_str().unwrap_or("Glare");
     let spec = if f.spec.is_empty() { String::new() } else { format!(", the pages of the signed spec {}", f.spec) };
     format!(
-        "Check the pull request {} of the {} app, feature \"{}\", session {}: \"{}\", before it is merged. Under the TORCH Agentic Development Policy V1.5 nobody else reads a pull request: the builder reads the whole diff, runs Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md (the signs of slop in section 8.5), and merges it. You do that check for the builder. Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, that the screens match the handoff HTML in {}/handoff/{spec}, and that the change stays inside the session's goal. The feature's design system is {} (see {}/DESIGN_SYSTEM.md); no hardcoded design values. Never merge it while its session is blocked: when the pull request is a draft, or a comment on it or the session's Status in the plan says what blocks it, first see for yourself whether that is over. If it is, mark the pull request ready and set the Status to In review; if not, leave both as they are and report \"PASS, not merged\" with what it waits for. When everything holds: tick Checklist F and the \"Before merging\" list in the pull request's description and merge it with `gh pr merge {} --squash` into {}; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge. When it cannot be fixed in this session: leave a comment that lists what blocks it, mark the pull request as a draft, and report BLOCKED.\n\n{}",
-        s.pr_url, f.app, f.slug, s.n, s.goal, s.n, f.dir, f.dir, ds, f.dir, s.pr_url, f.branch, review_report(s.n)
+        "Check the pull request {} of the {} app, feature \"{}\", session {}: \"{}\", before it is merged. Under the TORCH Agentic Development Policy V1.5 nobody else reads a pull request: the builder reads the whole diff, runs Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md (the signs of slop in section 8.5), and merges it. {check} Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, that the screens match the handoff HTML in {}/handoff/{spec}, and that the change stays inside the session's goal. The feature's design system is {} (see {}/DESIGN_SYSTEM.md); no hardcoded design values. Never merge it while its session is blocked: when the pull request is a draft, or a comment on it or the session's Status in the plan says what blocks it, first see for yourself whether that is over. If it is, mark the pull request ready and set the Status to In review; if not, leave both as they are and report \"PASS, not merged\" with what it waits for. When everything holds: tick Checklist F and the \"Before merging\" list in the pull request's description {holds}. When something does not hold: fix it on the pull request's branch, push, run the checks again{fixed}. When it cannot be fixed in this session: leave a comment that lists what blocks it, mark the pull request as a draft, and report BLOCKED.\n\n{}",
+        s.pr_url, f.app, f.slug, s.n, s.goal, s.n, f.dir, f.dir, ds, f.dir, review_report(s.n, merges)
     )
 }
 
@@ -2574,7 +2630,7 @@ async fn wait_for_shutdown() {
 
 /// For tests: the folder `test_state(name)` keeps its files in.
 #[cfg(test)]
-pub(crate) fn test_dir(name: &str) -> PathBuf {
+pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("mewo-daemon-{}-{name}", std::process::id()))
 }
 
@@ -2636,6 +2692,35 @@ mod tests {
         assert_eq!(merge_waits(&ok, true, Some(60), said(Word::Free, 90)), None);
         assert!(merge_waits(&ok, true, Some(60), said(Word::Free, 50)).is_some());
         assert!(merge_waits(&ok, true, Some(60), said(Word::Nothing, 0)).is_some());
+    }
+
+    #[test]
+    fn nobody_is_told_to_merge_while_merge_on_pass_is_off() {
+        let f = policy::Feature { app: "a".into(), slug: "x".into(), dir: "app-notebooks/a/features/x".into(), branch: "feature/a-x".into(), ..Default::default() };
+        let s = policy::PlanSession { n: 25, goal: "Goal".into(), pr_url: "https://x/pull/7".into(), ..Default::default() };
+        // On: as it was.
+        assert!(own_merge("feature/a-x", 25).contains("merge it with `gh pr merge <number> --squash` into feature/a-x; never into main"));
+        assert!(own_merge("feature/a-x", 25).contains("\"Session 25 merged: pull request #<number> into the feature branch, not main.\""));
+        let on = review_prompt(&f, &s, true);
+        assert!(on.contains("in the pull request's description and merge it with `gh pr merge https://x/pull/7 --squash` into feature/a-x; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge."), "{on}");
+        assert!(on.contains("Session 25 review PASS: pull request #<number> merged"));
+        // Off: the command is named only to forbid it.
+        for told in [owner_merges("feature/a-x", 25), review_prompt(&f, &s, false)] {
+            assert_eq!(told.matches("gh pr merge").count(), 1, "{told}");
+            assert!(told.contains("ever run `gh pr merge`") && !told.contains("then merge") && !told.contains("pull request #<number> merged"), "{told}");
+            assert!(told.contains("ready to merge: pull request #<number>"), "{told}");
+        }
+        // What the rest of Mewo reads in its replies.
+        assert!(owner_merges("b", 25).contains("\"Session 25 BLOCKED\"") && owner_merges("b", 25).contains("\"Session 25 UNBLOCKED\""));
+        assert!(reports::review_lets_merge("Session 25 review PASS, ready to merge: pull request #7.\n\n**Waiting for you**\nNothing\n\nPASS", 25));
+    }
+
+    #[test]
+    fn a_session_in_a_second_folder_is_told_what_its_brief_means() {
+        let (ws, first) = (Path::new("/t/code/.worktrees/two"), Path::new("/t"));
+        let told = second_folder(ws, first, "code/App");
+        assert!(told.contains("starts with code/.worktrees/two/: it means the workspace root"), "{told}");
+        assert!(told.contains("such as code/.worktrees/App-") && told.contains("/t/code/App belongs to another branch"), "{told}");
     }
 
     #[test]

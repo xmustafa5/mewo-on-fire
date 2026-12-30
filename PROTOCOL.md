@@ -2323,3 +2323,25 @@ from the bottom. "Reopen and send" then waited a minute, and the link without a
   `code --status`. Whether the window is open: from the titles there, which are
   complete.
 - Without a number the folder's window comes forward again right before the link.
+
+# v4.20 — A second release beside the first
+
+- A Status cell that begins with "On hold" (`**On hold** (question 103)`)
+  counts as blocked: `effective: "blocked"`, `note: "On hold in the plan"`.
+  Nothing starts it, `start_session` neither (`{"ok": false, "error"}`), and
+  nothing merges it by itself. The console says ON HOLD.
+- `plan.made_from`: the plan's header row `| Made from | feature/x |`, the
+  branch that the plan's branch starts from in a code repository that does not
+  have it yet. Without the row it is main (policy 7.2), but a branch `…-2` in a
+  repository that has `…` is not made until the row says which.
+- A workspace that is a second folder of torch-main (`git worktree add`) has
+  empty code folders. The first session of a repository fills its folder with a
+  worktree of the one in the first folder, on no branch, and makes and pushes
+  the feature branch. The first folder's files and branch are not touched. The
+  sessions' own worktrees are in the second folder's `code/.worktrees/`.
+- `merge_on_pass` off now means that nobody merges but the user: the session
+  and its review were told to merge whatever it said. A review that passed is
+  journaled (`merge_yours`), told once as a `warning`, and not repeated. It
+  counts for sessions and reviews that start after it is changed.
+- Until GitHub's pull requests were read (Mewo just started, no internet), the
+  build does not start a session again that ran before.

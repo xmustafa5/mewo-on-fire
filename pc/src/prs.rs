@@ -83,6 +83,13 @@ impl PrCache {
     /// Pull requests (open, merged, closed) into `base` in the repository at
     /// `dir`: what is cached, refreshed in the background when stale. The
     /// first call answers with nothing and starts the fetch.
+    /// v4.20: whether what `list_base` answered is what GitHub has. Not before
+    /// the first answer since Mewo started, nor when there was none: then "no
+    /// pull request" means nothing.
+    pub fn knows_base(&self, dir: &str, base: &str) -> bool {
+        self.shared.lock().unwrap_or_else(|p| p.into_inner()).get(&format!("{dir}#{base}")).is_some_and(|(_, v)| read_well(v))
+    }
+
     pub async fn list_base(&self, dir: &str, base: &str) -> Vec<Value> {
         let key = format!("{dir}#{base}");
         let cached = self.shared.lock().unwrap_or_else(|p| p.into_inner()).get(&key).map(|(at, v)| (at.elapsed(), v.clone()));
@@ -172,6 +179,12 @@ fn keep_merged(new: &mut Value, old: &Value) {
 }
 
 const BASE_FIELDS: &str = "number,title,state,url,mergedAt,headRefName,isDraft,reviewDecision,author,body,updatedAt";
+
+/// A failed read keeps the list read before it, and that one still counts.
+fn read_well(v: &Value) -> bool {
+    let has = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
+    v.get("loading").is_none() && (has("prs") || v["error"].as_str().unwrap_or("").is_empty())
+}
 
 /// `gh pr list --base <base> --state all`, trimmed to what the plan needs.
 fn fetch_base(dir: &str, base: &str) -> Value {
@@ -510,6 +523,17 @@ mod tests {
             assert!(not_into_main("").is_err() && not_into_main("main").is_err());
         }
         assert!(not_into_main("feature/contact-center-contacts").is_ok());
+    }
+
+    #[test]
+    fn no_pull_requests_is_an_answer_only_once_github_gave_one() {
+        let one = json!([{"number": 1}]);
+        assert!(!read_well(&json!({"prs": [], "loading": true})));
+        assert!(!read_well(&json!({"prs": [], "error": "GitHub took too long to answer"})));
+        assert!(read_well(&json!({"prs": [], "error": ""})) && read_well(&json!({"prs": []})));
+        // The list read before the internet went.
+        assert!(read_well(&json!({"prs": one, "error": "no network"})));
+        assert!(!PrCache::default().knows_base("/r", "feature/x"));
     }
 
     #[test]

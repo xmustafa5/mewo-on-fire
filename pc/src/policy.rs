@@ -480,6 +480,10 @@ pub struct Plan {
     /// with the reason.
     pub spec: String,
     pub branch: String,
+    /// v4.20: the plan's "Made from" row: the branch that `branch` starts
+    /// from in a code repository that does not have it yet. Empty: main.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub made_from: String,
     pub repos: Vec<String>,
     pub planned_by: String,
     pub reviewed_by: String,
@@ -1002,6 +1006,11 @@ pub fn parse_plan(ws: &Path, dir: &Path, rel: &str) -> Option<Plan> {
     Some(plan)
 }
 
+/// The branch a row of the plan begins with: "`feature/x`, the same name in…".
+fn branch_in(val: &str) -> String {
+    val.split_whitespace().next().unwrap_or("").trim_end_matches([';', ',', '.', ':']).trim_matches('`').to_string()
+}
+
 /// The plan as its file says it; `parse_plan` adds each session's folder.
 fn read_plan(path: &Path, rel: &str) -> Option<Plan> {
     let text = read_lines(path)?;
@@ -1021,7 +1030,8 @@ fn read_plan(path: &Path, rel: &str) -> Option<Plan> {
             match key.as_str() {
                 "prd" => plan.prd = val.split_whitespace().next().unwrap_or("").trim_matches('`').to_string(),
                 "spec" => plan.spec = val.clone(),
-                "branch" => plan.branch = val.split_whitespace().next().unwrap_or("").trim_end_matches([';', ',', '.', ':']).trim_matches('`').to_string(),
+                "branch" => plan.branch = branch_in(&val),
+                "made from" => plan.made_from = branch_in(&val),
                 "code repositories" => {
                     let mut seen = HashSet::new();
                     let mut rest = c[1].as_str();
@@ -1429,11 +1439,92 @@ pub fn prd_choices(ws: &Path, app: &str, pick: &str) -> Vec<Value> {
     out
 }
 
+/// v4.20: the first folder of the workspace, when `ws` is a second one that
+/// `git worktree add` made (release 2 beside release 1). There git leaves the
+/// folders of the code repositories empty.
+pub fn main_checkout(ws: &Path) -> Option<PathBuf> {
+    // A clone has a `.git` folder; only a worktree's git folder has `commondir`.
+    let link = fs::read_to_string(ws.join(".git")).ok()?;
+    let dir = ws.join(link.trim().strip_prefix("gitdir:")?.trim());
+    let common = dir.join(fs::read_to_string(dir.join("commondir")).ok()?.trim()).canonicalize().ok()?;
+    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+}
+
+/// The code repository `repo_rel` ready for a session that works on `branch`.
+/// `from`: the plan's "Made from" row. Returns what it did.
+pub fn ready_repo(ws: &Path, repo_rel: &str, branch: &str, from: &str) -> Result<String, String> {
+    match main_checkout(ws) {
+        Some(first) => link_repo(ws, &first, repo_rel, branch, from),
+        None => prepare_repo(&ws.join(repo_rel), branch, from),
+    }
+}
+
+pub const READY: &str = "already on the branch";
+
+/// What a feature branch that does not exist yet starts from: the branch the
+/// plan names, else main (policy 7.2). Never main in silence for a branch that
+/// looks like the next release of another one ("…-2" beside "…").
+fn start_point(has: &dyn Fn(&str) -> bool, repo: &str, branch: &str, from: &str) -> Result<String, String> {
+    if !from.is_empty() {
+        return [format!("origin/{from}"), from.to_string()].into_iter().find(|b| has(b)).ok_or_else(|| format!("the plan says that {branch} is made from {from}, and {repo} has no such branch"));
+    }
+    if let Some((stem, _)) = branch.rsplit_once('-').filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        if has(&format!("origin/{stem}")) || has(&format!("refs/heads/{stem}")) {
+            return Err(format!("{repo} does not have {branch} yet, and it has {stem}. Say in SESSION_PLAN.md which branch it starts from, in a row under Branch: | Made from | `{stem}` | (or `main`)"));
+        }
+    }
+    ["origin/main", "main", "origin/master", "master"].into_iter().find(|b| has(b)).map(str::to_string).ok_or_else(|| format!("{repo} has no main branch to branch from"))
+}
+
+/// The repository in a second folder of the workspace: a worktree of the one
+/// in the first folder, whose files and branch stay as they are. It stands on
+/// no branch, so a session's own worktree can switch to the feature branch.
+fn link_repo(ws: &Path, first: &Path, repo_rel: &str, branch: &str, from: &str) -> Result<String, String> {
+    let repo = ws.join(repo_rel);
+    let linked = is_repo(&repo);
+    let source = if linked { repo.clone() } else { first.join(repo_rel) };
+    if !is_repo(&source) {
+        return Err(format!("{repo_rel} is not fetched in {}", first.display()));
+    }
+    let g = |args: &[&str], secs: u64| git_now(&source, args, secs);
+    let has = |b: &str| g(&["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")], 20).is_some();
+    let (local, remote) = (format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}"));
+    let origin = g(&["remote", "get-url", "origin"], 20).is_some();
+    let fetched = !origin || g(&["fetch", "--quiet", "origin"], 60).is_some();
+    let mut did = Vec::new();
+    if !has(&local) {
+        let start = if has(&remote) {
+            remote.clone()
+        } else if !fetched {
+            // It may be there: a second one of the same name must not be made.
+            return Err(format!("could not reach GitHub to see whether {repo_rel} has {branch}"));
+        } else {
+            let start = start_point(&has, repo_rel, branch, from)?;
+            did.push(format!("created {branch} from {start}"));
+            start
+        };
+        g(&["branch", "--no-track", branch, &start], 20).ok_or_else(|| format!("could not create {branch} in {repo_rel}"))?;
+    }
+    if origin && !has(&remote) && g(&["push", "--quiet", "-u", "origin", branch], 90).is_none() {
+        did.push("the push failed, so the pull request will need it pushed".to_string());
+    }
+    if !linked {
+        // Finder's own file would make the empty folder a full one.
+        let _ = fs::remove_file(repo.join(".DS_Store"));
+        let at = if has(&remote) { &remote } else { &local };
+        g(&["worktree", "add", "--quiet", "--detach", &repo.to_string_lossy(), at], 120).ok_or_else(|| format!("could not make {} from {}", repo.display(), source.display()))?;
+        did.push(format!("a folder of its own beside {}", source.display()));
+        invalidate();
+    }
+    forget_refs(Some(&repo));
+    Ok(if did.is_empty() { READY.to_string() } else { did.join("; ") })
+}
+
 /// v2.6: a code repository ready for a session of the feature: on the
-/// feature branch, made from main and pushed when it did not exist
+/// feature branch, made from `from` or main and pushed when it did not exist
 /// (policy 7.2, as new-feature.sh does). Refuses a dirty working tree
 /// that is not on the branch. Returns what it did.
-pub fn prepare_repo(repo: &Path, branch: &str) -> Result<String, String> {
+pub fn prepare_repo(repo: &Path, branch: &str, from: &str) -> Result<String, String> {
     if !is_repo(repo) {
         return Err(format!("{} is not a git repository", repo.display()));
     }
@@ -1442,7 +1533,7 @@ pub fn prepare_repo(repo: &Path, branch: &str) -> Result<String, String> {
     let g = |args: &[&str], secs: u64| git_now(repo, args, secs);
     let on = g(&["branch", "--show-current"], 20).ok_or_else(|| format!("git did not answer in {}", repo.display()))?;
     if on == branch {
-        return Ok("already on the branch".to_string());
+        return Ok(READY.to_string());
     }
     let status = g(&["status", "--porcelain", "--untracked-files=no"], 40).ok_or_else(|| format!("git status did not answer in {}", repo.display()))?;
     if !status.trim().is_empty() {
@@ -1462,8 +1553,8 @@ pub fn prepare_repo(repo: &Path, branch: &str) -> Result<String, String> {
         g(&["switch", "--quiet", "--track", "-c", branch, &format!("origin/{branch}")], 40).ok_or_else(|| format!("could not check out origin/{branch} in {}", repo.display()))?;
         return Ok("checked out the branch from origin".to_string());
     }
-    let base = ["origin/main", "main", "origin/master", "master"].into_iter().find(|b| g(&["rev-parse", "--verify", "--quiet", b], 20).is_some()).ok_or_else(|| format!("{} has no main branch to branch from", repo.display()))?;
-    g(&["switch", "--quiet", "-c", branch, base], 40).ok_or_else(|| format!("could not create {branch} in {}", repo.display()))?;
+    let base = start_point(&|b| g(&["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")], 20).is_some(), &repo.display().to_string(), branch, from)?;
+    g(&["switch", "--quiet", "--no-track", "-c", branch, &base], 40).ok_or_else(|| format!("could not create {branch} in {}", repo.display()))?;
     if g(&["remote", "get-url", "origin"], 20).is_some() {
         if g(&["push", "--quiet", "-u", "origin", branch], 90).is_none() {
             return Ok(format!("created the branch from {base}; the push failed, so the pull request will need it pushed"));
@@ -1489,7 +1580,8 @@ pub fn worktree_for(ws: &Path, repo_rel: &str, tag: &str, branch: &str, base: &s
     }
     let wt = worktree_path(ws, repo_rel, tag);
     // Kept out of torch-main's status (a local exclude, never committed).
-    let exclude = ws.join(".git").join("info").join("exclude");
+    // A second folder of the workspace shares the first one's.
+    let exclude = main_checkout(ws).unwrap_or_else(|| ws.to_path_buf()).join(".git").join("info").join("exclude");
     if let Ok(text) = fs::read_to_string(&exclude) {
         if !text.lines().any(|l| l.trim() == "code/.worktrees/") {
             let _ = fs::write(&exclude, format!("{}\ncode/.worktrees/\n", text.trim_end()));
@@ -2155,6 +2247,9 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
         } else {
             "ready".to_string()
         };
+        if ps.effective == "blocked" && on_hold(&ps.status) {
+            ps.note = "On hold in the plan".to_string();
+        }
         if ps.effective == "merged" {
             merged += 1;
         }
@@ -2606,8 +2701,20 @@ pub fn status_word(cell: &str) -> String {
 pub const NO_PULL_REQUEST: &str = "three attempts without a pull request";
 
 /// The Status cell says Blocked: "Blocked: no key", "**Blocked** (question 4)".
+/// So does "On hold" (v4.20): nothing starts, merges or closes it either.
 pub fn says_blocked(cell: &str) -> bool {
-    cell.trim_start_matches(|c: char| !c.is_alphanumeric()).get(..7).is_some_and(|w| w.eq_ignore_ascii_case("blocked"))
+    cell_begins(cell, "blocked") || on_hold(cell)
+}
+
+/// v4.20: the Status cell says that the owner holds the session back:
+/// "**On hold** (question 103)".
+pub fn on_hold(cell: &str) -> bool {
+    cell_begins(cell, "on hold")
+}
+
+fn cell_begins(cell: &str, word: &str) -> bool {
+    let cell = cell.trim_start_matches(|c: char| !c.is_alphanumeric());
+    cell.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word)) && !cell[word.len()..].starts_with(|c: char| c.is_alphanumeric())
 }
 
 /// v3.3: what the plan's Status cell should be changed to so it follows
@@ -3274,6 +3381,113 @@ mod kept_tests {
         fs::remove_file(dir.join("SESSION_PLAN.md")).unwrap();
         assert!(read().is_none());
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn a_session_on_hold_does_not_start() {
+        for cell in ["On hold", "**On hold** (question 103)", "**On hold** (question 103) and **Blocked** (question 102)", "on hold: waits for an answer"] {
+            assert!(on_hold(cell) && says_blocked(cell), "{cell}");
+        }
+        for cell in ["Not started. **May change** (question 103)", "Not started", "Blocked: on hold", "On holding", "On", "", "\u{645}\u{639}\u{644}\u{642}"] {
+            assert!(!on_hold(cell), "{cell}");
+        }
+        assert!(!says_blocked("Blockedness") && !says_blocked("Not started"));
+        // An open pull request does not lift the hold in the plan.
+        assert_eq!(status_to_write("**On hold** (question 103)", "review"), None);
+
+        let ws = folder("hold");
+        let dir = ws.join("f");
+        fs::create_dir_all(&dir).unwrap();
+        // The columns and cells of the release 2 plan this was written for.
+        let row = |n: u32, dep: &str, status: &str| format!("| {n} | Goal | back end | Architecture | 1 | 2,100 | {dep} | {status} |\n");
+        let mut text = "# Plan\n\n| | |\n|---|---|\n| Branch | `feature/a-x-2`, the same name everywhere |\n| Made from | `feature/a-x` |\n\n## Order\n\n| # | Session | Where | Level | Tier | Lines | Depends on | Status |\n|---|---|---|---|---|---|---|---|\n".to_string();
+        text += &(row(25, "none", "Not started") + &row(34, "none", "Not started. **May change** (question 103)") + &row(27, "25", "**On hold** (question 103)") + &row(31, "none", "**On hold** (question 103)") + &row(32, "31", "Not started") + &row(36, "none", "**On hold** (question 103) and **Blocked** (question 102)"));
+        for n in [25, 34, 27, 31, 32, 36] {
+            text += &format!("\n## Session {n}: Goal\n\n**Prompt:**\n\n```text\nBuild it\n```\n");
+        }
+        fs::write(dir.join("SESSION_PLAN.md"), text).unwrap();
+        let plan = parse_plan(&ws, &dir, "f").unwrap();
+        assert_eq!((plan.branch.as_str(), plan.made_from.as_str()), ("feature/a-x-2", "feature/a-x"));
+        let mut f = Feature { key: "a/x-2".into(), plan: Some(plan), ..Feature::default() };
+        enrich(&mut f, &[], &[]);
+        let stand: Vec<(u32, &str)> = f.plan.as_ref().unwrap().sessions.iter().map(|s| (s.n, s.effective.as_str())).collect();
+        assert_eq!(stand, [(25, "ready"), (27, "blocked"), (31, "blocked"), (32, "waiting"), (34, "ready"), (36, "blocked")]);
+        assert_eq!(f.plan.unwrap().sessions[2].note, "On hold in the plan");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    /// Release 2 beside release 1: `first/code/app` is a repository on release
+    /// 1's branch, with work in it; `second` is a worktree of the workspace.
+    #[test]
+    fn a_second_folder_of_the_workspace_gets_its_own_code() {
+        let root = folder("second").canonicalize().unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let all = [&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"][..], args].concat();
+            git_now(dir, &all, 20).unwrap_or_else(|| panic!("git {args:?} in {}", dir.display()))
+        };
+        let (first, origin) = (root.join("first"), root.join("origin.git"));
+        let app = first.join("code/app");
+        fs::create_dir_all(&app).unwrap();
+        run(&root, &["init", "-q", "--bare", "-b", "main", &origin.to_string_lossy()]);
+        run(&app, &["init", "-q", "-b", "main"]);
+        run(&app, &["remote", "add", "origin", &origin.to_string_lossy()]);
+        run(&app, &["commit", "-q", "--allow-empty", "-m", "main"]);
+        run(&app, &["switch", "-q", "-c", "feature/x"]);
+        fs::write(app.join("one.txt"), "release 1\n").unwrap();
+        run(&app, &["add", "-A"]);
+        run(&app, &["commit", "-q", "-m", "release 1"]);
+        run(&app, &["push", "-q", "origin", "main", "feature/x"]);
+        // Someone is at work in it.
+        fs::write(app.join("one.txt"), "release 1, being edited\n").unwrap();
+        fs::write(app.join("new.txt"), "new\n").unwrap();
+        run(&first, &["init", "-q", "-b", "feature/x"]);
+        run(&first, &["commit", "-q", "--allow-empty", "-m", "records"]);
+        let ws = first.join("code/.worktrees/second");
+        run(&first, &["worktree", "add", "-q", "-b", "feature/x-2", &ws.to_string_lossy()]);
+        fs::create_dir_all(ws.join("code/app")).unwrap();
+        fs::write(ws.join("code/app/.DS_Store"), "").unwrap();
+        let of_release_1 = || (run(&app, &["branch", "--show-current"]), run(&app, &["rev-parse", "HEAD"]), run(&app, &["status", "--porcelain"]), fs::read_to_string(app.join("one.txt")).unwrap());
+        let before = of_release_1();
+
+        assert_eq!(main_checkout(&ws), Some(first.clone()));
+        assert!(main_checkout(&first).is_none() && main_checkout(&app).is_none() && main_checkout(&root).is_none());
+        // Not from main in silence, nor from a branch that is not there.
+        let why = ready_repo(&ws, "code/app", "feature/x-2", "").unwrap_err();
+        assert!(why.contains("| Made from | `feature/x` |"), "{why}");
+        assert!(ready_repo(&ws, "code/app", "feature/x-2", "feature/y").unwrap_err().contains("no such branch"));
+        assert!(ready_repo(&ws, "code/none", "feature/x-2", "feature/x").unwrap_err().contains("not fetched"));
+        assert!(!is_repo(&ws.join("code/app")));
+
+        let did = ready_repo(&ws, "code/app", "feature/x-2", "feature/x").unwrap();
+        assert!(did.contains("created feature/x-2 from origin/feature/x"), "{did}");
+        assert_eq!(run(&origin, &["rev-parse", "feature/x-2"]), before.1);
+        assert_eq!(fs::read_to_string(ws.join("code/app/one.txt")).unwrap(), "release 1\n");
+        // On no branch: a session can switch to the feature branch in its own.
+        assert_eq!(run(&ws.join("code/app"), &["branch", "--show-current"]), "");
+        assert_eq!(ready_repo(&ws, "code/app", "feature/x-2", "feature/x").unwrap(), READY);
+
+        let wt = worktree_for(&ws, "code/app", "S25", "feature/x-2-s25", "feature/x-2").unwrap();
+        assert_eq!(wt, ws.join("code/.worktrees/app-S25"));
+        assert_eq!((run(&wt, &["branch", "--show-current"]), run(&wt, &["rev-parse", "HEAD"])), ("feature/x-2-s25".to_string(), before.1.clone()));
+        run(&wt, &["switch", "-q", "feature/x-2"]);
+        // Release 1's folder is as it was: branch, commit, and what is not committed.
+        assert_eq!(of_release_1(), before);
+        assert_eq!(run(&origin, &["rev-parse", "feature/x"]), before.1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_next_release_in_the_same_folder_is_not_made_from_main() {
+        let repo = folder("next");
+        let run = |args: &[&str]| assert!(git_now(&repo, args, 20).is_some(), "git {args:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]);
+        run(&["branch", "feature/x"]);
+        assert!(prepare_repo(&repo, "feature/x-2", "").unwrap_err().contains("Made from"));
+        assert_eq!(prepare_repo(&repo, "feature/x-2", "feature/x").unwrap(), "created the branch from feature/x");
+        // Another feature that happens to end in a number is made from main, as before.
+        assert_eq!(prepare_repo(&repo, "feature/y-2", "").unwrap(), "created the branch from main");
+        let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]

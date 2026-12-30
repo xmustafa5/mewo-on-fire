@@ -981,3 +981,23 @@ test('noPrompt: ready, without a prompt, not held back', () => {
   assert.match(C.noPromptText([25]), /^Session 25 has no prompt yet/);
   assert.match(C.noPromptText([25, 28, 31]), /^Sessions 25, 28 and 31 have no prompt yet/);
 });
+
+// ---------- v4.20 ----------
+
+test('planLabel: a session on hold says so, and is not one that can start', () => {
+  const s = (status, effective = 'blocked') => ({ status, effective });
+  for (const cell of ['**On hold** (question 103)', 'On hold', 'on hold: waits for an answer', '**On hold** (question 103) and **Blocked** (question 102)']) assert.equal(C.planLabel(s(cell)), 'ON HOLD', cell);
+  for (const cell of ['Blocked: no key', '**Blocked** (on hold)', 'On holding']) assert.equal(C.planLabel(s(cell)), 'BLOCKED', cell);
+  // Its pull request is open: that is where it stands.
+  assert.equal(C.planLabel(s('On hold', 'review')), 'IN REVIEW');
+  assert.equal(C.planLabel(s('Not started', 'ready')), 'READY');
+  assert.equal(C.planLabel({}), '');
+});
+
+test('whoMerges: nobody but you while Merge on pass is off', () => {
+  assert.equal(C.whoMerges({ review: true, merge_on_pass: false }), 'Claude checks, you merge');
+  assert.equal(C.whoMerges({ review: false, merge_on_pass: false }), 'you merge');
+  assert.equal(C.whoMerges({ review: true, merge_on_pass: true }), 'Claude checks and merges');
+  assert.equal(C.whoMerges({ review: false, merge_on_pass: true }), 'each session merges its own');
+  assert.equal(C.whoMerges(undefined), 'Claude checks, you merge');
+});

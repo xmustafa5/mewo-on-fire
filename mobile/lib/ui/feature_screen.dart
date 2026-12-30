@@ -164,7 +164,7 @@ class _FeatureScreenState extends State<FeatureScreen> with SeenTimer {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Build everything?'),
-          content: Text('Every session of the plan starts by itself on the PC, ${f.flow.buildParallel} at a time, in dependency order. Claude checks each pull request for the builder (Checklist F, no second reader) and merges it. A session that needs you reaches this phone. You can stop it any time.'),
+          content: Text('Every session of the plan starts by itself on the PC, ${f.flow.buildParallel} at a time, in dependency order. Claude checks each pull request for the builder (Checklist F, no second reader)${f.flow.buildMergeOnPass ? ' and merges it' : '; you merge each one yourself'}. A session that needs you reaches this phone. You can stop it any time.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
             TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Build everything')),

@@ -783,7 +783,7 @@ mod tests {
             assert!(!review_lets_merge(&log("BLOCKED"), 19) && !review_lets_merge(&log(""), 19), "{first}");
         }
         // Its brief asks for these words.
-        let brief = crate::daemon::review_report(19);
+        let brief = crate::daemon::review_report(19, true);
         assert!(brief.contains("Session 19 review PASS, ready to merge: pull request #") && brief.contains("Session 19 review PASS, not merged: pull request #"));
     }
 

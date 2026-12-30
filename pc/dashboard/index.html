@@ -1586,6 +1586,15 @@ function noPromptText(list) {
   return `Sessions ${list.slice(0, -1).join(', ')} and ${list[list.length - 1]} have no prompt yet, so the build cannot start them. Write their prompts in SESSION_PLAN.md.`;
 }
 
+// v4.20: a session of a plan in one word. "On hold" counts as blocked; the page says which of the two.
+const onHold = (s) => s.effective === 'blocked' && /^[^\p{L}\p{N}]*on hold(?![\p{L}\p{N}])/iu.test(String(s.status || ''));
+const planLabel = (s) => (s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : onHold(s) ? 'ON HOLD' : String(s.effective || '')).toUpperCase();
+// What the two boxes of the build come to (the daemon's log says the same: flow.rs `who_merges`).
+function whoMerges(b) {
+  const review = !b || b.review !== false, merge = !!(b && b.merge_on_pass);
+  return review ? (merge ? 'Claude checks and merges' : 'Claude checks, you merge') : merge ? 'each session merges its own' : 'you merge';
+}
+
 // v4.10: how the relay is, from the daemon's status: [dot colour, words]. A daemon that was just told
 // of one is connecting until it says that it is, or why not.
 function relayState(d) {
@@ -1616,7 +1625,7 @@ root.MewoCore = {
   personName, personKey, outboxPeople, outboxPasses, sortOutbox, outboxCounts, replyText, replyRefusal, relayState,
   reqKey, questionsOf, canAnswer, planCut, needsLabel, questionValue, answeredCount, answerFor,
   reportState, requestText, deskGroup, deskGroups, deskActions, cancelQuestion,
-  noPrompt, noPromptText,
+  noPrompt, noPromptText, onHold, planLabel, whoMerges,
   FONT_STEPS, fontStep, quoteStart, withQuote, quoteParts, slashQuery, slashMatches, slashCommand, btwQuestion,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -2527,7 +2536,7 @@ function buildMapHtml(f, plan) {
     for (const d of deps) { const q = pos.get(d); const x1 = q.x + NW, y1 = q.y + NH / 2, x2 = p.x, y2 = p.y + NH / 2, mx = (x1 + x2) / 2; edges.push(`<path class="e" data-from="${d}" data-to="${s.n}" d="M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}"/>`); }
     const repo = (s.repo || '').replace(/^code\//, '');
     nodes.push(`<g class="nd ${esc(s.effective || '')}" data-n="${s.n}" transform="translate(${p.x},${p.y})" style="--c:${mapColor(s)}"><title>S${s.n} · ${esc(s.goal)}
-${esc(repo)} · tier ${s.tier || '?'} · ${esc((s.effective || '').toUpperCase())}
+${esc(repo)} · tier ${s.tier || '?'} · ${esc(MewoCore.planLabel(s))}
 ${deps.length ? 'needs ' + deps.map((d) => 'S' + d).join(', ') : 'no dependency: can start at once'}${s.owner ? '\nowner ' + esc(s.owner) : ''}</title><rect width="${NW}" height="${NH}" rx="8"/><text x="10" y="18" class="n">S${s.n}</text><text x="42" y="18" class="g">${esc(trunc(s.goal, 21))}</text><text x="10" y="35" class="i">${esc(trunc(repo, 15).toUpperCase())} · T${s.tier || '?'} · ${esc((s.effective || '').toUpperCase())}</text></g>`);
   }
   const ready = ss.filter((s) => s.effective === 'ready').map((s) => 'S' + s.n);
@@ -2604,13 +2613,13 @@ async function refreshSessionDetail() {
   if (!d.ok) { $('sd-body').innerHTML = `<div class="warn">${esc(d.error || 'Could not load the session')}</div>`; return; }
   const s = d.session, t = d.timing || {}, run = d.run, rv = d.review, live = d.live || [];
   const eff = s.effective; const col = mapColor(s);
-  $('sd-pill').textContent = (eff === 'review' ? 'IN REVIEW' : eff === 'progress' ? 'IN PROGRESS' : eff).toUpperCase(); $('sd-pill').style.color = col;
+  $('sd-pill').textContent = MewoCore.planLabel(s); $('sd-pill').style.color = col;
   $('sd-title').textContent = `S${s.n} · ${s.goal}`;
   const running = run && run.alive, reviewing = rv && rv.alive;
   const pct = eff === 'merged' ? 100 : eff === 'review' ? 90 : t.started_at ? Math.min(85, Math.round(100 * t.elapsed_s / Math.max(1, t.typical_s))) : 0;
   const now = live.find((l) => l.state === 'working' || l.state === 'waiting') || live[live.length - 1];
   const steps = now ? [...now.chat].slice(-10).reverse() : [];
-  const what = eff === 'merged' ? 'Merged. Done.' : eff === 'review' ? (reviewing ? `A reviewer session is on the pull request (${fmtDur(rv.elapsed_s)} so far): checklists G and H, lint, types, tests.` : 'Pull request open, waiting for its review.') : eff === 'progress' && now && MewoCore.statusOf(now) === 'failed' ? `${MewoCore.outcomeNote(now)}` : running ? 'Working headless on this Mac.' : eff === 'progress' ? (now && now.state === 'waiting' ? 'Waiting for your answer: answer it in Activity or on the phone.' : 'Started; no live run at the moment.') : eff === 'ready' ? 'Ready: its dependencies are merged. The autopilot starts it next, or press Start.' : eff === 'blocked' ? 'Blocked: a person decides.' : `Waiting for ${(s.depends_on || []).map((x) => 'S' + x).join(', ') || 'its turn'}.`;
+  const what = eff === 'merged' ? 'Merged. Done.' : eff === 'review' ? (reviewing ? `A reviewer session is on the pull request (${fmtDur(rv.elapsed_s)} so far): checklists G and H, lint, types, tests.` : 'Pull request open, waiting for its review.') : eff === 'progress' && now && MewoCore.statusOf(now) === 'failed' ? `${MewoCore.outcomeNote(now)}` : running ? 'Working headless on this Mac.' : eff === 'progress' ? (now && now.state === 'waiting' ? 'Waiting for your answer: answer it in Activity or on the phone.' : 'Started; no live run at the moment.') : eff === 'ready' ? 'Ready: its dependencies are merged. The autopilot starts it next, or press Start.' : MewoCore.onHold(s) ? 'On hold: nothing starts it. To lift the hold, set its Status in the plan to Not started.' : eff === 'blocked' ? 'Blocked: a person decides.' : `Waiting for ${(s.depends_on || []).map((x) => 'S' + x).join(', ') || 'its turn'}.`;
   $('sd-body').innerHTML = `
     <div class="grid">
       <div class="card"><div class="k">NOW</div><div style="font-size:12.5px;line-height:1.45">${esc(what)}</div>
@@ -2678,17 +2687,17 @@ function buildBlock(f, fl) {
   const done = ss.length && merged === ss.length, bare = MewoCore.noPrompt(ss, b.hold);
   const par = b.parallel || 2, rev = b.review !== false, paused = !b.on && (b.resume_at || 0) > 0, outside = b.on && b.within_hours === false, work = (typeof meta !== 'undefined' && meta.work) || {};
   const tomorrow = paused && new Date(b.resume_at).toDateString() !== new Date().toDateString();
-  const mergeBox = `<label title="When the reviewer's report ends with PASS, the daemon merges the pull request itself: no approval on GitHub, the review comment is the record"><input type="checkbox" id="bd-merge" ${b.merge_on_pass ? 'checked' : ''}> MERGE ON PASS</label>`;
+  const mergeBox = `<label title="Ticked: a pull request that holds is merged into the feature branch without you, by its session, its review or Mewo; no approval on GitHub, the review comment is the record. Not ticked: it stays open until you merge it, and a session that depends on it waits. Counts for sessions and reviews that start from now on"><input type="checkbox" id="bd-merge" ${b.merge_on_pass ? 'checked' : ''}> MERGE ON PASS</label>`;
   // Only a Mac's daemon says yes or no here: its sessions are Terminal windows of their own.
   const closeBox = closeBoxHtml(b);
   return `<div class="build ${b.on ? 'on' : ''}"><div class="bh"><span class="k">BUILD AUTOPILOT${b.on ? (outside ? ' · AFTER HOURS' : b.attended ? ' · RUNNING WITH YOU' : ' · RUNNING') : paused ? ' · PAUSED' : done ? ' · DONE' : ''}</span><span class="p">${merged}/${ss.length} MERGED · ${running} RUNNING · ${review} IN REVIEW · ${ready} READY${blocked ? ' · ' + blocked + ' BLOCKED' : ''}</span></div>
     <div class="bar"><i style="width:${ss.length ? Math.round(merged / ss.length * 100) : 0}%"></i></div>
     ${bare.length ? `<div class="warn" style="margin:8px 0">${esc(MewoCore.noPromptText(bare))}</div>` : ''}
     <div class="br">${done ? '<span>EVERY SESSION MERGED · NEXT: STAGING</span>' : b.on
-      ? `<button class="btn" id="bd-pause" type="button" title="What runs finishes; nothing new starts until the next work hours">PAUSE FOR TODAY</button><button class="btn" id="bd-stopnow" type="button" title="Ends the running sessions too; they run again from their branches when you resume" style="border-color:var(--heat);color:var(--heat)">STOP NOW</button><button class="btn" id="bd-stop" type="button" title="Off, no resume planned">OFF</button><span>${par} AT A TIME · ${b.attended ? 'IN WINDOWS, YOU ANSWER' : 'HEADLESS'} · ${rev ? 'CLAUDE REVIEWS AND MERGES' : 'YOU MERGE'}${outside ? ` · OUTSIDE WORK HOURS: FINISHING WHAT RUNS, OPENS ${hm(work.next_start || 0)}` : ''}</span>${mergeBox}`
+      ? `<button class="btn" id="bd-pause" type="button" title="What runs finishes; nothing new starts until the next work hours">PAUSE FOR TODAY</button><button class="btn" id="bd-stopnow" type="button" title="Ends the running sessions too; they run again from their branches when you resume" style="border-color:var(--heat);color:var(--heat)">STOP NOW</button><button class="btn" id="bd-stop" type="button" title="Off, no resume planned">OFF</button><span>${par} AT A TIME · ${b.attended ? 'IN WINDOWS, YOU ANSWER' : 'HEADLESS'} · ${esc(MewoCore.whoMerges(b).toUpperCase())}${outside ? ` · OUTSIDE WORK HOURS: FINISHING WHAT RUNS, OPENS ${hm(work.next_start || 0)}` : ''}</span>${mergeBox}`
       : paused
         ? `<button class="btn go" id="bd-go" type="button">RESUME NOW</button><span>PAUSED · RESUMES BY ITSELF AT ${hm(b.resume_at)}${tomorrow ? ' TOMORROW' : ''}</span>`
-        : `<button class="btn go" id="bd-go" type="button" title="Every session runs headless and decides by itself where the plan says to ask">BUILD EVERYTHING</button><button class="btn" id="bd-with" type="button" title="The same build, but every session opens in a Mewo session window you watch, and asks you where the plan says to ask (your phone gets the question too)" style="border-color:var(--fire);color:var(--fire)">BUILD WITH ME</button><label title="How many sessions of the plan run at the same time, each in its own git worktree; a session starts only once every session it depends on is merged">AT A TIME <select id="bd-par">${[1, 2, 3, 4].map((n) => `<option ${n === par ? 'selected' : ''}>${n}</option>`).join('')}</select></label><label><input type="checkbox" id="bd-rev" ${rev ? 'checked' : ''}> CLAUDE REVIEWS AND MERGES</label>${mergeBox}`}</div>${done ? '' : modelBoxHtml(b)}${closeBox}
+        : `<button class="btn go" id="bd-go" type="button" title="Every session runs headless and decides by itself where the plan says to ask">BUILD EVERYTHING</button><button class="btn" id="bd-with" type="button" title="The same build, but every session opens in a Mewo session window you watch, and asks you where the plan says to ask (your phone gets the question too)" style="border-color:var(--fire);color:var(--fire)">BUILD WITH ME</button><label title="How many sessions of the plan run at the same time, each in its own git worktree; a session starts only once every session it depends on is merged">AT A TIME <select id="bd-par">${[1, 2, 3, 4].map((n) => `<option ${n === par ? 'selected' : ''}>${n}</option>`).join('')}</select></label><label><input type="checkbox" id="bd-rev" ${rev ? 'checked' : ''}> CLAUDE REVIEWS</label>${mergeBox}`}</div>${done ? '' : modelBoxHtml(b)}${closeBox}
     <div class="br" style="margin-top:7px"><span>WORK HOURS</span><input id="bd-hours" value="${esc(work.hours || '')}" placeholder="09:00-18:00 · empty: always" style="width:170px"><span>DAYS</span><input id="bd-days" value="${esc(daysText(work.days || []))}" placeholder="1-5 · empty: every day" style="width:120px"><button class="btn" id="bd-hours-save" type="button">SAVE</button><span>${work.hours ? (work.within ? 'INSIDE THEM NOW' : `OUTSIDE NOW · OPEN AGAIN ${hm(work.next_start || 0)}`) : 'ALWAYS ON: THE BUILD RUNS AT NIGHT TOO'}</span></div></div>`;
 }
 const daysText = (d) => { if (!d.length) return ''; const s = [...d].sort((a, b) => a - b); const run = s.every((v, i) => i === 0 || v === s[i - 1] + 1); return run && s.length > 2 ? `${s[0]}-${s[s.length - 1]}` : s.join(','); };
@@ -2699,8 +2708,10 @@ function wireFlow(box, f) {
     const parSel = box.querySelector('#bd-par'), revSel = box.querySelector('#bd-rev');
     const par = parSel ? +parSel.value : (b0.parallel || 2), rev = revSel ? revSel.checked : b0.review !== false;
     if (!parSel && !confirm('Resume the build now?')) return;
-    if (parSel && !attended && !confirm(`Build everything? Every session of the plan starts by itself, ${par} at a time, in dependency order${rev ? ', and Claude checks each pull request for the builder (Checklist F, no second reader) and merges it' : ''}. The sessions run headless: where the plan says to ask, each decides by itself and writes the choice into OPEN_QUESTIONS.md. You can pause or stop it any time.`)) return;
-    if (parSel && attended && !confirm(`Build with me? The same build, ${par} at a time, in dependency order${rev ? ', and Claude checks each pull request for the builder (Checklist F, no second reader) and merges it' : ''}, but every session opens in a Mewo session window of its own on this computer. You watch it work, and where the plan says to ask, it asks you and waits: answer in its window, or on your phone. Leave each window open until its session has opened its pull request.`)) return;
+    const mgSel = box.querySelector('#bd-merge'), merge = mgSel ? mgSel.checked : !!b0.merge_on_pass;
+    const after = `${rev ? ', and Claude checks each pull request for the builder (Checklist F, no second reader)' : ''}${merge ? (rev ? ' and merges it' : ', and each session merges its own pull request') : `${rev ? '; ' : ', and '}you merge each pull request yourself (a session that depends on it waits for that)`}`;
+    if (parSel && !attended && !confirm(`Build everything? Every session of the plan starts by itself, ${par} at a time, in dependency order${after}. The sessions run headless: where the plan says to ask, each decides by itself and writes the choice into OPEN_QUESTIONS.md. You can pause or stop it any time.`)) return;
+    if (parSel && attended && !confirm(`Build with me? The same build, ${par} at a time, in dependency order${after}, but every session opens in a Mewo session window of its own on this computer. You watch it work, and where the plan says to ask, it asks you and waits: answer in its window, or on your phone. Leave each window open until its session has opened its pull request.`)) return;
     btn.disabled = true; btn.textContent = 'STARTING…';
     const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, on: true, parallel: par, review: rev, ...(parSel ? { attended } : {}), ...pcArg(f) });
     if (!r.ok) alert(r.error || 'Could not start it'); setTimeout(refreshFeatures, 800);
@@ -2708,7 +2719,7 @@ function wireFlow(box, f) {
   const go2 = box.querySelector('#bd-go'); if (go2) go2.onclick = startBuild(go2, false);
   const withMe = box.querySelector('#bd-with'); if (withMe) withMe.onclick = startBuild(withMe, true);
   const mg = box.querySelector('#bd-merge'); if (mg) mg.onchange = async () => {
-    if (mg.checked && !confirm('Merge on pass? When a review ends with PASS, the daemon merges the pull request itself. GitHub records no approval; the reviewer\'s comment is the record.')) { mg.checked = false; return; }
+    if (mg.checked && !confirm('Merge on pass? A pull request that holds is merged into the feature branch without you: by its session, its review, or Mewo when the review ends with PASS. GitHub records no approval; the reviewer\'s comment is the record.')) { mg.checked = false; return; }
     const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, on: !!b0.on, merge_on_pass: mg.checked, ...pcArg(f) });
     if (!r.ok) alert(r.error || 'Could not change it'); setTimeout(refreshFeatures, 500);
   };
@@ -2836,7 +2847,7 @@ function renderFeature() {
     for (const s of plan.sessions) {
       const live = (s.live || []).map((l) => `${esc(l.short)} ${stateLabel(MewoCore.statusOf(l)).toUpperCase()}${l.tier ? ' T' + l.tier : ''}`).join(', ');
       h.push(`<div class="srow" data-n="${s.n}"><div class="n">S${s.n}</div><div><div class="g">${esc(s.goal)} ${plLink('session:' + s.n)}</div><div class="i">${esc((s.level || '').toUpperCase())} · TIER ${s.tier || '?'} · ${esc(s.repo || f.repos[0] || '')}${s.owner ? ' · ' + esc(s.owner.toUpperCase()) : ''}${s.depends_on && s.depends_on.length ? ' · AFTER ' + s.depends_on.join(', ') : ''}${s.attempts ? ` · ${s.attempts} ATTEMPT${s.attempts > 1 ? 'S' : ''}` : ''}${live ? ' · ' + live : ''}${s.note ? ' · ' + esc(s.note.toUpperCase()) : ''}${s.effective === 'ready' && !String(s.prompt || '').trim() ? ' <span class="w">· NO PROMPT YET</span>' : ''}${(s.warnings || []).map((w) => ` <span class="w">· ${esc(w)}</span>`).join('')}</div></div>
-        <div class="a"><span class="pill ${esc(s.effective)}">${esc((s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : s.effective).toUpperCase())}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${mergeBtn(f, s)}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}${isHeld(f, s) ? `<button class="btn unhold" type="button" data-n="${s.n}" title="It was cancelled or held back: the autopilot leaves it alone">GIVE BACK TO AUTOPILOT</button>` : ''}</div></div>`);
+        <div class="a"><span class="pill ${esc(s.effective)}">${esc(MewoCore.planLabel(s))}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${mergeBtn(f, s)}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}${isHeld(f, s) ? `<button class="btn unhold" type="button" data-n="${s.n}" title="It was cancelled or held back: the autopilot leaves it alone">GIVE BACK TO AUTOPILOT</button>` : ''}</div></div>`);
     }
   } else if (!f.light) {
     h.push(`<div class="sec"><span>SESSION PLAN</span></div><div class="lab">NO SESSION_PLAN.md YET · WRITE IT IN CLAUDE COWORK WITH THE session-plan SKILL</div>`);

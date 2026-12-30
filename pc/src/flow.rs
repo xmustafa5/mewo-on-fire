@@ -525,7 +525,7 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
     if let (Some(m), true) = (merge_on_pass, on == prev && parallel.is_none() && review.is_none() && attended.is_none() && resume_at == 0) {
         let st = update(ws, &f.key, |st| {
             st.build_merge_on_pass = m;
-            st.note(if m { "Merge on pass on: a pull request whose review ends with PASS is merged by the daemon" } else { "Merge on pass off" });
+            st.note(if m { "Merge on pass on: a pull request whose review ends with PASS is merged by the daemon" } else { "Merge on pass off: you merge. Sessions and reviews that run already keep what they were told" });
         });
         return json!({"ok": true, "on": st.build_auto, "parallel": st.build_parallel, "review": !st.build_no_review, "resume_at": st.build_resume_at, "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended});
     }
@@ -556,7 +556,7 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
         st.note(if on { "Build autopilot on".to_string() } else if resume_at > 0 { "Build paused: what runs finishes, nothing new starts until it resumes".to_string() } else { "Build autopilot off".to_string() });
     });
     let title = if on {
-        format!("Build autopilot on: {} at a time, {}, {}", st.build_parallel, if st.build_attended { "in windows you watch" } else { "headless" }, if st.build_no_review { "the builder merges" } else { "Claude checks and merges for the builder" })
+        format!("Build autopilot on: {} at a time, {}, {}", st.build_parallel, if st.build_attended { "in windows you watch" } else { "headless" }, who_merges(!st.build_no_review, st.build_merge_on_pass))
     } else if resume_at > 0 {
         "Build paused".to_string()
     } else {
@@ -564,6 +564,16 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
     };
     journal(ws, &f.key, "build", &title, Vec::new(), "", true, json!({"prev": prev, "on": on}));
     json!({"ok": true, "on": st.build_auto, "parallel": st.build_parallel, "review": !st.build_no_review, "resume_at": st.build_resume_at, "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended})
+}
+
+/// What the two boxes of the build come to (the page says the same: `whoMerges`).
+fn who_merges(review: bool, merge: bool) -> &'static str {
+    match (review, merge) {
+        (true, true) => "Claude checks and merges",
+        (true, false) => "Claude checks, you merge",
+        (false, true) => "each session merges its own",
+        (false, false) => "you merge",
+    }
 }
 
 /// The model of the feature's next build sessions, from the console:
@@ -832,7 +842,7 @@ pub fn next_action(ws: &Path, f: &Feature, flow: &FlowState, sessions: &[Session
                 return a;
             }
             if let Some(s) = plan.sessions.iter().find(|s| s.effective == "blocked" || s.effective == "waiting") {
-                let mut a = action("wait", 9, format!("Session {} {}", s.n, if s.effective == "blocked" { "is blocked" } else { "waits" }), if s.note.is_empty() { "See OPEN_QUESTIONS.md".to_string() } else { s.note.clone() });
+                let mut a = action("wait", 9, format!("Session {} {}", s.n, if policy::on_hold(&s.status) { "is on hold" } else if s.effective == "blocked" { "is blocked" } else { "waits" }), if s.note.is_empty() { "See OPEN_QUESTIONS.md".to_string() } else { s.note.clone() });
                 a.auto = false;
                 return a;
             }
