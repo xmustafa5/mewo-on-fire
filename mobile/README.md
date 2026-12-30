@@ -98,6 +98,10 @@ run `mewo install` again. It adds the `listen` Stop hook and the
   newest first. Each row shows the title, project, PC, state (**Working**,
   **Finished**, **Needs you** or **Closed**), Claude's last reply, and a badge
   that counts messages still queued. Pull down to refresh.
+- The row under the tabs filters the sessions by state, with how many there are
+  of each. The button with the sliders sorts them (newest first, needs you
+  first, by project or by name) and filters by project and PC. The order is
+  remembered; the filters are cleared when the app restarts.
 - Tap a session to open its chat. Your prompts appear on the right, and
   messages sent from the phone are marked "📱 from phone". Claude's replies
   appear on the left. Tool calls show

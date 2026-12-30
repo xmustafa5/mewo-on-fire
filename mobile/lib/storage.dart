@@ -9,7 +9,8 @@ import 'models.dart';
 /// foreground-task isolate.
 ///
 /// Key ownership (one writer per key):
-/// - UI isolate:   `pcs`, `settings`, `first_launch_done`, `outbox_cache`
+/// - UI isolate:   `pcs`, `settings`, `first_launch_done`, `outbox_cache`,
+///                 `sessions_sort`
 /// - Task isolate: `events`, `since_<pcId>`, `hosts_<pcId>`, `pending_requests`,
 ///                 `sessions_cache`
 ///
@@ -27,6 +28,7 @@ class Store {
   static const kPendingRequests = 'pending_requests';
   static const kSessionsCache = 'sessions_cache';
   static const kOutboxCache = 'outbox_cache';
+  static const kSessionsSort = 'sessions_sort';
   static const kFirstLaunchDone = 'first_launch_done';
   static const kQueuedAnswerPrefix = 'queued_answer_';
   static const kQueuedSendPrefix = 'queued_send_';
@@ -83,6 +85,11 @@ class Store {
   static Future<bool> firstLaunchDone() async => (await _p.getBool(kFirstLaunchDone)) ?? false;
 
   static Future<void> setFirstLaunchDone() => _p.setBool(kFirstLaunchDone, true);
+
+  // ---- order of the Sessions list (UI writes) ----
+  static Future<String?> loadSessionSort() => _p.getString(kSessionsSort);
+
+  static Future<void> saveSessionSort(String sort) => _p.setString(kSessionsSort, sort);
 
   // ---- events (task writes) ----
   static Future<List<HistoryEntry>> loadEvents() async {

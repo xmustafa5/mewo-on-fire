@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import '../session_filter.dart';
+import '../storage.dart';
 import 'chat_screen.dart';
 import 'features_tab.dart';
 import 'flow_sheets.dart';
@@ -12,6 +14,7 @@ import 'projects_tab.dart';
 import 'history_tab.dart' show relativeTime;
 import 'home_screen.dart' show EmberTabBar;
 import 'seen_timer.dart';
+import 'session_filter_bar.dart';
 import 'theme/ember.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
@@ -21,7 +24,8 @@ import 'windows_tab.dart';
 /// (v4.0), the features, or the tabs of the Mewo Session windows (v3.4).
 enum _Mode { sessions, projects, features, windows }
 
-/// All Claude Code sessions of all PCs, newest first (PROTOCOL.md v1.2).
+/// All Claude Code sessions of all PCs (PROTOCOL.md v1.2), newest first unless
+/// the user sorts or filters them.
 class SessionsTab extends StatefulWidget {
   const SessionsTab({super.key});
 
@@ -32,6 +36,26 @@ class SessionsTab extends StatefulWidget {
 class _SessionsTabState extends State<SessionsTab> with SeenTimer {
   Timer? _tick;
   _Mode _mode = _Mode.sessions;
+
+  /// The order is kept on the phone. What is left out is not: after a restart
+  /// no session is missing from the list.
+  SessionFilter _filter = const SessionFilter();
+
+  void _setFilter(SessionFilter f) {
+    if (f.sort != _filter.sort) {
+      Store.saveSessionSort(f.sort.name).catchError((Object e) => debugPrint('mewo: saving the order failed: $e'));
+    }
+    setState(() => _filter = f);
+  }
+
+  Future<void> _loadSort() async {
+    try {
+      final sort = SessionSort.parse(await Store.loadSessionSort());
+      if (mounted) setState(() => _filter = _filter.withSort(sort));
+    } catch (e) {
+      debugPrint('mewo: loading the order failed: $e');
+    }
+  }
 
   void _setMode(_Mode mode) {
     setState(() => _mode = mode);
@@ -50,6 +74,7 @@ class _SessionsTabState extends State<SessionsTab> with SeenTimer {
   @override
   void initState() {
     super.initState();
+    _loadSort();
     // Refresh relative times.
     _tick = Timer.periodic(const Duration(minutes: 1), (_) {
       if (mounted) setState(() {});
@@ -83,9 +108,12 @@ class _SessionsTabState extends State<SessionsTab> with SeenTimer {
       listenable: state,
       builder: (context, _) {
         final sessions = state.sessions;
+        final shown = _filter.apply(sessions);
         final summary = switch (_mode) {
           _Mode.windows => windowsSummary(state),
           _Mode.projects => projectsSummary(state),
+          _Mode.sessions when _filter.narrows && sessions.isNotEmpty =>
+            '${shown.length} of ${sessions.length} ${sessions.length == 1 ? 'session' : 'sessions'}',
           _ => _summary(sessions),
         };
         final title = switch (_mode) { _Mode.sessions => 'Sessions', _Mode.projects => 'Projects', _Mode.features => 'Features', _Mode.windows => 'Windows' };
@@ -155,6 +183,19 @@ class _SessionsTabState extends State<SessionsTab> with SeenTimer {
                           ]
                         : [
                             GhostIconButton(
+                              icon: Icons.tune_rounded,
+                              tooltip: 'Sort and filter',
+                              color: _filter.project != null || _filter.pcId != null ? Ember.amber : null,
+                              onPressed: sessions.isEmpty
+                                  ? null
+                                  : () => showSessionFilterSheet(
+                                        context,
+                                        sessions: sessions,
+                                        filter: _filter,
+                                        onChanged: _setFilter,
+                                      ),
+                            ),
+                            GhostIconButton(
                               icon: Icons.refresh_rounded,
                               tooltip: 'Refresh',
                               onPressed: state.refreshSessions,
@@ -183,6 +224,10 @@ class _SessionsTabState extends State<SessionsTab> with SeenTimer {
                     ),
                   ),
                 ),
+                if (_mode == _Mode.sessions && sessions.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: SessionStatusBar(sessions: sessions, filter: _filter, onChanged: _setFilter),
+                  ),
                 if (_mode == _Mode.features)
                   ...featureSlivers(context, state)
                 else if (_mode == _Mode.windows)
@@ -208,15 +253,24 @@ class _SessionsTabState extends State<SessionsTab> with SeenTimer {
                             ),
                     ),
                   )
+                else if (shown.isEmpty)
+                  SliverToBoxAdapter(
+                    child: EmptyState(
+                      icon: Icons.filter_alt_off_rounded,
+                      title: 'No session matches',
+                      body: 'The filter hides ${sessions.length == 1 ? 'your session' : 'all ${sessions.length} sessions'}.',
+                      action: EmberButton(label: 'Show all', onPressed: () => _setFilter(_filter.cleared())),
+                    ),
+                  )
                 else
                   SliverPadding(
                     padding: const EdgeInsets.only(top: 8),
                     sliver: SliverList.builder(
-                      itemCount: sessions.length,
+                      itemCount: shown.length,
                       itemBuilder: (context, i) => FadeSlideIn(
-                        key: ValueKey<String>(sessions[i].key),
+                        key: ValueKey<String>(shown[i].key),
                         delay: Motion.stagger(i),
-                        child: _SessionCard(entry: sessions[i]),
+                        child: _SessionCard(entry: shown[i]),
                       ),
                     ),
                   ),
