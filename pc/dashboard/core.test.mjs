@@ -968,3 +968,16 @@ test('outcomeNote: a window that Mewo closed says so', () => {
   assert.match(C.outcomeNote(S('a', { state: 'ended', outcome: 'tidied' })), /^Mewo closed its window/);
   assert.equal(C.statusOf(S('a', { state: 'ended', outcome: 'tidied' })), 'ended');
 });
+
+// ---------- v4.18 ----------
+
+test('noPrompt: ready, without a prompt, not held back', () => {
+  const s = (n, effective, prompt = '') => ({ n, effective, prompt });
+  const plan = [s(24, 'blocked'), s(25, 'ready'), s(26, 'waiting'), s(27, 'ready', 'Build it'), s(28, 'ready', '  '), s(31, 'ready')];
+  assert.deepEqual(C.noPrompt(plan, []), [25, 28, 31]);
+  assert.deepEqual(C.noPrompt(plan, [28]), [25, 31]);
+  assert.deepEqual(C.noPrompt(undefined, undefined), []);
+  assert.equal(C.noPromptText([]), '');
+  assert.match(C.noPromptText([25]), /^Session 25 has no prompt yet/);
+  assert.match(C.noPromptText([25, 28, 31]), /^Sessions 25, 28 and 31 have no prompt yet/);
+});

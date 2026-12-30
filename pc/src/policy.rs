@@ -140,7 +140,7 @@ pub fn product_dir(ws: &Path) -> PathBuf {
 
 /// The workspace `cwd` is inside (itself, a notebook, a code repository…).
 pub fn workspace_for(cwd: &str) -> Option<PathBuf> {
-    if cwd.is_empty() {
+    if cwd.is_empty() || crate::access::waiting() {
         return None;
     }
     let mut dir = Path::new(cwd);
@@ -165,15 +165,26 @@ fn workspaces_file() -> PathBuf {
 
 /// Workspaces seen so far (sessions ran inside them), existing ones only.
 pub fn workspaces() -> Vec<PathBuf> {
-    let list: Vec<String> = fs::read_to_string(workspaces_file())
+    // v4.18: a look inside would hang until the user answers macOS.
+    if crate::access::waiting() {
+        return Vec::new();
+    }
+    workspaces_noted().into_iter().map(PathBuf::from).filter(|p| is_workspace(p)).collect()
+}
+
+/// v4.18: the same as they are written down, without a look at the disk.
+pub fn workspaces_noted() -> Vec<String> {
+    fs::read_to_string(workspaces_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    list.into_iter().map(PathBuf::from).filter(|p| is_workspace(p)).collect()
+        .unwrap_or_default()
 }
 
 /// Keeps a workspace for later `features` queries. True when it was new.
 pub fn remember_workspace(ws: &Path) -> bool {
+    if crate::access::waiting() {
+        return false; // the list reads as empty now: writing it would lose the others
+    }
     let mut list = workspaces();
     if list.iter().any(|p| p == ws) {
         return false;
@@ -228,7 +239,7 @@ pub fn mark_blocked() {
 
 /// True while git is known to hang for the daemon (no folder access).
 pub fn git_blocked() -> bool {
-    GIT_BLOCKED_UNTIL
+    crate::access::waiting() || GIT_BLOCKED_UNTIL
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .is_some_and(|until| until > Instant::now())
@@ -2137,7 +2148,7 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
             "merged".to_string()
         } else if ps.pr_state == "open" || status == "in review" {
             "review".to_string()
-        } else if status == "blocked" {
+        } else if says_blocked(&ps.status) {
             "blocked".to_string()
         } else if ps.running || status == "in progress" {
             "progress".to_string()

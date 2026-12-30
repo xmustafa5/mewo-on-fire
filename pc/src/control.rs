@@ -183,7 +183,11 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                 "vscode_open" => {
                     let id = req.get("session_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let fallback = state.session_list().into_iter().find(|s| s.id == id).map(|s| s.cwd).unwrap_or_default();
-                    match crate::daemon::vscode_open(id, fallback).await {
+                    let opened = match tokio::task::block_in_place(|| crate::desk::folder_back(&state, &id)) {
+                        Ok(()) => crate::daemon::vscode_open(id, fallback).await,
+                        Err(e) => Err(e),
+                    };
+                    match opened {
                         Ok(()) => json!({"ok": true}),
                         Err(error) => json!({"ok": false, "error": error}),
                     }
@@ -684,7 +688,7 @@ pub(crate) fn plane_request(state: &AppState, req: &Value) -> Value {
             }
             let key = s("feature");
             let Some(ws) = workspace_of(&s("workspace"), &key) else {
-                return json!({"ok": false, "error": format!("No workspace with the feature {key}")});
+                return json!({"ok": false, "error": no_workspace(&format!("No workspace with the feature {key}"))});
             };
             let n = req.get("n").and_then(Value::as_u64).unwrap_or(0) as u32;
             if s("cmd") == "plane_tasks" {
@@ -839,7 +843,7 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
     // Workspace-level commands (v1.8).
     if cmd == "set_role" || cmd == "new_feature" {
         let Some(ws) = (if s("workspace").is_empty() { policy::workspaces().into_iter().next() } else { policy::workspace_for(&s("workspace")) }) else {
-            return json!({"ok": false, "error": "No workspace known yet"});
+            return json!({"ok": false, "error": no_workspace("No workspace known yet")});
         };
         return match cmd.as_str() {
             "set_role" => match flow::set_role(&ws, &s("role"), &s("name"), &s("phone"), &s("pc"), &s("plane")) {
@@ -854,7 +858,7 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
     }
     let key = s("feature");
     let Some(ws) = workspace_of(&s("workspace"), &key) else {
-        return json!({"ok": false, "error": format!("No workspace with the feature {key}")});
+        return json!({"ok": false, "error": no_workspace(&format!("No workspace with the feature {key}"))});
     };
     match cmd.as_str() {
         // Policy V1.5: the app owner signs PRD V1.0 with spec V1.0, the
@@ -1414,6 +1418,11 @@ fn design_words(dir: &str, feature: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Why there is no workspace to work in: macOS holds Mewo out of it (v4.18), or `why`.
+fn no_workspace(why: &str) -> String {
+    if crate::access::waiting() { crate::access::message() } else { why.to_string() }
 }
 
 fn workspace_of(workspace: &str, key: &str) -> Option<std::path::PathBuf> {

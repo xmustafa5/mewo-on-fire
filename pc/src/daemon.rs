@@ -643,6 +643,10 @@ impl AppState {
     /// v1.7: every feature of the workspaces this PC's sessions work in,
     /// with the live state of their plan sessions.
     pub async fn features_json(&self) -> Value {
+        // v4.18: not "no features": the pages and the phones keep what they have.
+        if crate::access::waiting() {
+            return json!({"ok": false, "error": crate::access::message(), "pc_id": self.config.pc_id, "pc_name": self.config.name});
+        }
         let mut workspaces = policy::workspaces();
         for s in self.session_list() {
             if let Some(ws) = policy::workspace_for(&s.cwd) {
@@ -1594,6 +1598,8 @@ impl AppState {
             "sessions": session_count,
             "listening": listening,
             "account": account_name(),
+            // v4.18: what the user has to do on this Mac before Mewo can work, or "".
+            "needs": crate::access::message(),
             "auto_continue": config::auto_continue(),
             "peers": self.peers.list().len(),
             "peers_connected": self.peers.summary().iter().filter(|p| p.get("connected").and_then(Value::as_bool).unwrap_or(false)).count(),
@@ -1693,6 +1699,11 @@ async fn run_async() -> Result<()> {
         relay: watch::Sender::new(relay::Target::of(&config)),
         relay_error: Mutex::new(String::new()),
     });
+    // v4.18: one thread goes into the projects' folders before the others: macOS may ask first.
+    let mut projects = policy::workspaces_noted();
+    projects.extend(state.session_list().into_iter().map(|s| s.cwd));
+    crate::access::start(&projects);
+
     // v4.0: read Claude Code's history once now, so a phone's first look at
     // the projects does not wait for it.
     tokio::task::spawn_blocking(|| {
@@ -1717,6 +1728,7 @@ async fn run_async() -> Result<()> {
     tokio::spawn(control::serve(state.clone(), control_listener));
     tokio::spawn(server::serve(state.clone(), tcp_listener, acceptor));
     tokio::spawn(expire_loop(state.clone()));
+    tokio::spawn(access_loop(state.clone()));
     tokio::spawn(sessions_loop(state.clone()));
     tokio::spawn(reconnect_loop(state.clone()));
     tokio::spawn(match_loop(state.clone()));
@@ -1753,6 +1765,10 @@ fn watchdog() {
                 let ok = control::request(&json!({"cmd": "status"}), Duration::from_secs(10)).map(|v| v.get("ok").and_then(Value::as_bool).unwrap_or(false)).unwrap_or(false);
                 if ok {
                     misses = 0;
+                    continue;
+                }
+                // v4.18: the user has to answer macOS; a restart only asks again.
+                if crate::access::waiting() {
                     continue;
                 }
                 misses += 1;
@@ -2248,6 +2264,16 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         }
         return;
     }
+    // v4.18: a session without a prompt cannot start: said once, not passed over in silence.
+    let missing = flow::without_prompt(plan, &st.build_hold);
+    if missing != st.prompt_told {
+        flow::update(ws, &f.key, |x| x.prompt_told = missing.clone());
+        if missing.iter().any(|n| !st.prompt_told.contains(n)) {
+            let text = flow::no_prompt_text(&missing);
+            flow::update(ws, &f.key, |x| x.note(text.clone()));
+            let _ = state.emit(Event { kind: "warning".to_string(), project: f.app.clone(), cwd: ws.to_string_lossy().into_owned(), message: format!("{} / {}: {text}", f.app, f.slug), detail: format!("{}|session|{}", f.key, missing[0]), ..Event::default() }, &Meta::default());
+        }
+    }
     // Ready sessions start, so many at a time, one a tick.
     let last_of = |n: u32| st.runs.iter().rev().find(|r| r.step == 9 && r.note == n.to_string());
     // A headless start gets 15 minutes to show up; a Desktop start (no pid) waits for a person, so only 3.
@@ -2450,6 +2476,27 @@ async fn match_loop(state: Arc<AppState>) {
                 }
             }
         }
+    }
+}
+
+/// v4.18: tells the phones and the feed when macOS keeps Mewo out of the
+/// projects' folders, once for each thing the user has to do.
+async fn access_loop(state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut told = String::new();
+    loop {
+        tick.tick().await;
+        let now = crate::access::message();
+        if now == told {
+            continue;
+        }
+        if now.is_empty() {
+            eprintln!("mewo: the projects' folders are open");
+        } else {
+            let _ = state.emit(Event { kind: "warning".to_string(), project: "Mewo".to_string(), message: now.clone(), detail: "folder_access".to_string(), ..Event::default() }, &Meta::default());
+        }
+        told = now;
     }
 }
 

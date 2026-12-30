@@ -225,6 +225,9 @@ pub fn status() -> Result<()> {
     // line of its own.
     let hosts: Vec<String> = hosts.into_iter().filter(|h| !h.contains("://")).collect();
     println!("Mewo on Fire daemon: running");
+    if !str_field(&resp, "needs").is_empty() {
+        println!("\n  {}\n", str_field(&resp, "needs"));
+    }
     println!(
         "  PC name:      {} (id {})",
         str_field(&resp, "name"),

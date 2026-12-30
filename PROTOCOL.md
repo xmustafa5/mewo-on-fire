@@ -2289,3 +2289,37 @@ under "Waiting for you", and the Reports tab listed them as finished.
   Mewo closed the window, not the user.
 - The worktree of a merged session is removed only when no session is open in
   it. `session_resume` makes it again when it is gone.
+
+# v4.18 — Mewo says what it waits for
+
+After an update macOS asks again whether mewo may use Documents or Downloads.
+Until the user answered, every thread that looked into a project hung, and the
+daemon soon answered nobody and restarted over and over.
+
+- One thread goes into those folders first. Until it is through, nothing else
+  of the daemon does, and the watchdog does not restart it.
+- `status`: `needs`, what the user has to do on this computer before Mewo can
+  work ("Click Allow on your Mac. …"), or `""`. The console shows it over every
+  view, `mewo status` prints it, and the phones get it as a `warning` with
+  `detail: "folder_access"`.
+- `features` meanwhile answers `{"ok": false, "error"}` with the same words.
+- A session of a plan that could start but has no prompt is named: a `warning`
+  once while the build is on (again when it is turned on again), and in the
+  console's build panel and session list.
+- A Status cell such as `**Blocked** (question 4)` counts as blocked: only
+  "Blocked" without the asterisks did.
+- `vscode_open` and `open_on_pc` make the worktree of a merged session again
+  when it is gone, as `session_resume` does (v4.17).
+
+# v4.19 — The right VS Code window
+
+`code --status` leaves out the number of each window whose pid is lower than
+VS Code's own: every new window, once the pids of a Mac have started again
+from the bottom. "Reopen and send" then waited a minute, and the link without a
+`windowId` opened its tab in whatever window was used last.
+
+- The number of a folder's window comes from VS Code's logs
+  (`logs/<start>/window<n>`), by the folder's whole path; then from
+  `code --status`. Whether the window is open: from the titles there, which are
+  complete.
+- Without a number the folder's window comes forward again right before the link.

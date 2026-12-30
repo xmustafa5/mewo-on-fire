@@ -410,6 +410,9 @@ const AGAIN_STARTING: Duration = Duration::from_secs(10 * 60);
 /// v4.17: a closed session is being opened again and may not have reported
 /// yet: its folder is needed.
 pub fn opening(id: &str) -> bool {
+    if REOPENED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(x, t)| x == id && t.elapsed() < REOPEN_WAIT) {
+        return true;
+    }
     AGAIN.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(x, _, pid)| x == id && (*pid == 0 || runner::alive(*pid)))
 }
 
@@ -420,6 +423,34 @@ fn folder_again(b: &Build, folder: &str) -> Result<(), String> {
         return Ok(());
     }
     policy::worktree_for(&b.ws, &b.repo, &format!("S{}", b.n), &format!("{}-s{}", b.branch, b.n), &b.branch).map(|_| ())
+}
+
+/// v4.18: sessions being opened again in VS Code, whose process Mewo does
+/// not know: their folder stays for as long as VS Code may take.
+static REOPENED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const REOPEN_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// v4.18: before a session is opened in VS Code ("Reopen and send", "Open on
+/// PC"): the folder it ran in, made again when it went with the merge.
+/// Blocking.
+pub fn folder_back(state: &AppState, id: &str) -> Result<(), String> {
+    let Some(session) = known(state, id) else { return Ok(()) };
+    let folder = history::find(id).map(|p| p.cwd).filter(|c| !c.is_empty()).unwrap_or_else(|| session.cwd.clone());
+    if folder.is_empty() || std::path::Path::new(&folder).is_dir() {
+        return Ok(());
+    }
+    let Some(b) = build_of(state, &session) else { return Ok(()) };
+    {
+        // First: the autopilot removes a merged session's folder unless it is opening.
+        let mut list = REOPENED.lock().unwrap_or_else(|p| p.into_inner());
+        list.retain(|(x, t)| x != id && t.elapsed() < REOPEN_WAIT);
+        list.push((id.to_string(), Instant::now()));
+    }
+    let made = folder_again(&b, &folder);
+    if made.is_err() {
+        REOPENED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(x, _)| x != id);
+    }
+    made
 }
 
 /// `session_resume`: a session that has ended goes on in a new terminal

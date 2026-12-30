@@ -577,11 +577,11 @@ async fn handle_project_sessions(state: &AppState, sink: &mut WsSink, msg: &Valu
 /// `open_on_pc` → `open_on_pc_result` (v4.0): VS Code opens the session's
 /// project and the session in a Claude Code tab, starting VS Code when it is
 /// closed. The result comes once the link is handed to VS Code.
-async fn handle_open_on_pc(state: &AppState, device: &Device, later: &mpsc::UnboundedSender<Value>, msg: &Value) -> Result<()> {
+async fn handle_open_on_pc(state: &Arc<AppState>, device: &Device, later: &mpsc::UnboundedSender<Value>, msg: &Value) -> Result<()> {
     let client_id = str_field(msg, "client_id").to_string();
     let id = str_field(msg, "session_id").to_string();
     let known = state.session_list().into_iter().find(|s| s.id == id);
-    let later = later.clone();
+    let (state, later) = (state.clone(), later.clone());
     if known.as_ref().is_some_and(|s| !s.desktop.is_empty()) {
         let _ = later.send(json!({"type": "open_on_pc_result", "client_id": client_id, "ok": false, "error": "This session runs in Claude Desktop: open it there."}));
         return Ok(());
@@ -589,7 +589,10 @@ async fn handle_open_on_pc(state: &AppState, device: &Device, later: &mpsc::Unbo
     let fallback = known.map(|s| s.cwd).unwrap_or_default();
     eprintln!("mewo: device {} ({}) opens session {} in VS Code", device.id, device.name, id.chars().take(8).collect::<String>());
     tokio::spawn(async move {
-        let result = crate::daemon::vscode_open(id, fallback).await;
+        let result = match tokio::task::block_in_place(|| crate::desk::folder_back(&state, &id)) {
+            Ok(()) => crate::daemon::vscode_open(id, fallback).await,
+            Err(e) => Err(e),
+        };
         if let Err(e) = &result {
             eprintln!("mewo: could not open a session in VS Code: {e}");
         }

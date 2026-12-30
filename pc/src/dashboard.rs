@@ -176,7 +176,7 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
 }
 
 /// `%20` and friends in a path.
-fn unpercent(s: &str) -> String {
+pub fn unpercent(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

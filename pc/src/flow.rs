@@ -140,6 +140,22 @@ pub struct FlowState {
     /// Sessions whose count starts again at the next tick, which knows
     /// their attempts.
     pub attempts_reset: Vec<u32>,
+    /// v4.18: the sessions the user was told have no prompt.
+    pub prompt_told: Vec<u32>,
+}
+
+/// v4.18: the sessions of a plan that could start now but have no prompt.
+pub fn without_prompt(plan: &crate::policy::Plan, hold: &[u32]) -> Vec<u32> {
+    plan.sessions.iter().filter(|s| s.effective == "ready" && s.prompt.trim().is_empty() && !hold.contains(&s.n)).map(|s| s.n).collect()
+}
+
+/// "Session 25 has no prompt yet…" (the page says the same: `noPrompt` in index.html).
+pub fn no_prompt_text(missing: &[u32]) -> String {
+    match missing {
+        [] => String::new(),
+        [n] => format!("Session {n} has no prompt yet, so the build cannot start it. Write its prompt in SESSION_PLAN.md."),
+        [first @ .., last] => format!("Sessions {} and {last} have no prompt yet, so the build cannot start them. Write their prompts in SESSION_PLAN.md.", first.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 impl FlowState {
@@ -533,6 +549,9 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
         }
         if on {
             st.autopilot = true;
+            if !prev {
+                st.prompt_told.clear(); // turned on again: say it again
+            }
         }
         st.note(if on { "Build autopilot on".to_string() } else if resume_at > 0 { "Build paused: what runs finishes, nothing new starts until it resumes".to_string() } else { "Build autopilot off".to_string() });
     });
@@ -1935,6 +1954,23 @@ fn new_feature_native(ws: &Path, app: &str, slug: &str, light: bool) -> Value {
         "note": why,
         "output": format!("Branch {branch} created in torch-main{}. Record folder: {dir}", if branched.is_empty() { String::new() } else { format!(" and in {}", branched.join(", ")) }),
     })
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+    use crate::policy::{Plan, PlanSession};
+
+    #[test]
+    fn sessions_without_a_prompt_are_named() {
+        let s = |n: u32, effective: &str, prompt: &str| PlanSession { n, effective: effective.to_string(), prompt: prompt.to_string(), ..Default::default() };
+        let plan = Plan { sessions: vec![s(24, "blocked", ""), s(25, "ready", ""), s(26, "waiting", ""), s(27, "ready", "Build it"), s(28, "ready", " \n"), s(31, "ready", "")], ..Default::default() };
+        assert_eq!(without_prompt(&plan, &[]), [25, 28, 31]);
+        assert_eq!(without_prompt(&plan, &[28]), [25, 31]);
+        assert!(no_prompt_text(&[25]).starts_with("Session 25 has no prompt yet"));
+        assert!(no_prompt_text(&[25, 28, 31]).starts_with("Sessions 25, 28 and 31 have no prompt yet"));
+        assert_eq!(no_prompt_text(&[]), "");
+    }
 }
 
 #[cfg(test)]
