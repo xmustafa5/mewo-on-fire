@@ -4503,14 +4503,21 @@ if (window.mewoHost === 'mac' && window.webkit && window.webkit.messageHandlers 
   queueDrag();
 }
 // ---------- state ----------
-function setPcState(color, text) { $('pcstate').innerHTML = `<span class="dot" style="color:${color}"></span>${esc(text)}`; }
+// Written only when it changes: the state comes every two seconds, and each write is a repaint.
+let pcShown = '';
+function setPc(name, color, text) {
+  if (pcShown === name + '|' + color + '|' + text) return;
+  pcShown = name + '|' + color + '|' + text;
+  $('pcname').textContent = name;
+  $('pcstate').innerHTML = `<span class="dot" style="color:${color}"></span>${esc(text)}`;
+}
 let firstState = true;
 function apply(s) {
   const now = s.now || Date.now();
   if (s.version) version = s.version;
   if (!s.ok) {
     model = { sessions: [], all: [], daemon: null, legacy: false, peers: [], events: [], requests: [], ownEvents: [], outbox: [], now };
-    $('pcname').textContent = '—'; setPcState('var(--waiting)', 'Daemon offline');
+    setPc('—', 'var(--waiting)', 'Daemon offline');
     $('offline').style.display = 'flex'; $('why').textContent = s.error || '';
     render();
     return;
@@ -4535,9 +4542,8 @@ function apply(s) {
   pruneReqDrafts();
   if (Array.isArray(s.features)) { features = s.features; if (s.features_meta) meta = { ...s.features_meta, members: meta.members || [] }; if (view === 'pipe') renderPipeline(); if (view === 'reports') renderReports(); if (view === 'feat' && fpicked) renderFeatureDetail(); }
   $('legacy').style.display = s.legacy ? 'block' : 'none';
-  $('pcname').textContent = d.name || 'This computer';
   const live = d.connected || 0;
-  setPcState('var(--done)', `Online · ${live} phone${live === 1 ? '' : 's'} live`);
+  setPc(d.name || 'This computer', 'var(--done)', `Online · ${live} phone${live === 1 ? '' : 's'} live`);
   // Console settings (hidden sessions, filters) load once the daemon answers; the prefs section defines loadPrefs.
   if (firstState) {
     firstState = false; if (typeof loadPrefs === 'function') loadPrefs();

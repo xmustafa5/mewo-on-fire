@@ -47,6 +47,9 @@ class _HomeScreenState extends State<HomeScreen> {
     return Scaffold(
       extendBody: true,
       body: EmberBackground(
+        // Still: a glow that drifts makes the phone draw every frame for as
+        // long as the app is open.
+        animate: false,
         child: IndexedStack(
           index: _index,
           children: [

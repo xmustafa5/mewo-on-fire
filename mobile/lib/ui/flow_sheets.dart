@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'dart:async';
 import 'package:flutter/services.dart';
 
 import '../app_state.dart';
 import '../models.dart';
 import 'chat_screen.dart';
+import 'seen_timer.dart';
 import 'theme/ember.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
@@ -490,24 +490,16 @@ class _SessionDetailSheet extends StatefulWidget {
   State<_SessionDetailSheet> createState() => _SessionDetailSheetState();
 }
 
-class _SessionDetailSheetState extends State<_SessionDetailSheet> {
+class _SessionDetailSheetState extends State<_SessionDetailSheet> with SeenTimer {
   final AppState _state = AppState.instance;
   Map<String, dynamic>? _d;
   String _error = '';
   bool _busy = false;
-  Timer? _timer;
 
   @override
   void initState() {
     super.initState();
-    _load();
-    _timer = Timer.periodic(const Duration(seconds: 10), (_) => _load());
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
+    repeatWhileSeen(const Duration(seconds: 10), _load);
   }
 
   Future<void> _load() async {

@@ -297,7 +297,7 @@ class _ServiceCard extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(18, 14, 12, 14),
       child: Row(
         children: [
-          GlowDot(color: running ? Ember.ok : Ember.ash, size: 12, live: running),
+          GlowDot(color: running ? Ember.ok : Ember.ash, size: 12),
           const SizedBox(width: 16),
           Expanded(
             child: Column(
@@ -347,7 +347,8 @@ class _PcCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final color = serviceRunning ? Ember.statusColor(status) : Ember.ash;
-    final live = serviceRunning && (status == PcStatus.connected || status == PcStatus.connecting);
+    // Connected is a state of rest: only looking for the PC moves.
+    final live = serviceRunning && status == PcStatus.connecting;
     return GlassCard(
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
       padding: const EdgeInsets.fromLTRB(16, 14, 8, 14),

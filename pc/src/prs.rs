@@ -37,6 +37,9 @@ fn note_limit(err: &str) -> bool {
 
 const LIMIT_TEXT: &str = "GitHub's API limit for the PC's gh account is used up (5,000 an hour); Mewo asks again in 10 minutes and shows the last pull requests it read";
 const GH_TIMEOUT: Duration = Duration::from_secs(25);
+/// The base-branch lists that are read again at the same time: all of them go
+/// stale together, and a `gh` for each at once took 400 MB for a second.
+const AT_ONCE: usize = 3;
 const LIMIT: &str = "20";
 const FIELDS: &str =
     "number,title,headRefName,additions,deletions,url,isDraft,reviewDecision,statusCheckRollup,updatedAt,author";
@@ -45,11 +48,12 @@ pub struct PrCache {
     entries: Mutex<HashMap<String, (Instant, Value)>>,
     /// The base-branch lists, shared with their background refreshes.
     shared: std::sync::Arc<Mutex<HashMap<String, (Instant, Value)>>>,
+    turns: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for PrCache {
     fn default() -> Self {
-        PrCache { entries: Mutex::new(HashMap::new()), shared: std::sync::Arc::new(Mutex::new(HashMap::new())) }
+        PrCache { entries: Mutex::new(HashMap::new()), shared: std::sync::Arc::new(Mutex::new(HashMap::new())), turns: std::sync::Arc::new(tokio::sync::Semaphore::new(AT_ONCE)) }
     }
 }
 
@@ -95,7 +99,12 @@ impl PrCache {
             let dir = dir.to_string();
             let base = base.to_string();
             let entries = self.entries_arc();
+            // A list never read yet does not wait: the build autopilot takes
+            // "none" for an answer.
+            let first = value.get("loading").is_some();
+            let turns = self.turns.clone();
             tokio::spawn(async move {
+                let _turn = if first { None } else { turns.acquire_owned().await.ok() };
                 let fetched = tokio::time::timeout(GH_TIMEOUT, tokio::task::spawn_blocking(move || fetch_base(&dir, &base)))
                     .await
                     .ok()
@@ -456,6 +465,30 @@ fn summarize(pr: &Value, branch: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A first read goes at once; the ones read again wait for a turn.
+    #[tokio::test]
+    async fn lists_read_again_take_turns() {
+        let c = PrCache::default();
+        let all = c.turns.clone().acquire_many_owned(AT_ONCE as u32).await.unwrap();
+        let old = Instant::now().checked_sub(BASE_TTL).expect("the computer runs longer than that");
+        c.shared.lock().unwrap().insert("/nowhere#b".to_string(), (old, json!({"prs": [{"url": "u1"}]})));
+        let error = |key: &str| c.shared.lock().unwrap()[key].1.get("error").is_some();
+        assert_eq!(c.list_base("/nowhere", "b").await.len(), 1);
+        assert!(c.list_base("/nowhere", "new").await.is_empty());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !error("/nowhere#new") && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(error("/nowhere#new") && !error("/nowhere#b"));
+        drop(all);
+        while !error("/nowhere#b") && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(error("/nowhere#b"));
+        // It failed, so what was read last time stays.
+        assert_eq!(c.cached_base("/nowhere", "b").len(), 1);
+    }
 
     #[test]
     fn a_merged_pull_request_shows_at_once_and_is_read_again() {

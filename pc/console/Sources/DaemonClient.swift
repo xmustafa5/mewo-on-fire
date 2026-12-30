@@ -176,6 +176,16 @@ enum DaemonClient {
     }
   }
 
+  /// The prompts that wait, this PC's and its paired PCs', in the shape of
+  /// `collect`; nil when no daemon answers.
+  static func prompts() -> [String: Any]? {
+    for c in candidates where FileManager.default.fileExists(atPath: c.path) {
+      guard let r = try? request(at: c.path, ["cmd": "requests"]) else { continue }
+      return ["requests": r["requests"] ?? [], "peers": c.legacy ? [] : list(at: c.path, ["cmd": "peers"], "peers")]
+    }
+    return nil
+  }
+
   /// Everything the page shows, from the first daemon that answers; the
   /// same shape as `mewo dashboard`'s `/api/state`, without the features:
   /// the page keeps the ones it has until `features()` brings new ones.

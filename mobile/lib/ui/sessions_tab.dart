@@ -11,6 +11,7 @@ import 'new_session_sheet.dart';
 import 'projects_tab.dart';
 import 'history_tab.dart' show relativeTime;
 import 'home_screen.dart' show EmberTabBar;
+import 'seen_timer.dart';
 import 'theme/ember.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
@@ -28,25 +29,21 @@ class SessionsTab extends StatefulWidget {
   State<SessionsTab> createState() => _SessionsTabState();
 }
 
-class _SessionsTabState extends State<SessionsTab> {
+class _SessionsTabState extends State<SessionsTab> with SeenTimer {
   Timer? _tick;
-  Timer? _featureTick;
   _Mode _mode = _Mode.sessions;
 
   void _setMode(_Mode mode) {
     setState(() => _mode = mode);
-    _featureTick?.cancel();
+    stopRepeating();
     if (mode == _Mode.features) {
-      AppState.instance.refreshFeatures();
-      _featureTick = Timer.periodic(const Duration(seconds: 20), (_) => AppState.instance.refreshFeatures());
+      repeatWhileSeen(const Duration(seconds: 20), AppState.instance.refreshFeatures);
     } else if (mode == _Mode.projects) {
       // Claude Code's history changes slowly: asked on entry and now and then.
-      AppState.instance.refreshProjects();
-      _featureTick = Timer.periodic(const Duration(seconds: 60), (_) => AppState.instance.refreshProjects());
+      repeatWhileSeen(const Duration(seconds: 60), AppState.instance.refreshProjects);
     } else if (mode == _Mode.windows) {
       // The tabs come and go with the build: asked often while they are looked at.
-      AppState.instance.refreshWindows();
-      _featureTick = Timer.periodic(const Duration(seconds: 8), (_) => AppState.instance.refreshWindows());
+      repeatWhileSeen(const Duration(seconds: 8), AppState.instance.refreshWindows);
     }
   }
 
@@ -62,7 +59,6 @@ class _SessionsTabState extends State<SessionsTab> {
   @override
   void dispose() {
     _tick?.cancel();
-    _featureTick?.cancel();
     super.dispose();
   }
 

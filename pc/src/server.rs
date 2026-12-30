@@ -10,6 +10,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
@@ -237,7 +238,7 @@ impl Drop for ConnGuard<'_> {
 }
 
 async fn handle_auth(
-    state: &AppState,
+    state: &Arc<AppState>,
     mut sink: WsSink,
     mut stream: WsStream,
     msg: &Value,
@@ -284,7 +285,7 @@ async fn handle_auth(
 }
 
 async fn subscriber_loop(
-    state: &AppState,
+    state: &Arc<AppState>,
     device: &Device,
     sink: &mut WsSink,
     stream: &mut WsStream,
@@ -395,7 +396,7 @@ async fn subscriber_loop(
 /// frames are ignored. `later` takes the replies that come after other
 /// frames were served (`translate`, v3.7).
 async fn handle_frame(
-    state: &AppState,
+    state: &Arc<AppState>,
     device: &Device,
     sink: &mut WsSink,
     later: &mpsc::UnboundedSender<Value>,
@@ -416,7 +417,16 @@ async fn handle_frame(
         "get_chat" => handle_get_chat(state, sink, &msg).await,
         "get_image" => handle_get_image(state, sink, &msg).await,
         "send" => handle_send(state, device, sink, &msg).await,
-        "get_prs" => handle_get_prs(state, sink, &msg).await,
+        "get_prs" => {
+            // GitHub takes a second or two, up to GH_TIMEOUT: the phone's
+            // answers and Claude's questions do not wait for it (v4.14).
+            let (state, later) = (state.clone(), later.clone());
+            let session_id = str_field(&msg, "session_id").to_string();
+            tokio::spawn(async move {
+                let _ = later.send(prs_reply(&state, &session_id).await);
+            });
+            Ok(())
+        }
         "get_artifact" => handle_get_artifact(state, sink, &msg).await,
         "new_session" => handle_new_session(state, device, sink, later, &msg).await,
         // v4.0: the projects of Claude Code's history, and VS Code on the PC.
@@ -439,6 +449,10 @@ async fn handle_frame(
             let mut v = state.features_json().await;
             if let Some(o) = v.as_object_mut() {
                 o.insert("type".to_string(), json!("features"));
+            }
+            // Another PC that asks as a hub shows and starts what it gets: all of it.
+            if !str_field(&msg, "client_id").starts_with("hub-") {
+                v = features_for_phone(v, str_field(&msg, "have"));
             }
             send_json(sink, &v).await
         }
@@ -586,8 +600,7 @@ async fn handle_open_on_pc(state: &AppState, device: &Device, later: &mpsc::Unbo
 
 /// `get_prs` → `prs` (v1.6): the open pull requests of the session's
 /// repository, from `gh` on this PC.
-async fn handle_get_prs(state: &AppState, sink: &mut WsSink, msg: &Value) -> Result<()> {
-    let session_id = str_field(msg, "session_id");
+async fn prs_reply(state: &AppState, session_id: &str) -> Value {
     let cwd = state
         .session_list()
         .into_iter()
@@ -599,7 +612,71 @@ async fn handle_get_prs(state: &AppState, sink: &mut WsSink, msg: &Value) -> Res
         obj.insert("type".to_string(), json!("prs"));
         obj.insert("session_id".to_string(), json!(session_id));
     }
-    send_json(sink, &v).await
+    v
+}
+
+/// v4.14: the features as a phone needs them. Of a session's prompt it only
+/// asks whether there is one, and what a session loads first it never shows:
+/// together 61% of the reply. `rev` marks the content; a phone that has it
+/// already (`have`) is told so, in place of the list.
+fn features_for_phone(mut v: Value, have: &str) -> Value {
+    for f in v.get_mut("features").and_then(Value::as_array_mut).into_iter().flatten() {
+        let sessions = f.get_mut("plan").and_then(|p| p.get_mut("sessions")).and_then(Value::as_array_mut);
+        for s in sessions.into_iter().flatten().filter_map(Value::as_object_mut) {
+            s.remove("load_first");
+            if let Some(Value::String(p)) = s.get_mut("prompt") {
+                // Not empty: apps from before v4.14 offer Start only with a prompt.
+                p.truncate(p.char_indices().nth(1).map_or(p.len(), |(i, _)| i));
+            }
+        }
+    }
+    let mut hash = Sha256::new();
+    for (k, part) in v.as_object().into_iter().flatten() {
+        // The time of day, and when a paired PC was last seen, change by themselves.
+        if k != "work" && k != "peers" {
+            hash.update(k.as_bytes());
+            digest(part, &mut hash);
+        }
+    }
+    let rev = hex::encode(&hash.finalize()[..12]);
+    if rev == have {
+        return json!({"type": "features", "ok": true, "same": true, "rev": rev, "work": v["work"]});
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.insert("rev".to_string(), json!(rev));
+    }
+    v
+}
+
+/// Feeds a value to the hash, an object's fields by name: some come out of a
+/// map in another order each time.
+fn digest(v: &Value, hash: &mut Sha256) {
+    match v {
+        Value::Object(o) => {
+            let mut fields: Vec<_> = o.iter().collect();
+            fields.sort_by_key(|(k, _)| k.as_str());
+            hash.update(b"{");
+            for (k, v) in fields {
+                digest(&Value::String(k.clone()), hash);
+                digest(v, hash);
+            }
+            hash.update(b"}");
+        }
+        Value::Array(a) => {
+            hash.update(b"[");
+            a.iter().for_each(|v| digest(v, hash));
+            hash.update(b"]");
+        }
+        Value::String(s) => {
+            hash.update((s.len() as u64).to_le_bytes());
+            hash.update(s.as_bytes());
+        }
+        other => {
+            hash.update(b"=");
+            hash.update(other.to_string().as_bytes());
+            hash.update(b";");
+        }
+    }
 }
 
 /// The policy frames (v1.7): each answers with the same shape as the
@@ -867,6 +944,37 @@ mod tests {
 
     fn permission() -> Request {
         Request { kind: "permission".to_string(), tool: "Bash".to_string(), ..Request::default() }
+    }
+
+    #[test]
+    fn a_phone_gets_the_features_without_the_prompts_and_only_once() {
+        let reply = |goal: &str, now: u64| {
+            json!({
+                "ok": true, "type": "features", "work": {"next_start": now},
+                "features": [
+                    {"key": "a/b", "plan": {"sessions": [
+                        {"n": 1, "goal": goal, "prompt": "\u{0645}rompt of many words", "load_first": ["CLAUDE.md"], "done_when": ["it works"]},
+                        {"n": 2, "goal": "later", "prompt": "", "load_first": []},
+                    ]}},
+                    {"key": "a/c", "plan": null},
+                ],
+            })
+        };
+        let first = features_for_phone(reply("one", 1), "");
+        let sessions = &first["features"][0]["plan"]["sessions"];
+        assert_eq!(sessions[0], json!({"n": 1, "goal": "one", "prompt": "\u{0645}", "done_when": ["it works"]}));
+        assert_eq!(sessions[1]["prompt"], "");
+        let rev = first["rev"].as_str().unwrap();
+        assert!(!rev.is_empty());
+
+        // The time moves on, the features do not.
+        assert_eq!(features_for_phone(reply("one", 2), rev), json!({"type": "features", "ok": true, "same": true, "rev": rev, "work": {"next_start": 2}}));
+        let changed = features_for_phone(reply("two", 2), rev);
+        assert!(changed["same"].is_null() && changed["rev"] != first["rev"] && changed["features"][0]["plan"]["sessions"][0]["goal"] == "two");
+        // The order of an object's fields says nothing.
+        let hash = |v: Value| { let mut h = Sha256::new(); digest(&v, &mut h); h.finalize() };
+        assert_eq!(hash(json!({"a": 1, "b": 2})), hash(json!({"b": 2, "a": 1})));
+        assert_ne!(hash(json!(["ab", "c"])), hash(json!(["a", "bc"])));
     }
 
     #[test]

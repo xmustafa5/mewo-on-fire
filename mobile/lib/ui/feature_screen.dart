@@ -9,6 +9,7 @@ import 'build_map_screen.dart';
 import 'chat_screen.dart';
 import 'flow_sheets.dart';
 import 'sign_sheet.dart';
+import 'seen_timer.dart';
 import 'theme/ember.dart';
 import 'theme/flame.dart';
 import 'theme/glass.dart';
@@ -27,10 +28,17 @@ class FeatureScreen extends StatefulWidget {
   State<FeatureScreen> createState() => _FeatureScreenState();
 }
 
-class _FeatureScreenState extends State<FeatureScreen> {
+class _FeatureScreenState extends State<FeatureScreen> with SeenTimer {
   final AppState _state = AppState.instance;
   final Set<int> _starting = <int>{};
   bool _flowBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // The list under this screen does not ask while it is covered.
+    repeatWhileSeen(const Duration(seconds: 20), _state.refreshFeatures);
+  }
 
   Future<void> _doNext(TorchFeature f) async {
     if (_flowBusy) return;

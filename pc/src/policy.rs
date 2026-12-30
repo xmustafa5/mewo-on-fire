@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -946,10 +947,53 @@ fn repo_in(text: &str) -> Option<String> {
     None
 }
 
-/// `SESSION_PLAN.md`.
+/// What tells one content of a file from another without reading it: when it
+/// was written, its size, and which file it is (one moved over it is new).
+pub type Stamp = (SystemTime, u64, u64);
+
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len(), m.ino()))
+}
+
+/// The plans as last parsed, by workspace and feature folder.
+type Plans = HashMap<(PathBuf, PathBuf, String), (Stamp, Plan)>;
+static PLANS: Mutex<Option<Plans>> = Mutex::new(None);
+
+/// `SESSION_PLAN.md`, parsed again when the file changed.
 pub fn parse_plan(ws: &Path, dir: &Path, rel: &str) -> Option<Plan> {
     let path = dir.join("SESSION_PLAN.md");
-    let text = read_lines(&path)?;
+    let key = (ws.to_path_buf(), dir.to_path_buf(), rel.to_string());
+    // Looked at before the read: a change in between is seen the next time.
+    let Some(stamp) = stamp(&path) else {
+        PLANS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).remove(&key);
+        return None;
+    };
+    let kept = PLANS.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(&key)).filter(|(s, _)| *s == stamp).map(|(_, p)| p.clone());
+    let mut plan = match kept {
+        Some(plan) => plan,
+        None => {
+            let plan = read_plan(&path, rel)?;
+            PLANS.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).insert(key, (stamp, plan.clone()));
+            plan
+        }
+    };
+    // Not of the plan's text: a repository may be checked out, or go, at any time.
+    for s in &mut plan.sessions {
+        let repo_dir = ws.join(&s.repo);
+        s.folder = if !s.repo.is_empty() && is_repo(&repo_dir) {
+            repo_dir.to_string_lossy().into_owned()
+        } else {
+            ws.to_string_lossy().into_owned()
+        };
+    }
+    Some(plan)
+}
+
+/// The plan as its file says it; `parse_plan` adds each session's folder.
+fn read_plan(path: &Path, rel: &str) -> Option<Plan> {
+    let text = read_lines(path)?;
     let lines: Vec<&str> = text.lines().collect();
     let mut plan = Plan { file: format!("{rel}/SESSION_PLAN.md"), ..Plan::default() };
     let secs = sections(&lines);
@@ -1093,12 +1137,6 @@ pub fn parse_plan(ws: &Path, dir: &Path, rel: &str) -> Option<Plan> {
         let listed = order.get(&n).map(|t| t.6.clone()).filter(|r| !r.is_empty()).map(|r| if r.starts_with("code/") { r } else { format!("code/{r}") });
         let mentioned = s.load_first.iter().chain(std::iter::once(&s.prompt)).find_map(|t| repo_in(t));
         s.repo = listed.or(mentioned).or_else(|| plan.repos.first().cloned()).unwrap_or_default();
-        let repo_dir = ws.join(&s.repo);
-        s.folder = if !s.repo.is_empty() && is_repo(&repo_dir) {
-            repo_dir.to_string_lossy().into_owned()
-        } else {
-            ws.to_string_lossy().into_owned()
-        };
         if s.status.is_empty() {
             s.status = "Not started".to_string();
         }
@@ -1135,6 +1173,31 @@ pub fn app_display(ws: &Path, app: &str) -> String {
 /// since a full-app PRD covers its features (policy 5.2).
 pub fn prd_file(ws: &Path, app: &str, slug: &str, named: &str, pick: &str) -> Option<(PathBuf, u32, u32, &'static str)> {
     prd_among(&all_prds(&product_docs(ws)), ws, app, slug, named, pick)
+}
+
+/// `prd_file` for what is shown, among the documents seen in the last seconds:
+/// a list of features asks for each of them. What signs or records reads anew.
+pub fn prd_file_seen(ws: &Path, app: &str, slug: &str, named: &str, pick: &str) -> Option<PathBuf> {
+    let seen = DOCS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(p, at, _)| p == ws && at.elapsed() < SEEN).map(|(_, _, prds)| prds.clone());
+    let among = |prds: &[Prd]| prd_among(prds, ws, app, slug, named, pick).map(|(p, _, _, _)| p);
+    match seen.map(|prds| among(&prds)) {
+        // One that is gone since: look again.
+        Some(found) if found.as_ref().is_none_or(|p| p.is_file()) => found,
+        _ => among(&see_docs(ws, &product_docs(ws))),
+    }
+}
+
+const SEEN: Duration = Duration::from_secs(3);
+type SeenPrds = std::sync::Arc<Vec<Prd>>;
+static DOCS: Mutex<Vec<(PathBuf, Instant, SeenPrds)>> = Mutex::new(Vec::new());
+
+/// The PRDs among documents just read, kept for `prd_file_seen`.
+fn see_docs(ws: &Path, docs: &[PathBuf]) -> SeenPrds {
+    let prds = SeenPrds::new(all_prds(docs));
+    let mut seen = DOCS.lock().unwrap_or_else(|p| p.into_inner());
+    seen.retain(|(p, _, _)| p != ws);
+    seen.push((ws.to_path_buf(), Instant::now(), prds.clone()));
+    prds
 }
 
 /// `prd_file` among PRDs already read (`all_prds`).
@@ -1641,6 +1704,8 @@ pub fn last_known(ws: &Path) -> Vec<Feature> {
 /// Forgets cached records (after a write).
 pub fn invalidate() {
     FEATURES.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    DOCS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    forget_refs(None);
 }
 
 /// Every feature of the workspace with its records, cached a few seconds.
@@ -1669,7 +1734,7 @@ fn read_features(ws: &Path) -> Vec<Feature> {
     let repos_by_app = app_repos(ws);
     // Once for every feature: a walk per feature kept a core busy.
     let docs = product_docs(ws);
-    let prds = all_prds(&docs);
+    let prds = see_docs(ws, &docs);
     let ws_refs = branch_refs(ws);
     let mut repo_refs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut out = Vec::new();
@@ -2196,6 +2261,7 @@ pub fn git_long(dir: &Path, args: &[&str]) -> Option<String> {
 pub fn fetch(ws: &Path) {
     if git(ws, &["remote", "get-url", "origin"]).is_some() {
         let _ = git_long(ws, &["fetch", "-q", "origin"]);
+        forget_refs(Some(ws));
     }
 }
 
@@ -2235,11 +2301,36 @@ fn sync_state(refs: &HashSet<String>, ws: &Path, branch: &str) -> Value {
 
 /// Every branch of a repository, its own and origin's, as full ref names:
 /// one git call, where asking for each branch in turn is one call each.
+/// Kept a few seconds; a call that failed is not.
 fn branch_refs(repo: &Path) -> HashSet<String> {
-    git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"])
-        .map(|t| t.lines().map(str::to_string).collect())
-        .unwrap_or_default()
+    let kept = REFS.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|(p, at, _)| p == repo && at.elapsed() < REFS_TTL).map(|(_, _, r)| r.clone());
+    if let Some(refs) = kept {
+        return refs;
+    }
+    let before = REFS_READ.load(Ordering::SeqCst);
+    let Some(text) = git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"]) else { return HashSet::new() };
+    let refs: HashSet<String> = text.lines().map(str::to_string).collect();
+    let mut all = REFS.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|(p, at, _)| p != repo && at.elapsed() < REFS_TTL);
+    // Forgotten while git ran: what it read may be from before.
+    if REFS_READ.load(Ordering::SeqCst) == before {
+        all.push((repo.to_path_buf(), Instant::now(), refs.clone()));
+    }
+    refs
 }
+
+/// Forgets the branches of the repositories in a workspace, or all.
+fn forget_refs(ws: Option<&Path>) {
+    let mut all = REFS.lock().unwrap_or_else(|p| p.into_inner());
+    REFS_READ.fetch_add(1, Ordering::SeqCst);
+    all.retain(|(p, _, _)| ws.is_some_and(|ws| !p.starts_with(ws)));
+}
+
+/// How late a branch that a session made by itself may show.
+const REFS_TTL: Duration = Duration::from_secs(20);
+static REFS: Mutex<Vec<(PathBuf, Instant, HashSet<String>)>> = Mutex::new(Vec::new());
+/// Counts how often REFS was forgotten.
+static REFS_READ: AtomicU64 = AtomicU64::new(0);
 
 /// Commits the files on the feature branch and pushes them: the commit's
 /// hash, or why not. The push is best effort (the ahead count shows it).
@@ -3135,5 +3226,57 @@ mod repo_in_tests {
         assert_eq!(repo_in("code/Contact-Center/CLAUDE.md").as_deref(), Some("code/Contact-Center"));
         assert_eq!(repo_in("see code/my.repo, then").as_deref(), Some("code/my.repo"));
         assert_eq!(repo_in("code/... and code/x.").as_deref(), Some("code/x"));
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mewo-kept-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_plan_is_read_again_when_it_changes_and_its_folders_every_time() {
+        let ws = folder("plan");
+        let dir = ws.join("f");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |goal: &str| fs::write(dir.join("SESSION_PLAN.md"), format!("# Plan\n\n## Session 1: {goal}\n\n**Prompt:**\n\n```\nWork in code/app\n```\n")).unwrap();
+        let read = || parse_plan(&ws, &dir, "f").map(|p| (p.file, p.sessions[0].goal.clone(), p.sessions[0].folder.clone()));
+        assert!(read().is_none());
+        write("one");
+        let at = |p: PathBuf| p.to_string_lossy().into_owned();
+        assert_eq!(read().unwrap(), ("f/SESSION_PLAN.md".into(), "one".into(), at(ws.clone())));
+        // The same length, written right after: still another plan.
+        write("two");
+        assert_eq!(read().unwrap().1, "two");
+        // The repository is checked out, the plan untouched.
+        fs::create_dir_all(ws.join("code/app/.git")).unwrap();
+        assert_eq!(read().unwrap().2, at(ws.join("code/app")));
+        fs::remove_file(dir.join("SESSION_PLAN.md")).unwrap();
+        assert!(read().is_none());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn branches_are_kept_until_forgotten() {
+        let repo = folder("refs");
+        let run = |args: &[&str]| assert!(git(&repo, args).is_some(), "git {args:?}");
+        run(&["init", "-q"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]);
+        run(&["branch", "one"]);
+        let has = |b: &str| branch_refs(&repo).contains(&format!("refs/heads/{b}"));
+        assert!(has("one"));
+        run(&["branch", "two"]);
+        forget_refs(Some(&repo));
+        assert!(has("two"));
+        // A call that fails is not kept as "no branches".
+        assert!(branch_refs(&repo.join("nothing")).is_empty());
+        assert!(!REFS.lock().unwrap().iter().any(|(p, _, _)| p.ends_with("nothing")));
+        let _ = fs::remove_dir_all(&repo);
     }
 }

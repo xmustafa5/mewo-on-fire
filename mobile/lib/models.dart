@@ -1601,8 +1601,13 @@ class FeaturesData {
     this.workHours = '',
     this.workWithin = true,
     this.workNextStart = 0,
+    this.rev = '',
   });
   final PlaneInfo plane;
+
+  /// v4.14: the PC's mark of this very list; sent back with the next
+  /// question, so the PC can answer "the same". Empty from an older daemon.
+  final String rev;
 
   /// v2.7: the work hours of the build autopilot.
   final String workHours;
@@ -1620,6 +1625,29 @@ class FeaturesData {
   final Map<String, List<String>> apps;
   final List<String> roleNames;
   final String warning;
+
+  /// This list with another [error] (asking again failed), or, with [same],
+  /// as the PC confirmed it: only the work hours come with that answer.
+  FeaturesData again({String error = '', Map<String, dynamic>? same}) {
+    final work = same?['work'] is Map ? same!['work'] as Map : null;
+    return FeaturesData(
+      features: features,
+      selfCheck: selfCheck,
+      reviewCheck: reviewCheck,
+      error: error,
+      ts: same == null ? ts : DateTime.now().millisecondsSinceEpoch,
+      workspaces: workspaces,
+      roles: roles,
+      apps: apps,
+      roleNames: roleNames,
+      warning: warning,
+      plane: plane,
+      workHours: work == null ? workHours : _asString(work['hours']),
+      workWithin: work == null ? workWithin : work['within'] != false,
+      workNextStart: work == null ? workNextStart : _asInt(work['next_start']),
+      rev: rev,
+    );
+  }
 
   factory FeaturesData.fromJson(Map<String, dynamic> j) => FeaturesData(
         features: [
@@ -1651,6 +1679,7 @@ class FeaturesData {
         workHours: j['work'] is Map ? _asString((j['work'] as Map)['hours']) : '',
         workWithin: !(j['work'] is Map && (j['work'] as Map)['within'] == false),
         workNextStart: j['work'] is Map ? _asInt((j['work'] as Map)['next_start']) : 0,
+        rev: _asString(j['rev']),
       );
 }
 

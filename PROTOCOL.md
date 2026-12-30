@@ -2209,3 +2209,19 @@ wire to a phone or a paired PC. This PC's sessions only.
   died.
 - An app from before ignores `agents` and shows Working. A Claude Code that
   does not send `background_tasks` works as before.
+
+# v4.14 — less for the phone to fetch
+
+- `get_features` from a phone may carry `have`: the `rev` of the list it has.
+  `features` carries `rev`, a mark of its content (without `work` and `peers`,
+  which change by themselves). When they are equal the PC answers
+  `features {ok: true, same: true, rev, work}` and the phone keeps its list.
+- For a phone, a plan session comes without `load_first`, and its `prompt` is
+  cut to the first character: empty still means "no prompt". A PC that asks as
+  a hub (`client_id` starting with `hub-`) gets everything, and no `rev`.
+- `get_prs` is answered when GitHub has answered; other frames are served
+  meanwhile, so `prs` may come after replies to later frames.
+- An app from before sends no `have` and gets the list each time. A daemon
+  from before sends no `rev`, so the app sends no `have`.
+- The app asks for features, windows, projects and pull requests again only
+  while the screen that shows them is in front.

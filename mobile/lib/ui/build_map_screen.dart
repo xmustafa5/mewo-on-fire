@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../app_state.dart';
 import '../models.dart';
 import 'flow_sheets.dart';
+import 'seen_timer.dart';
 import 'theme/ember.dart';
 import 'theme/flame.dart';
 import 'theme/glass.dart';
@@ -66,7 +67,7 @@ class BuildMapScreen extends StatefulWidget {
   State<BuildMapScreen> createState() => _BuildMapScreenState();
 }
 
-class _BuildMapScreenState extends State<BuildMapScreen> with SingleTickerProviderStateMixin {
+class _BuildMapScreenState extends State<BuildMapScreen> with SingleTickerProviderStateMixin, SeenTimer {
   final AppState _state = AppState.instance;
   final TransformationController _view = TransformationController();
   late final AnimationController _anim = AnimationController(vsync: this, duration: Motion.base);
@@ -84,6 +85,8 @@ class _BuildMapScreenState extends State<BuildMapScreen> with SingleTickerProvid
       final t = _tween;
       if (t != null) _view.value = t.value;
     });
+    // The screens under this one do not ask while they are covered.
+    repeatWhileSeen(const Duration(seconds: 20), _state.refreshFeatures);
   }
 
   @override

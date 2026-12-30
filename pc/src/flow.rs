@@ -166,6 +166,26 @@ fn load_all() -> HashMap<String, FlowState> {
         .unwrap_or_default()
 }
 
+type States = std::sync::Arc<HashMap<String, FlowState>>;
+static KEPT: std::sync::Mutex<Option<(PathBuf, policy::Stamp, States)>> = std::sync::Mutex::new(None);
+
+/// The same, for reading only: parsed again when the file changed. One list
+/// of features asks for it hundreds of times. `update` reads the file itself.
+fn states() -> States {
+    let file = file();
+    // Looked at before the read: a change in between is seen the next time.
+    let Some(stamp) = policy::stamp(&file) else { return States::default() };
+    let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((f, s, map)) = kept.as_ref() {
+        if *f == file && *s == stamp {
+            return map.clone();
+        }
+    }
+    let map = States::new(load_all());
+    *kept = Some((file, stamp, map.clone()));
+    map
+}
+
 /// Written beside the file and moved over it, so a reader never sees half
 /// of it (which would read as "no state at all").
 fn save_all(map: &HashMap<String, FlowState>) {
@@ -190,7 +210,7 @@ fn flow_key(ws: &Path, key: &str) -> String {
 }
 
 pub fn get(ws: &Path, key: &str) -> FlowState {
-    load_all().remove(&flow_key(ws, key)).unwrap_or_default()
+    states().get(&flow_key(ws, key)).cloned().unwrap_or_default()
 }
 
 /// Every feature's state, with its workspace and key.
@@ -380,8 +400,8 @@ pub fn prompt_for(code: &str, ws: &Path, f: &Feature, flow: &FlowState) -> Strin
     let feature = feature_words(&f.slug);
     let dir = &f.dir;
     // The folder the PRD really is in; the app's usual one when none is found.
-    let prd_folder = find_prd(ws, f)
-        .and_then(|(p, _, _)| p.parent().and_then(|d| d.strip_prefix(ws).ok()).map(|d| format!("{}/", d.display())))
+    let prd_folder = prd_seen(ws, f)
+        .and_then(|p| p.parent().and_then(|d| d.strip_prefix(ws).ok()).map(|d| format!("{}/", d.display())))
         .unwrap_or_else(|| format!("torch-product/Business OS/Business OS - apps/{app}/PRD/"));
     // v2.3: the design system the feature follows.
     let ds_glare = f.design["glare"].as_bool().unwrap_or(true);
@@ -835,6 +855,12 @@ fn find_prd(ws: &Path, f: &Feature) -> Option<(PathBuf, u32, u32)> {
     policy::prd_file(ws, &f.app, &f.slug, &named, &picked_prd(ws, &f.key)).map(|(p, a, b, _)| (p, a, b))
 }
 
+/// The same for what is shown or suggested (`policy::prd_file_seen`).
+fn prd_seen(ws: &Path, f: &Feature) -> Option<PathBuf> {
+    let named = f.plan.as_ref().map(|p| p.prd.as_str()).unwrap_or_default();
+    policy::prd_file_seen(ws, &f.app, &f.slug, named, &picked_prd(ws, &f.key))
+}
+
 /// v2.3: the design system the feature follows. An empty name, or
 /// "Glare", removes the record (the policy's default); anything else is
 /// written to DESIGN_SYSTEM.md in the feature folder and committed, so
@@ -923,7 +949,7 @@ pub fn set_design(ws: &Path, f: &Feature, name: &str, repo: &str, dir: &str, ref
 
 /// v2.2: the PRD family a feature was pointed at; empty for the name match.
 pub fn picked_prd(ws: &Path, key: &str) -> String {
-    load_all().get(&flow_key(ws, key)).map(|s| s.prd.clone()).unwrap_or_default()
+    states().get(&flow_key(ws, key)).map(|s| s.prd.clone()).unwrap_or_default()
 }
 
 /// v2.2: points the feature at a PRD family (a stem like
@@ -1361,8 +1387,9 @@ fn release_on_record(path: &Path, text: &str) -> bool {
 }
 
 /// Why autopilot does not record the release by itself; None when it may.
+/// `release` finds the PRD anew before it writes.
 fn release_hold(ws: &Path, f: &Feature, flow: &FlowState) -> Option<String> {
-    let Some((path, _, _)) = find_prd(ws, f) else {
+    let Some(path) = prd_seen(ws, f) else {
         return Some("No PRD file is found for this feature. Pick its PRD first.".to_string());
     };
     let text = match fs::read_to_string(&path) {

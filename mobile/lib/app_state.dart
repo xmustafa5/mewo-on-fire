@@ -14,6 +14,7 @@ import 'models.dart';
 import 'requests.dart';
 import 'sessions.dart';
 import 'storage.dart';
+import 'ui/seen_timer.dart' show appSeen;
 
 /// A request to show on the answer screen.
 class RequestRef {
@@ -127,6 +128,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   final Map<String, Timer> _prsTimers = <String, Timer>{};
   final Map<String, Timer> _prsTimeouts = <String, Timer>{};
   static const Duration _prsEvery = Duration(minutes: 2);
+
+  /// The open chats whose turn came while the app was out of sight.
+  final Map<String, (String, String)> _prsMissed = <String, (String, String)>{};
 
   /// Fetched chat images by `pcId|sessionId|imageId`, oldest first.
   final Map<String, ChatImage> _images = <String, ChatImage>{};
@@ -259,7 +263,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_onResume());
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_onResume());
+      _onSeen();
+    }
   }
 
   Future<void> _onResume() async {
@@ -615,7 +622,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       refreshPrs(pcId, sessionId);
     }));
     _prsTimers[key]?.cancel();
-    _prsTimers[key] = Timer.periodic(_prsEvery, (_) => refreshPrs(pcId, sessionId));
+    _prsTimers[key] = Timer.periodic(_prsEvery, (_) {
+      // Not while the app is out of sight: each time asks GitHub. Once it is
+      // back, _onSeen makes up for what was left out.
+      if (appSeen()) {
+        refreshPrs(pcId, sessionId);
+      } else {
+        _prsMissed[key] = (pcId, sessionId);
+      }
+    });
   }
 
   void unwatchChat(String pcId, String sessionId) {
@@ -628,6 +643,15 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     _watched.remove(key);
     _chatRefreshTimers.remove(key)?.cancel();
     _prsTimers.remove(key)?.cancel();
+    _prsMissed.remove(key);
+  }
+
+  void _onSeen() {
+    final missed = _prsMissed.values.toList();
+    _prsMissed.clear();
+    for (final (pcId, sessionId) in missed) {
+      refreshPrs(pcId, sessionId);
+    }
   }
 
   // ---- the TORCH flow (v1.7) ----
@@ -657,7 +681,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> refreshFeatures() async {
     for (final pc in pcs) {
       try {
-        sendToTask(jsonEncode({'cmd': 'policy', 'pc_id': pc.id, 'frame': {'type': 'get_features', 'client_id': _clientId()}}));
+        final have = _features[pc.id]?.rev ?? '';
+        sendToTask(jsonEncode({'cmd': 'policy', 'pc_id': pc.id, 'frame': {'type': 'get_features', 'client_id': _clientId(), if (have.isNotEmpty) 'have': have}}));
       } catch (_) {}
     }
   }
@@ -669,10 +694,14 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (msg['ok'] != false && msg['plane'] is Map && (msg['plane'] as Map)['configured'] == true && !hadPlane) {
       Timer(const Duration(milliseconds: 300), refreshMine);
     }
-    if (msg['ok'] == false && _features.containsKey(pcId)) {
+    final old = _features[pcId];
+    if (msg['same'] == true) {
+      // v4.14: nothing changed since the list this phone has.
+      if (old == null || old.rev != msg['rev']) return;
+      _features[pcId] = old.again(same: msg);
+    } else if (msg['ok'] == false && old != null) {
       // Keep what was known; the error shows on the list.
-      final old = _features[pcId]!;
-      _features[pcId] = FeaturesData(features: old.features, selfCheck: old.selfCheck, reviewCheck: old.reviewCheck, error: '${msg['error'] ?? ''}', ts: old.ts, workspaces: old.workspaces, roles: old.roles, apps: old.apps, roleNames: old.roleNames, warning: old.warning, plane: old.plane);
+      _features[pcId] = old.again(error: '${msg['error'] ?? ''}');
     } else {
       _features[pcId] = FeaturesData.fromJson(msg);
     }

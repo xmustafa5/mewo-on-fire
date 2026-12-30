@@ -13,7 +13,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
   private var timer: Timer?
   private var ready = false
   private var inFlight = false
+  /// A state is wanted right after the one on its way, which is not shown.
+  private var again = false
+  /// The page has a state; until then it gets one even where nobody sees it.
+  private var filled = false
+  /// The page's commands, one after the other. An answer to a prompt and the
+  /// state have a queue each: a merge can take 20 seconds.
   private let queue = DispatchQueue(label: "mewo.console.daemon", qos: .userInitiated)
+  private let answerQueue = DispatchQueue(label: "mewo.console.answer", qos: .userInitiated)
+  private let stateQueue = DispatchQueue(label: "mewo.console.state", qos: .userInitiated)
   private let featuresQueue = DispatchQueue(label: "mewo.console.features", qos: .utility)
   private var featuresBusy = false
   private var featuresAt = Date.distantPast
@@ -99,6 +107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     let center = NotificationCenter.default
     for name in [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification, NSWindow.didExitFullScreenNotification] {
       center.addObserver(self, selector: #selector(windowDidLayOutTitlebar(_:)), name: name, object: window)
+    }
+    for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didDeminiaturizeNotification] {
+      center.addObserver(self, selector: #selector(windowShown(_:)), name: name, object: window)
     }
     center.addObserver(self, selector: #selector(windowWillEnterFullScreen(_:)), name: NSWindow.willEnterFullScreenNotification, object: window)
     center.addObserver(self, selector: #selector(windowDidExitFullScreen(_:)), name: NSWindow.didExitFullScreenNotification, object: window)
@@ -187,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.protocol != "mewo-artifact" else { return }
     if message.body as? String == "ready" {
       ready = true
+      filled = false
       // A new page has no features yet.
       shownFeatures = nil
       featuresAt = .distantPast
@@ -201,12 +213,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
       // v4.9: opening VS Code can take as long as the request may: beside the
       // queue, or no state and no other command gets through meanwhile.
       let slow = ["vscode_open", "session_open", "session_cancel", "session_resume", "session_explain"]
-      let line = slow.contains(req["cmd"] as? String ?? "") ? DispatchQueue.global(qos: .userInitiated) : queue
+      let cmd = req["cmd"] as? String ?? ""
+      let line = slow.contains(cmd) ? DispatchQueue.global(qos: .userInitiated) : cmd == "answer" ? answerQueue : queue
       line.async { [weak self] in
         let reply = DaemonClient.forward(req)
         let json = (try? JSONSerialization.data(withJSONObject: reply)).flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false}"
         let safeId = id.filter { $0.isLetter || $0.isNumber }
-        DispatchQueue.main.async { self?.web.evaluateJavaScript("window.__reply('\(safeId)', \(json))", completionHandler: nil) }
+        DispatchQueue.main.async {
+          guard let self else { return }
+          // A state read while this ran may be from before it.
+          if self.inFlight { self.again = true }
+          self.web.evaluateJavaScript("window.__reply('\(safeId)', \(json))", completionHandler: nil)
+        }
       }
       return
     }
@@ -287,17 +305,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
   }
 
+  /// v4.2: covered by another window, on another Space, hidden or in the
+  /// Dock: nobody sees a prompt in it, nor anything else.
+  private var onScreen: Bool { window.occlusionState.contains(.visible) && !window.isMiniaturized }
+
+  /// The window shows again: at once what it did not ask for meanwhile.
+  @objc private func windowShown(_ note: Notification) {
+    guard ready, onScreen else { return }
+    if inFlight { again = true } else { push() }
+  }
+
+  /// Unseen, the page is left as it is: only the Dock icon's number is kept.
+  private func countPrompts() {
+    guard !inFlight else { return }
+    inFlight = true
+    stateQueue.async { [weak self] in
+      let prompts = DaemonClient.prompts().map(Self.prompts(in:))
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.inFlight = false
+        self.badge(prompts)
+        if self.again { self.again = false; self.push() }
+      }
+    }
+  }
+
   private func push() {
     guard ready else { return }
+    let onScreen = self.onScreen
+    if !onScreen, filled { countPrompts(); return }
     fetchFeatures()
     guard !inFlight else { return }
     inFlight = true
     let fresh = nextFeatures
     nextFeatures = nil
-    // v4.2: read here, on the main thread. Covered by another window, on
-    // another Space, hidden or in the Dock: nobody sees a prompt in it.
-    let onScreen = window.occlusionState.contains(.visible) && !window.isMiniaturized
-    queue.async { [weak self] in
+    stateQueue.async { [weak self] in
       var state = DaemonClient.collect(onScreen: onScreen)
       let up = state["ok"] as? Bool == true
       let prompts = up ? Self.prompts(in: state) : nil
@@ -308,6 +350,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
       DispatchQueue.main.async {
         guard let self else { return }
         self.inFlight = false
+        if self.again {
+          self.again = false
+          if self.nextFeatures == nil { self.nextFeatures = fresh }
+          self.push()
+          return
+        }
+        self.filled = true
         // The page takes no features from a "not running" state: send them again.
         if !up, fresh != nil { self.shownFeatures = nil }
         self.badge(prompts)
@@ -333,7 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
   /// The same test as push(): a window nobody sees keeps no prompt, and
   /// neither does one whose page is not up. One send at a time.
   private func sayOnScreen() {
-    guard ready, !presenceBusy, window.occlusionState.contains(.visible), !window.isMiniaturized else { return }
+    guard ready, !presenceBusy, onScreen else { return }
     presenceBusy = true
     presenceQueue.async { [weak self] in
       DaemonClient.onScreen()
