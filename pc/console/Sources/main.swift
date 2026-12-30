@@ -14,6 +14,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
   private var ready = false
   private var inFlight = false
   private let queue = DispatchQueue(label: "mewo.console.daemon", qos: .userInitiated)
+  private let featuresQueue = DispatchQueue(label: "mewo.console.features", qos: .utility)
+  private var featuresBusy = false
+  private var featuresAt = Date.distantPast
+  /// What the page has now, and what it gets with the next push.
+  private var shownFeatures: NSDictionary?
+  private var nextFeatures: [String: Any]?
+  /// The prompts the Dock icon last counted.
+  private var badged = 0
+  /// v4.2: "on screen", said apart from the page's poll (see startPresence).
+  private var presenceTimer: Timer?
+  private let presenceQueue = DispatchQueue(label: "mewo.console.presence", qos: .utility)
+  private var presenceBusy = false
 
   /// The height of the page's toolbar (header#toolbar), in points.
   private static let toolbarHeight: CGFloat = 52
@@ -60,6 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     placeTrafficLights()
     NSApp.activate(ignoringOtherApps: true)
     load()
+    startPresence()
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -172,6 +185,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     if message.body as? String == "ready" {
       ready = true
+      // A new page has no features yet.
+      shownFeatures = nil
+      featuresAt = .distantPast
       timer?.invalidate()
       timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.push() }
       push()
@@ -206,6 +222,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
       web.controls = (m["controls"] as? [Any] ?? []).compactMap { Self.rect($0) }
       return
     }
+    // {"cmd": "copy", "text"}: a message of the To send view, onto the clipboard (v4.3).
+    if let m = message.body as? [String: Any], m["cmd"] as? String == "copy", let text = m["text"] as? String {
+      let board = NSPasteboard.general
+      board.clearContents()
+      board.setString(text, forType: .string)
+      return
+    }
     // {"cmd": "open", "url": "claude://…"}: a session clicked on the graph.
     if let m = message.body as? [String: Any], m["cmd"] as? String == "open",
        let raw = m["url"] as? String, let url = URL(string: raw),
@@ -234,22 +257,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     decisionHandler(.allow)
   }
 
+  /// The features every five seconds, handed to the page only when they
+  /// changed. A slow or missed answer leaves what the page shows as it is.
+  private func fetchFeatures() {
+    guard !featuresBusy, Date().timeIntervalSince(featuresAt) >= 5 else { return }
+    featuresBusy = true
+    featuresQueue.async { [weak self] in
+      let got = DaemonClient.features()
+      DispatchQueue.main.async {
+        guard let self else { return }
+        self.featuresBusy = false
+        self.featuresAt = Date()
+        guard let got, self.shownFeatures?.isEqual(to: got) != true else { return }
+        self.shownFeatures = got as NSDictionary
+        self.nextFeatures = got
+        self.push()
+      }
+    }
+  }
+
   private func push() {
-    guard ready, !inFlight else { return }
+    guard ready else { return }
+    fetchFeatures()
+    guard !inFlight else { return }
     inFlight = true
+    let fresh = nextFeatures
+    nextFeatures = nil
+    // v4.2: read here, on the main thread. Covered by another window, on
+    // another Space, hidden or in the Dock: nobody sees a prompt in it.
+    let onScreen = window.occlusionState.contains(.visible) && !window.isMiniaturized
     queue.async { [weak self] in
-      let state = DaemonClient.collect()
+      var state = DaemonClient.collect(onScreen: onScreen)
+      let up = state["ok"] as? Bool == true
+      let prompts = up ? Self.prompts(in: state) : nil
+      if up, let fresh { state.merge(fresh) { _, new in new } }
       // A JSON object is a JavaScript object literal: handed over as is.
       let json = (try? JSONSerialization.data(withJSONObject: state))
         .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"could not encode the state\"}"
       DispatchQueue.main.async {
         guard let self else { return }
         self.inFlight = false
+        // The page takes no features from a "not running" state: send them again.
+        if !up, fresh != nil { self.shownFeatures = nil }
+        self.badge(prompts)
         self.web.evaluateJavaScript("window.__apply(\(json))") { _, error in
           if let error { NSLog("mewo-console: page rejected the state: %@", error.localizedDescription) }
         }
       }
     }
+  }
+
+  /// v4.2: push() alone cannot keep the daemon told. Its timer stands still
+  /// while a confirm() or alert() of the page is up (NSAlert.runModal), and
+  /// its queue waits behind a slow command of the page, so after 20 seconds
+  /// the daemon would give a prompt back with the window in front of you.
+  /// This timer runs in the common run-loop modes, a dialog included, and
+  /// sends on a queue of its own.
+  private func startPresence() {
+    let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.sayOnScreen() }
+    RunLoop.main.add(t, forMode: .common)
+    presenceTimer = t
+  }
+
+  /// The same test as push(): a window nobody sees keeps no prompt, and
+  /// neither does one whose page is not up. One send at a time.
+  private func sayOnScreen() {
+    guard ready, !presenceBusy, window.occlusionState.contains(.visible), !window.isMiniaturized else { return }
+    presenceBusy = true
+    presenceQueue.async { [weak self] in
+      DaemonClient.onScreen()
+      DispatchQueue.main.async { self?.presenceBusy = false }
+    }
+  }
+
+  /// How many prompts wait for an answer: this PC's and its paired PCs'.
+  private static func prompts(in state: [String: Any]) -> Int {
+    let peers = state["peers"] as? [[String: Any]] ?? []
+    return (state["requests"] as? [Any] ?? []).count
+      + peers.reduce(0) { $0 + (($1["requests"] as? [Any])?.count ?? 0) }
+  }
+
+  /// The Dock icon shows that number, and asks for attention once when it
+  /// rises while another app is in front. nil: the daemon did not answer,
+  /// which clears the badge and says nothing about the prompts.
+  private func badge(_ count: Int?) {
+    guard let count else { NSApp.dockTile.badgeLabel = nil; return }
+    NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+    if count > badged, !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+    badged = count
   }
 
   // MARK: menu

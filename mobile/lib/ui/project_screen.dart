@@ -56,6 +56,10 @@ class _ProjectScreenState extends State<ProjectScreen> {
   /// The state the PC pushes for a session, fresher than the list's.
   String _stateOf(ProjectSession s) => _state.findSession(widget.pcId, s.id)?.session.state ?? s.state;
 
+  /// What its chip shows (v4.4).
+  String _statusOf(ProjectSession s) =>
+      _state.findSession(widget.pcId, s.id)?.session.status ?? SessionState.statusOf(s.state, s.outcome);
+
   Future<void> _newSession() async {
     HapticFeedback.selectionClick();
     await showNewSessionSheet(context, pcId: widget.pcId, cwd: widget.project.cwd);
@@ -112,7 +116,7 @@ class _ProjectScreenState extends State<ProjectScreen> {
                       return FadeSlideIn(
                         key: ValueKey<String>(s.id),
                         delay: Motion.stagger(i - 1),
-                        child: _SessionRow(pcId: widget.pcId, session: s, state: _stateOf(s)),
+                        child: _SessionRow(pcId: widget.pcId, session: s, state: _stateOf(s), status: _statusOf(s)),
                       );
                     },
                   ),
@@ -188,17 +192,18 @@ class _ProjectScreenState extends State<ProjectScreen> {
 /// One session of the project: its title, how it began, when it was last
 /// used, and its state while it runs.
 class _SessionRow extends StatelessWidget {
-  const _SessionRow({required this.pcId, required this.session, required this.state});
+  const _SessionRow({required this.pcId, required this.session, required this.state, required this.status});
   final String pcId;
   final ProjectSession session;
   final String state;
+  final String status;
 
   @override
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final s = session;
     final live = state.isNotEmpty && state != SessionState.ended;
-    final heat = Ember.heatOf(state.isEmpty ? SessionState.ended : state);
+    final heat = Ember.heatOf(state.isEmpty ? SessionState.ended : status);
     final title = s.displayTitle;
     final prompt = s.firstPrompt.replaceAll(RegExp(r'\s+'), ' ').trim();
     return GlassCard(
@@ -218,7 +223,7 @@ class _SessionRow extends StatelessWidget {
               ),
               if (live) ...[
                 const SizedBox(width: 10),
-                HeatChip(state: state, compact: true),
+                HeatChip(state: status, compact: true),
               ],
             ],
           ),

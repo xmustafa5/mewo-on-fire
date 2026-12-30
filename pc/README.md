@@ -77,7 +77,8 @@ mewo pair                            # scan the QR code with the app
   loads it with `launchctl bootstrap gui/<uid>`. The daemon starts at login
   and is restarted if it crashes.
 - adds `Stop`, `Notification`, `SessionEnd` and `UserPromptSubmit` hooks
-  (`mewo hook`, async), a `PermissionRequest` hook (`mewo ask`, timeout
+  (`mewo hook`, async), a second `UserPromptSubmit` hook (`mewo context`,
+  timeout 10 s: what Mewo asks of Claude in a reply), a `PermissionRequest` hook (`mewo ask`, timeout
   24 h) and a second `Stop` hook (`mewo listen`, async + `asyncRewake`,
   timeout 24 h) to `~/.claude/settings.json` (existing hooks are kept; a backup
   is written to `settings.json.bak-mewo-on-fire`). Re-running `install` only adds
@@ -93,7 +94,9 @@ plan approval to the connected phones and waits. The first answer wins: if you
 answer on the phone, Claude Code gets that decision; if you answer on the PC
 first, Claude Code stops the hook and the phone notification is withdrawn.
 With no phone connected (or the daemon down) it returns immediately and the
-normal prompt is shown.
+normal prompt is shown. A prompt that is waiting when the daemon restarts is
+asked again for up to a minute, so it comes back on the phone and in the
+console.
 
 `mewo listen` runs in the background after every Claude reply and waits
 for a message from the phone. A message sent from the phone's chat screen (or
@@ -179,8 +182,10 @@ MATE, LXQt and most panels show it out of the box; GNOME needs the
 | `mewo status` | Daemon status: addresses, port, cert fingerprint, connected phones, pending requests, sessions |
 | `mewo sessions` | List Claude Code sessions: state, listening, queued phone messages, last activity |
 | `mewo chat <session>` | Print the last 20 chat items of a session (id prefix from `sessions`) |
+| `mewo outbox [on\|off]` | List the messages your sessions asked you to send; `on`/`off`: whether Claude is asked to mark them |
+| `mewo auto-continue [on\|off]` | Whether a session the internet stopped is told to carry on when it is back (off unless turned on) |
 | `mewo test` | Send a test notification |
-| `mewo test-ask` | Send a test permission request (`echo hello from Mewo on Fire`) and print the phone's answer |
+| `mewo test-ask [question\|plan]` | Send a test permission request (`echo hello from Mewo on Fire`), or a test question or plan approval, and print the answer given on the phone or in the console |
 | `mewo tray` | Linux: show the tray icon (status, pairing QR code, phones, sessions) |
 | `mewo daemon` | Run the daemon in the foreground |
 | `mewo uninstall` | Remove hooks and the systemd service / launchd agent |
@@ -198,12 +203,43 @@ mewo dashboard 5050       # another port; --no-open to just print the URL
 ```
 
 A page for your screen, Iron Man style: every session as a node around
-your PC, lit by state (working, needs you, finished, closed), with activity
+your PC, lit by state (working, needs you, failed, stopped, finished, closed), with activity
 flowing along the edges; counts, phones, relay and the live feed of events
 and requests beside it. It is served by that command on this machine only
 (nothing listens beyond localhost) and reads the daemon over the control
 socket, so it also works with a daemon from before the rename, just without
 the feed. Honours the system's Reduce Motion setting.
+
+Claude's prompts are answered here too. A permission prompt, a question or
+a plan approval that waits shows under **Needs you** with its controls
+(Allow, Always allow, Deny; the question's options and a field for
+something else; Approve plan, Reject), for this PC and its paired PCs. A
+button on the toolbar says how many need you and opens them. The first
+answer wins, whether it comes from the console, a phone or the session. A
+plan longer than 4000 characters is cut, and its card says so. A click
+right after the cards moved is ignored for half a second, so a card that
+slides under the pointer is not answered by mistake. The Mac app's Dock
+icon shows how many prompts wait.
+
+With no phone connected, a terminal session's prompt is kept for the
+console only while the console is on screen. On Claude Code 2.1.358 the
+terminal shows the prompt at the same time, so keeping it holds nothing
+up and you answer in either place. Once the console has been off screen
+for about 25 seconds, the prompt is given back to the session and nothing
+is lost: a prompt that is already up in the terminal stays there with its
+notification. The Mac app is off screen when its window is closed,
+minimised, hidden or covered by other windows. The Linux console notices
+only a closed or minimised window: covered, it still counts as on screen.
+A browser page is off screen when the browser says that it is hidden, which
+some browsers also do for a covered window. A headless
+session (`claude -p`, the Agent SDKs) is never kept waiting for the
+console alone. When a paired PC does not confirm an answer within 6
+seconds, the card stays and says that the answer may still apply.
+
+**To send** lists the messages your sessions asked you to send to other
+people, from this PC and its paired PCs, grouped by person: pick a name to
+see only theirs. Each has Copy, Mark sent, Remove and Open session. See
+[Messages to send](#messages-to-send).
 
 **As a Mac app** (no browser, no server): [`console/`](console/) wraps the
 same page in a window of its own, with a Dock icon and full screen, fed
@@ -288,6 +324,51 @@ tokens per reply and applies to every Claude Code session on this PC, from
 the next prompt on. In a plain terminal the line is visible as
 `[next]: # "…"`.
 
+## Messages to send
+
+When a reply asks you to tell somebody something ("send Ahmed this on
+WhatsApp"), the message is also kept on one list, sorted by person: the
+**To send** tab on the phone, **To send** in the console, and
+
+```sh
+mewo outbox             # what is still to send
+mewo outbox off         # or: on (the default)
+```
+
+Mewo on Fire never sends these itself. You copy one (or open it in its app
+from the phone) and mark it sent.
+
+It works by asking Claude, with every prompt you type, to mark such messages
+with a line that Markdown does not display. That costs about 240 tokens per
+prompt, in every Claude Code session on this PC. In a plain terminal the line
+is visible as `[send]: # "Ahmed | WhatsApp"`. `off` stops the request from
+the next prompt on; what is listed stays.
+
+After an update from a version without it, run `mewo install` once on each PC
+(it adds the `mewo context` hook) and restart the sessions that are open.
+
+## Carrying on after the internet drops
+
+When the internet drops for more than a few minutes, Claude Code stops with
+"API Error: Connection lost" and waits for you. Tick **Carry on after internet
+drops** at the bottom of the console's sidebar (or run `mewo auto-continue
+on`) and Mewo on Fire waits until the internet is back and tells the session
+to carry on, in the same window and the same conversation. Builds without a
+window go on too, and a drop does not use up one of their three attempts.
+
+It is off until you tick it. After three tries that get nowhere (or ten in
+all) it stops and your phone is told; a message from the phone then wakes the session as well.
+Sessions you stopped yourself, or that hit a limit or a sign-in problem, are
+left alone. A run without a window follows the option as it was when the run
+started.
+
+With the box ticked or not, a session that stopped on an error and is still
+open has a **Try again** button: in the console when you pick the session, and
+above the message box in its chat on the phone.
+
+After an update from a version without it, run `mewo install` once on each PC
+(it adds a `StopFailure` hook, which needs Claude Code 2.1.78 or newer).
+
 ## Pull requests in the chat
 
 With the [GitHub CLI](https://cli.github.com) installed and logged in on the
@@ -333,6 +414,7 @@ notifications (see the mobile README).
 - `~/.local/state/mewo-on-fire/events.json` — last 500 events
 - `~/.local/state/mewo-on-fire/sessions.json` — last 50 sessions (state, queued
   and recorded phone messages)
+- `~/.local/state/mewo-on-fire/outbox.json` — the messages to send
 - `~/.local/state/mewo-on-fire/uploads/` — pictures sent from a phone with a
   message, per session; deleted after 7 days
 - `$XDG_RUNTIME_DIR/mewo-on-fire.sock` — local control socket (Linux)

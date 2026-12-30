@@ -64,6 +64,14 @@ fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// A session's state, or how it ended when that was not in order (v4.4).
+fn status_of(session: &Value) -> &str {
+    match (str_field(session, "state"), str_field(session, "outcome")) {
+        ("idle" | "ended", outcome @ ("failed" | "stopped")) => outcome,
+        (state, _) => state,
+    }
+}
+
 fn u64_field(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
@@ -301,6 +309,82 @@ pub fn suggestions(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// `mewo outbox on|off` (v4.3). The hooks read the setting on every
+/// prompt, so it applies from the next one. Messages Claude marked are
+/// listed either way.
+pub fn outbox(on: bool) -> Result<()> {
+    crate::config::set_outbox(on)?;
+    if on {
+        println!("To send on: when a reply asks you to send someone a message, Claude marks it");
+        println!("and Mewo lists it by person (To send). It applies from your next prompt.");
+    } else {
+        println!("To send off: Claude is no longer asked to mark the messages you have to send.");
+    }
+    Ok(())
+}
+
+/// `mewo auto-continue [on|off]` (v4.6): the tick box of the console. Read
+/// when a connection drops, so it applies at once.
+pub fn auto_continue(on: Option<bool>) -> Result<()> {
+    if let Some(on) = on {
+        crate::config::set_auto_continue(on)?;
+    }
+    if crate::config::auto_continue() {
+        println!("Auto-continue on: a session the internet dropped is told to carry on when it is back.");
+    } else {
+        println!("Auto-continue off: a session the internet dropped waits for you to write in it.");
+    }
+    Ok(())
+}
+
+/// `mewo outbox` (v4.3): the messages the sessions asked the user to send
+/// and that are not marked sent, newest first.
+pub fn outbox_list() -> Result<()> {
+    let resp = call(&json!({"cmd": "outbox"}))?;
+    let items = resp
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let unsent: Vec<&Value> = items.iter().filter(|i| u64_field(i, "sent_at") == 0).collect();
+    if unsent.is_empty() {
+        println!("Nothing to send. When a session asks you to send someone a message, it is listed here.");
+        if !items.is_empty() {
+            println!("({} already sent: see To send in the app or the console.)", items.len());
+        }
+        return Ok(());
+    }
+    let now = now_ms();
+    for item in &unsent {
+        let to = match str_field(item, "to") {
+            "" => "Unknown",
+            to => to,
+        };
+        match str_field(item, "via") {
+            "" => println!("{to}"),
+            via => println!("{to} · {via}"),
+        }
+        let session = match (str_field(item, "session_title"), str_field(item, "project")) {
+            ("", "") => str_field(item, "session_id").chars().take(8).collect::<String>(),
+            (title, "") => title.to_string(),
+            ("", project) => project.to_string(),
+            (title, project) => format!("{project} / {title}"),
+        };
+        println!("  {session} · {}", ago(now, u64_field(item, "ts")));
+        let text = str_field(item, "text");
+        let first = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let mut line = ask::truncate_chars(first, 100);
+        // More follows the first line.
+        if !line.ends_with('…') && text.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
+            line.push_str(" …");
+        }
+        println!("  {line}");
+        println!();
+    }
+    println!("{} to send. Copy a message and mark it sent in the app or the console (To send).", unsent.len());
+    Ok(())
+}
+
 pub fn test() -> Result<()> {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
@@ -321,34 +405,91 @@ pub fn test() -> Result<()> {
     Ok(())
 }
 
-/// Send a fake Bash permission request through the same path as the `ask`
-/// hook, wait for the phone's answer and print it with the hook output it
-/// would produce.
-pub fn test_ask() -> Result<()> {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let hook_input = json!({
+/// The fake hook input of `mewo test-ask [question|plan]` (v4.2) and what
+/// the line printed calls it: a Bash permission request when no kind is
+/// named, two questions (pick one, select several) or a short plan. None
+/// for any other word.
+fn test_ask_input(kind: &str, cwd: &str) -> Option<(Value, &'static str)> {
+    let (tool, tool_input, what) = match kind {
+        "" | "permission" => (
+            "Bash",
+            json!({
+                "command": "echo hello from Mewo on Fire",
+                "description": "Test request from `mewo test-ask`",
+            }),
+            "permission request (Bash: echo hello from Mewo on Fire)",
+        ),
+        "question" => (
+            "AskUserQuestion",
+            json!({"questions": [
+                {
+                    "question": "Which database should the test project use?",
+                    "header": "Database",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "SQLite", "description": "One file, nothing to install."},
+                        {"label": "PostgreSQL", "description": "A server, as in production."},
+                        {"label": "None yet", "description": "Keep the data in memory for now."},
+                    ],
+                },
+                {
+                    "question": "Which checks should run before a commit?",
+                    "header": "Checks",
+                    "multiSelect": true,
+                    "options": [
+                        {"label": "Lint", "description": "Style and common mistakes."},
+                        {"label": "Type check", "description": "The whole project."},
+                        {"label": "Tests", "description": "The full suite."},
+                    ],
+                },
+            ]}),
+            "question (two questions from `mewo test-ask question`)",
+        ),
+        "plan" => (
+            "ExitPlanMode",
+            json!({"plan": "# Test plan from `mewo test-ask plan`\n\n1. Add a greeting to the README.\n2. Run the tests.\n3. Open a pull request.\n\nNothing is changed: this plan only tests the approval."}),
+            "plan approval (a short plan from `mewo test-ask plan`)",
+        ),
+        _ => return None,
+    };
+    let mut hook_input = json!({
         "hook_event_name": "PermissionRequest",
         "session_id": "test",
         "cwd": cwd,
-        "tool_name": "Bash",
-        "tool_input": {
-            "command": "echo hello from Mewo on Fire",
-            "description": "Test request from `mewo test-ask`",
-        },
-        "permission_suggestions": [{
+        "tool_name": tool,
+        "tool_input": tool_input,
+    });
+    if tool == "Bash" {
+        hook_input["permission_suggestions"] = json!([{
             "type": "addRules",
             "rules": [{"toolName": "Bash", "ruleContent": "echo hello from Mewo on Fire"}],
             "behavior": "allow",
             "destination": "localSettings",
-        }],
-    });
+        }]);
+    }
+    Some((hook_input, what))
+}
+
+/// Send a fake Bash permission request (or, v4.2, a question or a plan:
+/// `mewo test-ask question|plan`) through the same path as the `ask` hook,
+/// wait for the answer from a phone or the console and print it with the
+/// hook output it would produce.
+pub fn test_ask() -> Result<()> {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // The kind is read here: main.rs calls this without arguments.
+    let kind = std::env::args().nth(2).unwrap_or_default();
+    let Some((hook_input, what)) = test_ask_input(kind.trim(), &cwd) else {
+        bail!("usage: mewo test-ask [question|plan]");
+    };
     let request = ask::map_request(&hook_input);
 
-    println!("Sending a test permission request (Bash: echo hello from Mewo on Fire)...");
-    println!("Answer it on the phone (Ctrl+C to cancel).");
-    let resp = ask::ask_daemon(&request, "", false)
+    println!("Sending a test {what}...");
+    println!("Answer it on the phone or in the Mewo console (Ctrl+C to cancel).");
+    // Not a Claude Code session of its own: the entrypoint of a session this
+    // may be run from (a headless one is not kept for the console) is left out.
+    let resp = ask::ask_daemon_from(&request, "", false, "")
         .map_err(|e| anyhow!("{}\n({e:#})", not_running_hint()))?;
 
     if let Some(answer) = ask::reply_answer(&resp) {
@@ -361,12 +502,70 @@ pub fn test_ask() -> Result<()> {
     }
     match str_field(&resp, "error") {
         "no_devices" => {
-            println!("No phone connected; the hook would fall back to the normal prompt.");
+            println!("No phone is connected and no Mewo console is on screen; the hook would fall back to the normal prompt.");
             Ok(())
         }
         "unknown_cmd" => bail!("{}", too_old_hint()),
         "" => bail!("daemon error: unknown error"),
         other => bail!("daemon error: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod test_ask_tests {
+    use super::test_ask_input;
+    use crate::ask;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn test_ask_sends_a_permission_a_question_or_a_plan() {
+        let request = |kind: &str| ask::map_request(&test_ask_input(kind, "/tmp/shop").expect("a kind").0);
+
+        // No kind stays the Bash permission request, with "always allow".
+        for kind in ["", "permission"] {
+            let r = request(kind);
+            assert_eq!(r["kind"], "permission");
+            assert_eq!(r["tool"], "Bash");
+            assert_eq!(r["can_allow_always"], true);
+            assert_eq!(r["questions"], json!([]));
+        }
+
+        let r = request("question");
+        assert_eq!(r["kind"], "question");
+        assert_eq!(r["can_allow_always"], false);
+        let questions = r["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0]["multiSelect"], false);
+        let options = questions[0]["options"].as_array().unwrap();
+        assert_eq!(options.len(), 3);
+        assert!(options.iter().all(|o| !o["label"].as_str().unwrap().is_empty() && !o["description"].as_str().unwrap().is_empty()));
+        assert_eq!(questions[1]["multiSelect"], true);
+        assert!(questions.iter().all(|q| !q["question"].as_str().unwrap().is_empty() && !q["header"].as_str().unwrap().is_empty()));
+
+        let r = request("plan");
+        assert_eq!(r["kind"], "plan");
+        assert_eq!(r["title"], "Approve the plan");
+        assert!(r["detail"].as_str().unwrap().contains("1. Add a greeting"));
+
+        assert!(test_ask_input("bash", "/tmp/shop").is_none());
+    }
+
+    #[test]
+    fn a_console_answer_to_each_test_request_gives_hook_output() {
+        let answers: [(&str, Value); 3] = [
+            ("", json!({"action": "allow_always"})),
+            ("question", json!({"answers": {
+                "Which database should the test project use?": "SQLite",
+                "Which checks should run before a commit?": "Lint, Tests, and the build",
+            }})),
+            ("plan", json!({"action": "reject", "message": ""})),
+        ];
+        for (kind, answer) in answers {
+            let (hook_input, _) = test_ask_input(kind, "/tmp/shop").unwrap();
+            let request: crate::requests::Request = serde_json::from_value(ask::map_request(&hook_input)).unwrap();
+            let checked = crate::requests::console_answer(&request, &answer).unwrap();
+            assert!(ask::hook_output(&hook_input, &checked).is_some(), "{kind}");
+        }
     }
 }
 
@@ -390,7 +589,7 @@ pub fn sessions() -> Result<()> {
         "SESSION", "STATE", "LISTEN", "QUEUED", "ACTIVE"
     );
     for s in &list {
-        let mut state = str_field(s, "state").to_string();
+        let mut state = status_of(s).to_string();
         if s.get("read_only").and_then(Value::as_bool) == Some(true) {
             state.push('*');
             any_read_only = true;
@@ -452,7 +651,7 @@ pub fn chat(prefix: &str) -> Result<()> {
     );
     println!(
         "State: {}{}",
-        str_field(session, "state"),
+        status_of(session),
         if flags.is_empty() {
             String::new()
         } else {
@@ -539,6 +738,20 @@ fn format_ms(ms: u64) -> String {
     )
 }
 
+/// Unix ms → "YYYY-MM-DDTHH:MM:SS.000Z", as Claude Code stamps a
+/// transcript line.
+fn format_rfc3339(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
 /// Howard Hinnant's days-from-civil inverse.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -564,26 +777,30 @@ pub fn demo() -> Result<()> {
     let cwd = dir.join("shop");
     std::fs::create_dir_all(&cwd)?;
     let transcript = dir.join("shop.jsonl");
+    // The chat happened just now: a message to send that is older than 90
+    // days is not listed (outbox.rs), and the demo has one (v4.3).
+    let start = now_ms().saturating_sub(120_000);
+    let at = |secs: u64| format_rfc3339(start + secs * 1000);
     let lines = [
-        json!({"type":"user","uuid":"d1","timestamp":"2026-10-07T15:02:10.000Z","sessionId":session_id,"cwd":cwd,
+        json!({"type":"user","uuid":"d1","timestamp":at(0),"sessionId":session_id,"cwd":cwd,
             "message":{"role":"user","content":"The checkout total is wrong when a coupon is applied twice. Can you find the bug and fix it?"}}),
-        json!({"type":"assistant","uuid":"d2","timestamp":"2026-10-07T15:02:18.000Z","sessionId":session_id,
+        json!({"type":"assistant","uuid":"d2","timestamp":at(8),"sessionId":session_id,
             "message":{"role":"assistant","content":[
                 {"type":"text","text":"I'll look at how coupons are applied in the cart first."},
                 {"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"applyCoupon","path":"src"}},
                 {"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/cart/total.ts"}},
                 {"type":"tool_use","id":"t3","name":"Bash","input":{"command":"npm test -- cart","description":"Run the cart tests"}}]}}),
-        json!({"type":"user","uuid":"d3","timestamp":"2026-10-07T15:02:40.000Z","sessionId":session_id,
+        json!({"type":"user","uuid":"d3","timestamp":at(30),"sessionId":session_id,
             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"12 passing, 1 failing"}]}}),
-        json!({"type":"assistant","uuid":"d4","timestamp":"2026-10-07T15:03:05.000Z","sessionId":session_id,
+        json!({"type":"assistant","uuid":"d4","timestamp":at(55),"sessionId":session_id,
             "message":{"role":"assistant","content":[
                 {"type":"text","text":"Found it. `applyCoupon` pushes the coupon onto `cart.coupons` without checking whether it is already there, so the discount is counted twice.\n\nThe fix is a guard at the top of the function:\n\n```ts\nexport function applyCoupon(cart: Cart, code: string) {\n  if (cart.coupons.includes(code)) return cart;\n  cart.coupons.push(code);\n  return recalc(cart);\n}\n```\n\nI also added a test, **applies a coupon only once**, which fails before the change and passes after it."},
                 {"type":"tool_use","id":"t4","name":"Edit","input":{"file_path":"src/cart/coupon.ts","old_string":"cart.coupons.push(code);","new_string":"if (cart.coupons.includes(code)) return cart;\n  cart.coupons.push(code);"}},
                 {"type":"tool_use","id":"t5","name":"Bash","input":{"command":"npm test -- cart","description":"Run the cart tests again"}}]}}),
-        json!({"type":"user","uuid":"d5","timestamp":"2026-10-07T15:03:30.000Z","sessionId":session_id,
+        json!({"type":"user","uuid":"d5","timestamp":at(80),"sessionId":session_id,
             "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t5","content":"13 passing"}]}}),
-        json!({"type":"assistant","uuid":"d6","timestamp":"2026-10-07T15:03:41.000Z","sessionId":session_id,
-            "message":{"role":"assistant","content":[{"type":"text","text":"All 13 tests pass now. The double-discount is gone and the change is a one-line guard in `coupon.ts`.\n\nDo you want me to commit it?\n\n[next]: # \"Yes, commit it | Show me the diff first\""}]}}),
+        json!({"type":"assistant","uuid":"d6","timestamp":at(91),"sessionId":session_id,
+            "message":{"role":"assistant","content":[{"type":"text","text":"All 13 tests pass now. The double-discount is gone and the change is a one-line guard in `coupon.ts`.\n\nSupport reported this one, so here is a note you can send to Layla:\n\n[send]: # \"Layla Hassan | Slack\"\n```\nHi Layla, the double coupon discount at checkout is fixed. It ships with the next release, and the customers who reported it will not see it again.\n```\n\nDo you want me to commit it?\n\n[next]: # \"Yes, commit it | Show me the diff first\""}]}}),
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     paths::write_atomic(&transcript, text.as_bytes(), 0o644)?;
@@ -599,7 +816,24 @@ pub fn demo() -> Result<()> {
         "message": message, "detail": "", "session_id": session_id,
     });
     call(&json!({"cmd": "emit", "event": event, "session_id": session_id, "transcript_path": tp}))?;
-    println!("Demo session \"shop\" is in the app: Sessions → shop shows the chat, History shows the event.");
+    println!("Demo session \"shop\" is in the app: Sessions → shop shows the chat, History shows the event,");
+    println!("To send shows the note the session wrote for a colleague.");
     println!("Run `mewo test-ask` for a permission prompt to answer from the phone, `mewo test` for a notification.");
     Ok(())
+}
+
+#[cfg(test)]
+mod demo_tests {
+    use super::*;
+
+    /// The demo's transcript is stamped the way Claude Code stamps one: the
+    /// transcript reader gets the same time back.
+    #[test]
+    fn a_time_is_written_as_the_transcript_reader_reads_it() {
+        assert_eq!(format_rfc3339(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_rfc3339(1_797_242_405_999), "2026-12-14T10:00:05.000Z");
+        for ms in [1_797_242_405_000u64, 1_709_251_199_000, 4_102_444_800_000] {
+            assert_eq!(crate::transcript::parse_ts(&format_rfc3339(ms)), Some(ms));
+        }
+    }
 }

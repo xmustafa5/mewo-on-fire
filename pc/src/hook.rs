@@ -1,16 +1,21 @@
 //! `mewo hook` — invoked by Claude Code with the hook JSON on stdin.
 //! Always exits 0 and never blocks long (daemon down = drop). It prints
-//! nothing, except for UserPromptSubmit with `suggestions` on: then the
-//! request for a suggestion line (suggest.rs), which Claude Code adds to the
-//! prompt.
+//! nothing, except the refusal of a Bash command (PreToolUse).
+//!
+//! `mewo context` (v4.3) — the UserPromptSubmit hook that is not async:
+//! it prints what Mewo asks of Claude in its reply (outbox.rs, suggest.rs),
+//! which Claude Code adds to the prompt. `mewo hook` used to print it, but
+//! it is registered async (install.rs), and what an async hook prints does
+//! not reach Claude in that turn.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
 use crate::control;
+use crate::outbox;
 use crate::policy;
 use crate::suggest;
 
@@ -35,7 +40,13 @@ fn try_run() -> Option<()> {
     if event == "PreToolUse" {
         if field(&v, "tool_name") == "Bash" {
             let command = v.get("tool_input").map(|t| field(t, "command")).unwrap_or_default();
-            if let Some(reason) = policy::guard_command(&hook_cwd(&v), &command) {
+            let cwd = hook_cwd(&v);
+            let reason = if crate::main_lock::allowed() {
+                None
+            } else {
+                policy::guard_command(&cwd, &command).or_else(|| crate::main_lock::check(&cwd, &command))
+            };
+            if let Some(reason) = reason {
                 println!(
                     "{}",
                     json!({
@@ -57,22 +68,49 @@ fn try_run() -> Option<()> {
         }
         return Some(());
     }
-    if v.get("hook_event_name").and_then(Value::as_str) == Some("UserPromptSubmit")
-        && crate::config::suggestions_enabled()
-    {
-        println!(
-            "{}",
-            json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
-                    "additionalContext": suggest::INSTRUCTION,
-                }
-            })
-        );
-    }
     let req = map_request(&v)?;
     control::request(&req, Duration::from_secs(1)).ok()?;
     Some(())
+}
+
+/// `mewo context`: never contacts the daemon, always exits 0, and prints
+/// one JSON object or nothing.
+pub fn context() -> ! {
+    // Never print anything else, even on panic.
+    std::panic::set_hook(Box::new(|_| {}));
+    let _ = std::panic::catch_unwind(|| {
+        // The hook JSON: read so Claude Code can finish writing it; nothing
+        // in it is needed.
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let output = context_output(crate::config::outbox_enabled(), crate::config::suggestions_enabled());
+        if let Some(output) = output {
+            let _ = writeln!(std::io::stdout().lock(), "{output}");
+        }
+    });
+    std::process::exit(0);
+}
+
+/// What `mewo context` prints: the instructions of the features that are
+/// on, a blank line between them, as the prompt's `additionalContext`.
+/// None when none is on.
+fn context_output(outbox: bool, suggestions: bool) -> Option<Value> {
+    let mut instructions: Vec<&str> = Vec::new();
+    if outbox {
+        instructions.push(outbox::INSTRUCTION);
+    }
+    // Last: it asks for the line that ends the reply.
+    if suggestions {
+        instructions.push(suggest::INSTRUCTION);
+    }
+    if instructions.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": instructions.join("\n\n"),
+        }
+    }))
 }
 
 fn field(v: &Value, key: &str) -> String {
@@ -106,6 +144,8 @@ pub fn map_request(v: &Value) -> Option<Value> {
             "host_session_id": host,
             "branch": branch,
             "state": "working",
+            // v4.6: Mewo's own message after a dropped connection, not the user's.
+            "carry_on": field(v, "prompt").contains(crate::reconnect::MARK),
         }));
     }
     let event = map_event(v)?;
@@ -178,10 +218,11 @@ fn hook_cwd(v: &Value) -> String {
 pub fn map_event(v: &Value) -> Option<Value> {
     let name = v.get("hook_event_name")?.as_str()?;
     let (kind, message, detail) = match name {
-        // Without the suggestion line: this is the notification's text.
+        // Without the suggestion line and the lines that mark a message to
+        // send (v4.3): this is the notification's text.
         "Stop" => (
             "stop",
-            crate::transcript::strip_echo(&suggest::split(&field(v, "last_assistant_message")).0),
+            crate::transcript::strip_echo(&suggest::split(&outbox::split(&field(v, "last_assistant_message")).0).0),
             String::new(),
         ),
         "Notification" => (
@@ -189,7 +230,10 @@ pub fn map_event(v: &Value) -> Option<Value> {
             field(v, "message"),
             field(v, "notification_type"),
         ),
-        "SessionEnd" => ("session_end", String::new(), field(v, "reason")),
+        "SessionEnd" => {
+            let reason = field(v, "reason");
+            ("session_end", end_message(&reason).to_string(), reason)
+        }
         _ => return None,
     };
 
@@ -207,6 +251,18 @@ pub fn map_event(v: &Value) -> Option<Value> {
         "detail": detail,
         "session_id": session_id,
     }))
+}
+
+/// v4.4: why a session ended, in words (the notification's text).
+fn end_message(reason: &str) -> &'static str {
+    match reason {
+        // Ctrl+C, Ctrl+D and /exit all give this one.
+        "prompt_input_exit" => "You stopped it in the terminal (Ctrl+C or /exit).",
+        "clear" => "Cleared with /clear.",
+        "resume" => "Another session was opened in its place.",
+        "logout" => "Logged out of Claude Code.",
+        _ => "The session was closed.",
+    }
 }
 
 /// Basename of cwd.
@@ -229,4 +285,39 @@ pub fn clean_message(s: &str) -> String {
     out.truncate(trimmed_len);
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    /// v4.3: one object with every instruction that is on, or nothing.
+    #[test]
+    fn context_holds_the_instructions_that_are_on() {
+        assert_eq!(context_output(false, false), None);
+        let text = |outbox, suggestions| {
+            let v = context_output(outbox, suggestions).expect("something is on");
+            assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+            v["hookSpecificOutput"]["additionalContext"].as_str().expect("text").to_string()
+        };
+        assert_eq!(text(true, false), outbox::INSTRUCTION);
+        assert_eq!(text(false, true), suggest::INSTRUCTION);
+        assert_eq!(text(true, true), format!("{}\n\n{}", outbox::INSTRUCTION, suggest::INSTRUCTION));
+    }
+
+    /// v4.3: the notification of a finished reply shows the message, not
+    /// the line that marks it.
+    #[test]
+    fn a_finished_reply_is_told_without_its_hidden_lines() {
+        let stop = json!({
+            "hook_event_name": "Stop",
+            "session_id": "0123456789abcdef",
+            "cwd": "/home/me/shop",
+            "last_assistant_message": "Send this to Ahmed:\n\n[send]: # \"Ahmed Ali | WhatsApp\"\n```\nThe PRD is ready.\n```\n\n[next]: # \"He signed | Not yet\"",
+        });
+        let event = map_event(&stop).expect("a stop event");
+        assert_eq!(event["kind"], "stop");
+        assert_eq!(event["message"], "Send this to Ahmed: ``` The PRD is ready. ```");
+        assert_eq!(event["project"], "shop");
+    }
 }

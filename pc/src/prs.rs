@@ -106,6 +106,10 @@ impl PrCache {
                 // would fall back to its plan's text ("In review").
                 let mut map = entries.lock().unwrap_or_else(|p| p.into_inner());
                 let failed = fetched.get("error").and_then(Value::as_str).map(|e| !e.is_empty()).unwrap_or(false);
+                let mut fetched = fetched;
+                if let Some((_, old)) = map.get(&key) {
+                    keep_merged(&mut fetched, old);
+                }
                 let value = match map.get(&key) {
                     Some((_, old)) if failed && old.get("prs").and_then(Value::as_array).map(|a| !a.is_empty()).unwrap_or(false) => {
                         let mut v = old.clone();
@@ -131,8 +135,30 @@ impl PrCache {
             .unwrap_or_default()
     }
 
+    /// A pull request was just merged: said at once, and read again from
+    /// GitHub the next time the lists are asked for.
+    pub fn merged(&self, url: &str) {
+        for (at, list) in self.shared.lock().unwrap_or_else(|p| p.into_inner()).values_mut() {
+            let Some(pr) = list.get_mut("prs").and_then(Value::as_array_mut).and_then(|a| a.iter_mut().find(|p| s(p, "url") == url)) else { continue };
+            pr["state"] = json!("MERGED");
+            pr["draft"] = json!(false);
+            *at = Instant::now().checked_sub(BASE_TTL).unwrap_or(*at);
+        }
+    }
+
     fn entries_arc(&self) -> std::sync::Arc<Mutex<HashMap<String, (Instant, Value)>>> {
         self.shared.clone()
+    }
+}
+
+/// A pull request once merged stays so: a list read just before the merge
+/// may arrive after it.
+fn keep_merged(new: &mut Value, old: &Value) {
+    let merged: Vec<&str> = old["prs"].as_array().into_iter().flatten().filter(|p| s(p, "state") == "MERGED").map(|p| s(p, "url")).collect();
+    for pr in new.get_mut("prs").and_then(Value::as_array_mut).into_iter().flatten() {
+        if s(pr, "state") == "OPEN" && merged.contains(&s(pr, "url")) {
+            pr["state"] = json!("MERGED");
+        }
     }
 }
 
@@ -209,11 +235,83 @@ pub fn gh_path() -> Option<PathBuf> {
     }
 }
 
-/// v2.9: marks a pull request ready and merges it (squash) into its base.
+/// v2.9: merges a pull request (squash) into its base. A draft is not made
+/// ready first: it is one because something blocks it, and GitHub refuses it.
 pub fn merge_pr(cwd: &str, url: &str) -> Result<String, String> {
     let gh = gh_path().ok_or_else(|| "gh is not installed".to_string())?;
-    let _ = run(cwd, &gh, &["pr", "ready", url]);
+    not_into_main(&pr_base(cwd, "", url).unwrap_or_default())?;
     run(cwd, &gh, &["pr", "merge", url, "--squash"])
+}
+
+/// main is the owner's: refused too when the branch could not be read ("").
+fn not_into_main(base: &str) -> Result<(), String> {
+    if crate::main_lock::allowed() || (!base.is_empty() && !crate::main_lock::is_main(base)) {
+        return Ok(());
+    }
+    if base.is_empty() {
+        return Err("could not see which branch it goes into, so it was not merged".to_string());
+    }
+    Err(format!("it goes into {base}, which is locked. To allow it, run `mewo allow-main` in a terminal and merge it yourself"))
+}
+
+/// A pull request as GitHub has it now, for the Merge button: `state`
+/// (OPEN, MERGED, CLOSED), `isDraft`, `baseRefName`, `headRefOid`,
+/// `mergeable`, `mergeStateStatus`, and `failed` and `pending`: how many of
+/// its checks did.
+pub fn pr_now(cwd: &str, url: &str) -> Result<Value, String> {
+    let gh = gh_path().ok_or_else(|| "gh is not installed".to_string())?;
+    let mut tries = 0;
+    loop {
+        let raw = run(cwd, &gh, &["pr", "view", url, "--json", "state,isDraft,baseRefName,headRefOid,mergeable,mergeStateStatus,statusCheckRollup"]).map_err(|e| friendly(&e))?;
+        let mut v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        // GitHub works that out only when asked: a moment later it knows.
+        tries += 1;
+        if s(&v, "state") == "OPEN" && s(&v, "mergeable") == "UNKNOWN" && tries < 3 {
+            std::thread::sleep(Duration::from_millis(1500));
+            continue;
+        }
+        let checks: Vec<Value> = v["statusCheckRollup"].as_array().map(|a| a.iter().map(check).collect()).unwrap_or_default();
+        for (key, state) in [("failed", "fail"), ("pending", "pending")] {
+            v[key] = json!(checks.iter().filter(|c| c["state"] == state).count());
+        }
+        return Ok(v);
+    }
+}
+
+/// The Merge button: merges (squash) the pull request the person was shown
+/// (`now`, from `pr_now`), at the commit they were shown. Their yes covers a
+/// draft too: it is made ready first, and a draft again when the merge fails.
+pub fn merge_by_hand(cwd: &str, url: &str, now: &Value) -> Result<(), String> {
+    let gh = gh_path().ok_or_else(|| "gh is not installed".to_string())?;
+    not_into_main(s(now, "baseRefName"))?;
+    let head = s(now, "headRefOid");
+    if head.is_empty() {
+        return Err("could not see its last commit, so it was not merged".to_string());
+    }
+    let draft = now.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
+    if draft {
+        run(cwd, &gh, &["pr", "ready", url])?;
+    }
+    let Err(e) = run(cwd, &gh, &["pr", "merge", url, "--squash", "--match-head-commit", head]) else { return Ok(()) };
+    if draft && run(cwd, &gh, &["pr", "ready", url, "--undo"]).is_err() {
+        return Err(format!("{e}. It was a draft and is marked as ready now: make it a draft again on GitHub"));
+    }
+    Err(e)
+}
+
+/// The branch a pull request goes into: by url, number or branch name (""
+/// for the current branch's), in `repo` ("" for the folder's).
+pub fn pr_base(cwd: &str, repo: &str, pr: &str) -> Option<String> {
+    let gh = gh_path()?;
+    let mut args = vec!["pr", "view"];
+    if !pr.is_empty() {
+        args.push(pr);
+    }
+    if !repo.is_empty() {
+        args.extend(["-R", repo]);
+    }
+    args.extend(["--json", "baseRefName", "-q", ".baseRefName"]);
+    run(cwd, &gh, &args).ok().filter(|s| !s.is_empty())
 }
 
 /// v2.8: the head branch of a pull request, by its url.
@@ -358,6 +456,28 @@ fn summarize(pr: &Value, branch: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merged_pull_request_shows_at_once_and_is_read_again() {
+        let c = PrCache::default();
+        c.shared.lock().unwrap().insert("/w#feature/a-b".to_string(), (Instant::now(), json!({"prs": [{"url": "u1", "state": "OPEN", "draft": true}, {"url": "u2", "state": "OPEN"}]})));
+        c.merged("u1");
+        let prs = c.cached_base("/w", "feature/a-b");
+        assert_eq!((s(&prs[0], "state"), s(&prs[1], "state")), ("MERGED", "OPEN"));
+        assert!(c.shared.lock().unwrap()["/w#feature/a-b"].0.elapsed() >= BASE_TTL);
+        // A list read before the merge arrives after it.
+        let mut late = json!({"prs": [{"url": "u1", "state": "OPEN"}, {"url": "u2", "state": "OPEN"}]});
+        keep_merged(&mut late, &json!({"prs": prs}));
+        assert_eq!((s(&late["prs"][0], "state"), s(&late["prs"][1], "state")), ("MERGED", "OPEN"));
+    }
+
+    #[test]
+    fn a_pull_request_whose_branch_is_unknown_is_not_merged() {
+        if !crate::main_lock::allowed() {
+            assert!(not_into_main("").is_err() && not_into_main("main").is_err());
+        }
+        assert!(not_into_main("feature/contact-center-contacts").is_ok());
+    }
 
     #[test]
     fn ci_rolls_up() {

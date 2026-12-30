@@ -29,6 +29,7 @@
   --waiting: #ff3b30;
   --done: #34c759;
   --closed: #8e8e93;
+  --failed: #a8123e;
   --phone: #5856d6;
   --ready: #c98a00;
   --on-ready: #ffffff;
@@ -81,6 +82,7 @@
     --working: #ff9f0a;
     --waiting: #ff453a;
     --done: #30d158;
+    --failed: #ff6b9a;
     --phone: #5e5ce6;
     --ready: #ffd60a;
     --on-ready: #1d1d1f;
@@ -163,6 +165,11 @@ body.mac.fullscreen #toolbar { padding-left: 14px; }
 .tbtn:hover, .tbtn[aria-expanded="true"], .tbtn[aria-pressed="true"] { background: var(--fill); color: var(--text); }
 .tbtn.primary { background: var(--accent); color: var(--on-accent); padding: 0 12px 0 10px; }
 .tbtn.primary:hover { background: var(--accent); color: var(--on-accent); filter: brightness(1.08); }
+/* v4.2: the prompts that wait for an answer, in sight whatever the inspector shows. Hidden when none waits. */
+#needbtn, #needbtn:hover { gap: .28em; padding: 0 10px; background: var(--warn-bg); color: var(--waiting); font-weight: 600; font-variant-numeric: tabular-nums; }
+#needbtn:hover { box-shadow: inset 0 0 0 1px currentColor; }
+/* Too little room for the words: the count alone, the words stay in its label. */
+@media (max-width: 799px) { #needbtn .w { display: none; } }
 .search {
   display: inline-flex; flex: none; align-items: center; gap: 6px; width: 200px; height: 28px; padding: 0 8px;
   border-radius: var(--r-control); background: var(--fill); color: var(--text-3); cursor: text;
@@ -213,6 +220,9 @@ main {
 .frow .c { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
 .side-foot { display: flex; flex-direction: column; gap: 3px; margin-top: auto; padding: 12px 8px 14px; border-top: .5px solid var(--sep); }
 .side-foot .line { display: flex; align-items: center; gap: 6px; min-height: 18px; font-size: 12px; color: var(--text-2); }
+#autocont { display: flex; align-items: flex-start; gap: 6px; margin-bottom: 6px; font-size: 12px; color: var(--text-2); cursor: pointer; }
+#autocont[hidden] { display: none; }
+#autocont input { flex: none; margin: 1px 0 0; }
 .side-foot .line b { color: var(--text); font-weight: 500; }
 
 /* ---------- center ---------- */
@@ -459,6 +469,48 @@ main {
 .btn.go:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
 .btn:disabled { opacity: .45; cursor: default; }
 /* minmax(0, 1fr) rows: each column scrolls by itself instead of growing past the window. */
+/* ---------- reports: how each build session ended, the sessions on the left, its words on the right ---------- */
+#reports { position: absolute; inset: 0; display: none; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); background: var(--bg-canvas); }
+#reports.on { display: grid; }
+#rplist { overflow: auto; padding: 8px 10px 14px; border-right: .5px solid var(--sep); background: var(--bg); }
+#rplist .sec-h { margin-top: 10px; }
+.rprow { display: block; width: 100%; padding: 7px 10px; border: 0; border-radius: var(--r-control); background: none; color: var(--text); font: 13px/1.35 var(--sans); text-align: left; cursor: pointer; }
+.rprow:hover { background: var(--hover); }
+.rprow[aria-pressed="true"] { background: var(--sel); }
+.rprow .a { display: flex; align-items: baseline; gap: 8px; }
+.rprow .a b { flex: none; font-weight: 600; }
+.rprow .a .s { overflow: hidden; color: var(--c, var(--text-2)); font-size: 11.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.rprow .a .w { flex: none; margin-left: auto; color: var(--text-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.rprow .g { overflow: hidden; color: var(--text-2); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+#rpbody { overflow: auto; padding: 20px 28px 32px; -webkit-user-select: text; user-select: text; }
+#rpbody > * { max-width: 760px; }
+#rpbody .empty { margin: 40px auto 0; line-height: 1.5; }
+#rpbody .rph { font-size: 20px; font-weight: 600; line-height: 1.25; }
+#rpbody .rpm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; color: var(--text-2); font-size: 12px; }
+#rpbody .rpm a { color: var(--accent); }
+#rpbody .rpgo { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; text-align: left; cursor: pointer; }
+#rpbody .rpt.from { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+#rpbody .rpt.from span { flex: none; font-weight: 400; font-variant-numeric: tabular-nums; }
+#rpbody .rpgo:hover { text-decoration: underline; }
+#rpbody .rpt { margin: 26px 0 0; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.rptx { margin-top: 12px; padding: 4px 18px 6px; border: .5px solid var(--sep); border-radius: var(--r-card); background: var(--bg-raised); font: 14px/1.55 var(--sans); overflow-wrap: anywhere; }
+.rptx.more { font-size: 13px; }
+.rptx h1, .rptx h2, .rptx h3, .rptx h4 { margin: 1.1em 0 .3em; font-size: 14px; line-height: 1.3; }
+.rptx p, .rptx ul, .rptx ol { margin: .6em 0; }
+.rptx ul, .rptx ol { padding-left: 20px; }
+.rptx li { margin: .25em 0; }
+.rptx a { color: var(--accent); }
+.rptx code { padding: 1px 5px; border-radius: 4px; background: var(--fill); font-size: .92em; }
+.rptx pre { overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--fill); }
+.rptx pre code { padding: 0; background: none; }
+.rptx blockquote { margin: .6em 0; padding: 2px 12px; border-left: 3px solid var(--sep-2); color: var(--text-2); }
+.rptx table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.rptx th, .rptx td { padding: 5px 8px; border: .5px solid var(--sep-2); text-align: left; vertical-align: top; }
+@media (max-width: 760px) {
+  #reports.on { display: flex; flex-direction: column; }
+  #rplist { flex: none; max-height: 40%; border-right: 0; border-bottom: .5px solid var(--sep); }
+  #rpbody { flex: 1 1 auto; min-height: 0; padding: 14px 16px 24px; }
+}
 #pipe { position: absolute; inset: 0; display: none; grid-template-columns: minmax(300px, 1fr) minmax(0, 1.4fr); grid-template-rows: minmax(0, 1fr); background: var(--bg); }
 #pipe.on { display: grid; }
 #plist { overflow: auto; padding: 14px; border-right: .5px solid var(--sep); background: var(--bg-canvas); }
@@ -604,7 +656,35 @@ main {
 #hiddenrow .hl { white-space: nowrap; }
 .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
+/* ---------- messages to send (v4.3): the people on the left, what to send them on the right ---------- */
+#views .n { color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; }
+#send { position: absolute; inset: 0; display: none; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); background: var(--bg-canvas); }
+#send.on { display: grid; }
+#speople { overflow: auto; padding: 8px 10px 14px; border-right: .5px solid var(--sep); background: var(--bg); }
+#speople .frow { grid-template-columns: minmax(0, 1fr) auto; }
+#slist { overflow: auto; padding: 4px 20px 24px; }
+#slist .empty { max-width: 520px; margin: 40px auto 0; line-height: 1.5; }
+#slist .empty .link { font-size: inherit; }
+#slist .who { display: flex; align-items: baseline; gap: 8px; max-width: 760px; margin: 16px 0 8px; font-size: 15px; font-weight: 600; }
+#slist .who > :first-child { min-width: 0; overflow-wrap: anywhere; }
+#slist .who .c { flex: none; color: var(--text-2); font-size: 12px; font-weight: 400; }
+.scard { max-width: 760px; margin-bottom: 8px; padding: 12px 14px; border: .5px solid var(--sep); border-radius: var(--r-card); background: var(--bg-raised); }
+.scard.sent { opacity: .62; }
+.scard.sent:hover, .scard.sent:focus-within { opacity: 1; }
+.scard .hd { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.scard .to { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.scard .st { margin-left: auto; color: var(--text-2); font-size: 11.5px; white-space: nowrap; }
+/* The message as Claude wrote it: its line breaks kept, long words and links wrapped. */
+.scard .tx { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: var(--fill); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.scard .meta { color: var(--text-2); font-size: 11.5px; overflow-wrap: anywhere; }
+.scard .acts { margin: 10px 0 0; }
+.scard .acts .rm { margin-left: auto; color: var(--waiting); }
+
 /* ---------- narrow windows ---------- */
+/* Four views: tighter tabs, so the computer's name keeps its room down to the Mac window's least width. */
+@media (max-width: 1239px) {
+  #views button { padding: 5px 10px; }
+}
 @media (max-width: 1099px) {
   main { grid-template-columns: var(--side-w) minmax(0, 1fr); }
   #inspector {
@@ -616,6 +696,9 @@ main {
   .tbtn.primary { padding: 0 8px; }
   .search { width: 150px; }
 }
+@media (max-width: 959px) {
+  .search { width: 120px; }
+}
 @media (max-width: 799px) {
   main { grid-template-columns: minmax(0, 1fr); }
   #side {
@@ -626,9 +709,17 @@ main {
   .tb-title .app, .tb-title .sl { display: none; }
   .search { width: 120px; }
   .seg button { padding: 5px 10px; }
+  #views button { padding: 5px 8px; }
   #pipe { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 40%) minmax(0, 1fr); }
   #plist { border-right: 0; border-bottom: .5px solid var(--sep); }
+  /* To send: one column, the people on top in at most 40% of the height. */
+  #send.on { display: flex; flex-direction: column; }
+  #speople { flex: none; max-height: 40%; border-right: 0; border-bottom: .5px solid var(--sep); }
+  #slist { flex: 1 1 auto; min-height: 0; padding: 4px 14px 20px; }
   #sdetail .grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 719px) {
+  .search { width: 96px; }
 }
 /* ---------- collapsed: the sidebar and the inspector give their room to the center ----------
    Only where they sit in the grid; in a narrow window they slide over the content instead (above).
@@ -659,6 +750,36 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
 .arts .act .k { flex: none; font: 600 11px var(--sans); }
 .arts .act .n { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chart .l.ax { margin: 4px 0 0; font-weight: 500; }
+/* ---------- needs-you cards: a prompt is answered in the card (v4.2) ---------- */
+.act:disabled { opacity: .45; cursor: default; pointer-events: none; }
+.req .hd > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.req .hd .r { display: flex; flex: none; align-items: baseline; gap: 8px; white-space: nowrap; }
+.req .hd .link { font: 600 11px/1.3 var(--sans); }
+.req .t { overflow-wrap: anywhere; }
+.ins-pad > .req { margin: 0 -4px 10px; }
+.rq-tool { margin-top: 8px; color: var(--text-2); font: 600 11px/1.3 var(--mono); overflow-wrap: anywhere; }
+.rq-q .pillx { max-width: 100%; overflow: hidden; }
+.rq-detail { margin-top: 8px; padding: 8px 10px; max-height: 220px; overflow: auto; border: .5px solid var(--sep); border-radius: var(--r-control); background: var(--bg-raised); font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rq-detail.mono { font-family: var(--mono); font-size: 11.5px; }
+.rq-detail.plan { max-height: 320px; }
+.rq-tool + .rq-detail { margin-top: 6px; }
+.req input[data-rf] { display: block; width: 100%; margin-top: 8px; }
+.req input[data-rf]:disabled { opacity: .45; }
+.req .acts { margin: 10px 0 0; }
+.rq-q { margin-top: 10px; }
+.rq-q + .rq-q { padding-top: 10px; border-top: .5px solid var(--sep); }
+.rq-qt { margin-top: 4px; font-weight: 500; overflow-wrap: anywhere; }
+.rq-q .note-s, .rq-hint, .rq-none { margin-top: 2px; color: var(--text-2); }
+.rq-opts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.act.rq-opt { display: block; width: 100%; padding: 6px 10px; overflow-wrap: anywhere; }
+.rq-opt .l, .rq-opt .d { display: block; text-align: start; }
+.rq-opt .d { margin-top: 1px; color: var(--text-2); font-size: 11.5px; font-weight: 400; }
+/* Pressed: the tint sits on the button's own colour, not on the card's; the thicker edge marks it without colour. */
+.act.rq-opt[aria-pressed="true"], .act.rq-opt[aria-pressed="true"]:hover { border-color: var(--accent); background: linear-gradient(var(--sel), var(--sel)), var(--bg-raised); box-shadow: inset 0 0 0 1px var(--accent); }
+.rq-hint, .rq-none { margin-top: 8px; }
+.rq-hint:empty { display: none; }
+.rq-err { margin-top: 8px; color: var(--waiting); font: 600 12px/1.35 var(--sans); overflow-wrap: anywhere; }
+.rq-cut { margin-top: 4px; color: var(--text-2); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
@@ -674,9 +795,10 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
     </div>
   </div>
   <div class="seg" id="views" role="tablist" aria-label="View">
-    <button id="v-net" class="on" type="button" role="tab" aria-selected="true">Graph</button><button id="v-feat" type="button" role="tab" aria-selected="false">Features</button><button id="v-pipe" type="button" role="tab" aria-selected="false">Pipeline</button>
+    <button id="v-net" class="on" type="button" role="tab" aria-selected="true">Graph</button><button id="v-feat" type="button" role="tab" aria-selected="false">Features</button><button id="v-pipe" type="button" role="tab" aria-selected="false">Pipeline</button><button id="v-reports" type="button" role="tab" aria-selected="false">Reports</button><button id="v-send" type="button" role="tab" aria-selected="false">To send</button>
   </div>
   <div class="tb-right">
+    <button id="needbtn" class="tbtn" type="button" hidden></button>
     <label class="search"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></svg><input id="q" type="search" placeholder="Search" aria-label="Search sessions and activity" autocomplete="off" spellcheck="false"></label>
     <div class="menu-wrap">
       <button id="cleanbtn" class="tbtn" type="button" title="Clean up" aria-haspopup="menu" aria-expanded="false"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 8S4 3.75 8 3.75 14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z"/><circle cx="8" cy="8" r="1.75"/><path d="m2.75 13.25 10.5-10.5"/></svg><span class="lbl">Clean up</span><svg class="ic chev" viewBox="0 0 10 10" aria-hidden="true"><path d="m2.5 4 2.5 2.5L7.5 4"/></svg></button>
@@ -695,7 +817,7 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
     <div id="f-projects"></div>
     <div class="sec-h"><span>Computers</span><button class="link" id="fl-add" type="button">Add a PC</button></div>
     <div id="f-pcs"></div>
-    <div class="side-foot"><div id="this-pc"></div><div id="hiddenrow"></div></div>
+    <div class="side-foot"><label id="autocont" hidden title="When the internet drops and stops a session, Mewo waits until it is back and tells the session to carry on. After 3 tries that fail it asks you. Sessions you stopped yourself are left alone."><input type="checkbox" id="autocont-on"> <span>Carry on after internet drops</span></label><div id="this-pc"></div><div id="hiddenrow"></div></div>
   </aside>
 
   <section id="center" data-view="net">
@@ -711,6 +833,8 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
     <canvas id="fnet"></canvas>
     <div id="fdetail"></div>
     <div id="pipe"><div id="plist"></div><div id="pdetail"><div class="empty">Pick a feature</div></div></div>
+    <div id="send"><div id="speople" role="group" aria-label="People"></div><div id="slist"></div></div>
+    <div id="reports"><div id="rplist" role="group" aria-label="Sessions"></div><div id="rpbody"></div></div>
     <div id="tip"></div>
     <div id="legacy">An older daemon is running: the activity feed is off until <code>mewo install</code>.</div>
     <div id="offline"><div class="big">The daemon is offline</div><div class="why" id="why"></div></div>
@@ -777,7 +901,30 @@ body.panels-moving #side, body.panels-moving #inspector { overflow: hidden; }
 // core.test.mjs runs this block under node (node --test pc/dashboard/core.test.mjs).
 (function (root) {
 'use strict';
-const STATES = ['working', 'waiting', 'idle', 'ended'];
+const STATES = ['working', 'waiting', 'failed', 'stopped', 'idle', 'ended'];
+// What a session shows as (v4.4): its state, or how it came to rest when that was an error or you.
+const statusOf = (s) => (s.state === 'idle' || s.state === 'ended') && (s.outcome === 'failed' || s.outcome === 'stopped') ? s.outcome : s.state;
+// v4.8: Try again: it stopped on an error, Mewo does not see to it by itself, and it can be woken. Not one on a paired PC.
+const canRetry = (s) => s.state === 'idle' && s.outcome === 'failed' && !s.retrying && !!s.listening && !s.peer;
+// The same in a sentence, where there is room for one; '' when it ended in order.
+function outcomeNote(s) {
+  const ended = s.state === 'ended';
+  if (!ended && s.state !== 'idle') return '';
+  if (s.outcome === 'failed' && s.retrying) return 'The internet dropped. Mewo tells it to carry on when the internet is back: nothing to do.';
+  if (canRetry(s)) return 'It stopped on an error. The session is still open: Try again tells it to go on.';
+  if (s.outcome === 'failed') return ended ? 'It stopped on an error, and the session has ended.' : 'It stopped on an error. The session is still open: write "continue" in it to go on.';
+  if (s.outcome === 'stopped') return ended ? 'You stopped it, and the session has ended.' : 'You stopped it while Claude was working. The session is still open.';
+  if (s.outcome === 'gone') return 'It ended unexpectedly while it was at work: a crash or a forced close.';
+  if (s.outcome === 'restart') return 'The computer restarted while it was at work.';
+  return '';
+}
+// A plan session whose pull request can be merged from here: Merge asks first, and says what speaks against it.
+const canMerge = (s) => s.pr_state === 'open' && !!s.pr_url;
+function mergeQuestion(s, r) {
+  const what = `Merge pull request #${r.number || s.pr_number} of session ${s.n} (${s.goal}) into ${r.base}?`;
+  const doubts = r.doubts || [];
+  return doubts.length ? `${what}\n\nBefore you do:\n${doubts.map((d) => '• ' + d).join('\n')}\n\nOK merges it anyway.` : `${what}\n\nIts review passed and nothing blocks it.`;
+}
 const RANGES = ['1h', 'today', '7d', 'all'];
 const H = 3600e3, DAY = 24 * H;
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -822,7 +969,7 @@ function matchesQuery(s, q) {
 // ignoreFacets: sidebar counts skip status/project/computer so a row never counts itself out.
 function sessionPasses(s, f, now, ignoreFacets = false) {
   if ((s.last_ts || 0) < rangeStart(f.range, now) || !matchesQuery(s, f.q)) return false;
-  return ignoreFacets || (within(f.status, s.state) && within(f.projects, projectOf(s)) && within(f.pcs, s.pc_id));
+  return ignoreFacets || (within(f.status, statusOf(s)) && within(f.projects, projectOf(s)) && within(f.pcs, s.pc_id));
 }
 
 // ---------- hiding ----------
@@ -860,13 +1007,14 @@ function facetCounts(sessions, f, now, hidden) {
   const bump = (m, k) => { if (k) m[k] = (m[k] || 0) + 1; };
   for (const s of sessions || []) {
     if (isHidden(s, hidden) || !sessionPasses(s, f, now, true)) continue;
-    bump(c.status, s.state); bump(c.projects, projectOf(s)); bump(c.pcs, s.pc_id);
+    bump(c.status, statusOf(s)); bump(c.projects, projectOf(s)); bump(c.pcs, s.pc_id);
   }
   return c;
 }
 function cleanupTargets(kind, sessions, now) {
   const done = (s) => s.state === 'idle' || s.state === 'ended';
-  const test = kind === 'finished' ? (s) => s.state === 'idle'
+  // A failed one still open is not finished: it waits for you.
+  const test = kind === 'finished' ? (s) => s.state === 'idle' && statusOf(s) !== 'failed'
     : kind === 'closed' ? (s) => s.state === 'ended'
     : kind === 'stale' ? (s) => done(s) && (s.last_ts || 0) < now - DAY
     : () => false;
@@ -1032,9 +1180,111 @@ function createSim() {
   };
 }
 
+// ---------- answering a request (v4.2) ----------
+// A pending prompt (permission, plan, question) is answered in the console with the Answer a phone
+// sends (PROTOCOL.md v1.1). The same id can wait on two computers, so a request is keyed with its PC.
+const str = (v) => typeof v === 'string' ? v : '';
+const reqKey = (r) => str(r && r.pc_id) + ':' + str(r && r.id);
+// The questions that can be answered: no empty question text, no option with a blank label (as the phone).
+function questionsOf(r) {
+  const out = [];
+  for (const q of r && Array.isArray(r.questions) ? r.questions : []) {
+    if (!isObj(q) || !str(q.question)) continue;
+    const options = [];
+    for (const o of Array.isArray(q.options) ? q.options : []) {
+      const label = isObj(o) ? str(o.label) : str(o);
+      if (label.trim()) options.push({ label, description: isObj(o) ? str(o.description) : '' });
+    }
+    out.push({ question: q.question, header: str(q.header), options, multiSelect: q.multiSelect === true });
+  }
+  return out;
+}
+// A question with nothing to answer stays in its session; a kind this page does not know too.
+const canAnswer = (r) => !!r && (r.kind === 'permission' || r.kind === 'plan' || (r.kind === 'question' && questionsOf(r).length > 0));
+// The daemon cuts a detail at 4000 characters and ends it with "…" then: a plan that long is not all there.
+const planCut = (r) => { const t = str(r && r.detail); return !!r && r.kind === 'plan' && t.endsWith('…') && [...t].length >= 3999; };
+// The toolbar's count of the prompts that wait.
+const needsLabel = (n) => n === 1 ? '1 needs you' : `${n} need you`;
+// One question's value, '' while it has none. Single-select: the typed text wins over the pick.
+// Multi-select: the picked labels in option order, then the typed text, joined with ", ".
+function questionValue(q, picks, other) {
+  const set = Array.isArray(picks) ? picks : [], typed = str(other).trim();
+  const labels = ((q && q.options) || []).map((o) => o.label).filter((l) => set.includes(l));
+  if (q && q.multiSelect) return [...labels, ...(typed ? [typed] : [])].join(', ');
+  return typed || labels[0] || '';
+}
+// A draft is { picks: { <question index>: [labels] }, other: { <question index>: text }, msg }.
+const draftValue = (q, i, draft) => { const d = isObj(draft) ? draft : {}; return questionValue(q, (d.picks || {})[i], (d.other || {})[i]); };
+const answeredCount = (r, draft) => questionsOf(r).filter((q, i) => draftValue(q, i, draft)).length;
+// The Answer to send, or null while there is none to send. `action` is the button pressed on a
+// permission (allow, allow_always, deny) or a plan (approve, reject); a question has none.
+function answerFor(r, draft, action) {
+  if (!canAnswer(r)) return null;
+  const msg = str(isObj(draft) ? draft.msg : '').trim(), withMsg = (a) => msg ? { action: a, message: msg } : { action: a };
+  if (r.kind === 'permission') {
+    if (action === 'allow') return { action };
+    if (action === 'allow_always') return r.can_allow_always === true ? { action } : null;
+    return action === 'deny' ? withMsg(action) : null;
+  }
+  if (r.kind === 'plan') return action === 'approve' ? { action } : action === 'reject' ? withMsg(action) : null;
+  const pairs = [], qs = questionsOf(r);
+  for (let i = 0; i < qs.length; i++) {
+    const v = draftValue(qs[i], i, draft);
+    if (!v) return null;
+    pairs.push([qs[i].question, v]);
+  }
+  // fromEntries: a question text is a plain key whatever it says.
+  return { answers: Object.fromEntries(pairs) };
+}
+
+// ---------- messages to send (v4.3) ----------
+// The outbox: what sessions asked the user to send to other people (PROTOCOL.md v4.3 "OutboxItem").
+// A person is their name whatever its case and spacing: "Ahmed  Ali" and "ahmed ali" are one. An item
+// with no recipient goes under "Unknown". Optional keys may be absent: no `sent_at` is "not sent yet".
+const personName = (name) => String(name == null ? '' : name).trim().replace(/\s+/g, ' ') || 'Unknown';
+const personKey = (name) => personName(name).toLowerCase();
+const outboxSent = (it) => (it.sent_at || 0) > 0;
+const cmpText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+// Every person of the list, A to Z whatever the case and the accents; the key settles what is left.
+// The name shown is the spelling of the person's newest item.
+function outboxGroups(items) {
+  const by = new Map();
+  for (const it of items || []) {
+    const key = personKey(it.to), ts = it.ts || 0;
+    let p = by.get(key);
+    if (!p) { p = { key, name: personName(it.to), unsent: 0, total: 0, ts }; by.set(key, p); }
+    else if (ts > p.ts) { p.name = personName(it.to); p.ts = ts; }
+    p.total++;
+    if (!outboxSent(it)) p.unsent++;
+  }
+  return [...by.values()].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || cmpText(a.key, b.key));
+}
+// The people column: [{ key, name, unsent, total }]. Without showSent, only who still has something unsent.
+function outboxPeople(items, opts) {
+  const showSent = !!(opts && opts.showSent);
+  return outboxGroups(items).filter((p) => showSent || p.unsent > 0).map((p) => ({ key: p.key, name: p.name, unsent: p.unsent, total: p.total }));
+}
+// The list: `person` is a personKey, or empty for everyone; sent items only with showSent.
+function outboxPasses(item, opts) {
+  const o = opts || {};
+  return (!!o.showSent || !outboxSent(item)) && (!o.person || personKey(item.to) === o.person);
+}
+// A new array: the people in outboxPeople's order, each person's items together, the newest first.
+function sortOutbox(items) {
+  const rank = new Map(outboxGroups(items).map((p, i) => [p.key, i]));
+  return [...(items || [])].sort((a, b) => rank.get(personKey(a.to)) - rank.get(personKey(b.to)) || (b.ts || 0) - (a.ts || 0) || cmpText(String(a.id), String(b.id)));
+}
+function outboxCounts(items) {
+  let unsent = 0, total = 0;
+  for (const it of items || []) { total++; if (!outboxSent(it)) unsent++; }
+  return { unsent, total };
+}
+
 root.MewoCore = {
-  STATES, ALPHA_MIN, defaultFilters, defaultPrefs, normPrefs, rangeStart, projectOf, matchesQuery, sessionPasses,
+  STATES, statusOf, canRetry, outcomeNote, canMerge, mergeQuestion, ALPHA_MIN, defaultFilters, defaultPrefs, normPrefs, rangeStart, projectOf, matchesQuery, sessionPasses,
   isHidden, hideIds, unhideIds, pruneHidden, eventPasses, facetCounts, cleanupTargets, buildGraph, createSim,
+  personName, personKey, outboxPeople, outboxPasses, sortOutbox, outboxCounts,
+  reqKey, questionsOf, canAnswer, planCut, needsLabel, questionValue, answeredCount, answerFor,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
 </script>
@@ -1055,7 +1305,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 // The colours live in the stylesheet (light, and dark under prefers-color-scheme); canvas code reads
 // them here. C keeps the old names the Features and Pipeline code use, T the tokens in camelCase.
 const C = {}, T = {};
-const TOKENS = ['bg', 'bg-canvas', 'bg-raised', 'text', 'text-2', 'text-3', 'sep', 'sep-2', 'accent', 'working', 'waiting', 'done', 'closed', 'phone', 'ready'];
+const TOKENS = ['bg', 'bg-canvas', 'bg-raised', 'text', 'text-2', 'text-3', 'sep', 'sep-2', 'accent', 'working', 'waiting', 'done', 'closed', 'failed', 'phone', 'ready'];
 const OLD = { cyan: 'accent', fire: 'working', heat: 'waiting', amber: 'ready', ok: 'done', ash: 'closed', mewo: 'phone', text: 'text', dim: 'text-2' };
 function readTokens() {
   const cs = getComputedStyle(document.documentElement), get = (k) => cs.getPropertyValue('--' + k).trim();
@@ -1068,11 +1318,11 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (view === 'pipe') { $('pdetail').dataset.sig = ''; renderPipeline(); }
   graph.wake();
 });
-const stateLabel = (s) => s === 'working' ? 'Working' : s === 'waiting' ? 'Needs you' : s === 'ended' ? 'Closed' : 'Finished';
+const stateLabel = (s) => s === 'working' ? 'Working' : s === 'waiting' ? 'Needs you' : s === 'failed' ? 'Failed' : s === 'stopped' ? 'Stopped' : s === 'ended' ? 'Closed' : 'Finished';
 
 // ---------- model and rendering ----------
 // apply() rebuilds the model from the daemon's state; each part of the page registers a renderer.
-let model = { sessions: [], all: [], daemon: null, legacy: false, peers: [], events: [], requests: [], ownEvents: [], now: Date.now() };
+let model = { sessions: [], all: [], daemon: null, legacy: false, peers: [], events: [], requests: [], ownEvents: [], outbox: [], now: Date.now() };
 let version = '';
 const renderers = [];
 function render() { for (const f of renderers) f(); }
@@ -1233,7 +1483,14 @@ const graph = (() => {
       const p = reduced ? 0.3 : (now % 1600) / 1600;
       ctx.globalAlpha = a * 0.7 * (1 - p); ring(x, y, r + (2 + 9 * p) * g, T.waiting, 1.5); ctx.globalAlpha = a;
       disc(x, y, r, T.waiting);
-    } else if (s.state === 'ended') ring(x, y, r - 0.75, T.closed, 1.5);
+    } else if (MewoCore.statusOf(s) === 'failed') {
+      // Crossed out: it is not told from "Needs you" by its red alone.
+      const c = r * 0.42;
+      disc(x, y, r, T.failed);
+      ctx.beginPath(); ctx.moveTo(x - c, y - c); ctx.lineTo(x + c, y + c); ctx.moveTo(x + c, y - c); ctx.lineTo(x - c, y + c);
+      ctx.strokeStyle = T.bgCanvas; ctx.lineWidth = Math.max(1, r * 0.24); ctx.stroke();
+    } else if (MewoCore.statusOf(s) === 'stopped') disc(x, y, r, T.closed);
+    else if (s.state === 'ended') ring(x, y, r - 0.75, T.closed, 1.5);
     else disc(x, y, r, T.done);
     const m = Math.max(1.2, r * 0.42), o = r * 0.8;
     if ((s.queued || 0) > 0) badge(x + o, y - o, m, T.phone, false);
@@ -1299,7 +1556,7 @@ const graph = (() => {
     const c = counts.get(n.id) || 0;
     if (n.kind === 'session') {
       const s = n.ref;
-      return `<div class="t">${esc(trunc(s.title || s.id, 90))}</div><div class="m">${esc(MewoCore.projectOf(s))} · ${stateLabel(s.state)}${s.last_ts ? ' · ' + when(s.last_ts) : ''}${s.peer && s.pc_name ? ' · on ' + esc(s.pc_name) : ''}</div>${s.last_text ? `<div class="tx">${esc(trunc(s.last_text, 400))}</div>` : ''}`;
+      return `<div class="t">${esc(trunc(s.title || s.id, 90))}</div><div class="m">${esc(MewoCore.projectOf(s))} · ${stateLabel(MewoCore.statusOf(s))}${s.last_ts ? ' · ' + when(s.last_ts) : ''}${s.peer && s.pc_name ? ' · on ' + esc(s.pc_name) : ''}</div>${s.last_text ? `<div class="tx">${esc(trunc(s.last_text, 400))}</div>` : ''}`;
     }
     if (n.kind === 'pc') return `<div class="t">${esc(n.label)}</div><div class="m">${n.ref && n.ref.connected === false ? 'Offline' : 'Online'} · ${plural(c, 'session')}</div>`;
     if (n.kind === 'project') return `<div class="t">${esc(n.label)}</div><div class="m">${plural(c, 'session')}</div>`;
@@ -1478,19 +1735,233 @@ try { const v = localStorage.getItem('mewo.pipeFilter'); if (PIPE_FILTERS.some((
 // and what the Graph had selected.
 const remember = (k, v) => { try { localStorage.setItem('mewo.' + k, v || ''); } catch (e) {} };
 const recall = (k) => { try { return localStorage.getItem('mewo.' + k) || ''; } catch (e) { return ''; } };
+// ---------- reports: how each build session ended ----------
+// The daemon's list (src/reports.rs): one item per run of a plan session, and one per review of its pull
+// request. Shown as one row per session of a feature; asked for only while the view is open.
+let reports = null, rpError = '', rpPicked = recall('rppicked'), rpShown = '', rpTimer = null, rpList = '', rpBody = '', rpBusy = false;
+function showReports(on) {
+  $('reports').classList.toggle('on', on);
+  clearInterval(rpTimer); rpTimer = null;
+  if (!on) return;
+  rpShown = ''; // opened again: the newest report, unless one was picked
+  renderReports(); loadReports(); rpTimer = setInterval(loadReports, 15000);
+}
+async function loadReports() {
+  if (rpBusy) return; rpBusy = true;
+  let r; try { r = await daemon({ cmd: 'reports' }); } catch (e) { r = null; } finally { rpBusy = false; }
+  if (r && r.ok) { reports = r.reports || []; rpError = ''; } else rpError = r && r.error === 'unknown_cmd' ? 'The running Mewo is older than this page and has no reports yet.' : (r && r.error) || 'Mewo did not answer.';
+  if (view === 'reports') renderReports();
+}
+// One group per feature and plan session, its newest run first.
+function reportGroups() {
+  const by = new Map();
+  for (const r of reports || []) {
+    const k = `${r.workspace}|${r.feature}|${r.n}`;
+    if (!by.has(k)) {
+      const f = features.find((x) => x.key === r.feature && x.workspace === r.workspace);
+      by.set(k, { k, feature: r.feature, n: r.n, plan: ((f && f.plan && f.plan.sessions) || []).find((s) => s.n === r.n) || null, runs: [], reviews: [] });
+    }
+    by.get(k)[r.kind === 'review' ? 'reviews' : 'runs'].push(r);
+  }
+  const out = [...by.values()];
+  for (const g of out) {
+    g.runs.sort((a, b) => b.started - a.started); g.reviews.sort((a, b) => b.started - a.started);
+    const run = g.runs[0], said = run && run.report;
+    // A session that is not on the list with a run of its own still has its review to read.
+    g.ts = said ? said.ts : !run && g.reviews[0] ? g.reviews[0].report.ts : 0;
+    g.state = reportState(g, run);
+  }
+  return out.sort((a, b) => b.ts - a.ts || a.n - b.n);
+}
+function reportState(g, run) {
+  const said = !!(run && run.report), merged = !!g.plan && g.plan.pr_state === 'merged', first = (r) => r && r.report ? r.report.text.trim().split('\n', 1)[0] : '';
+  if (run && run.status === 'waiting') return { t: 'Needs your answer', c: 'var(--waiting)', need: true, why: (said ? 'After its report it asked you something' : 'It asked you something') + ' and waits. Answer in its Terminal window.' };
+  if (run && run.error && run.status !== 'busy' && !(said && run.status === 'ended')) return { t: 'Stopped', c: 'var(--waiting)', need: true, why: (said ? 'After its report it broke off: ' : 'It broke off: ') + run.error + (run.status === 'ended' ? ' Its window is closed.' : ' Click into its Terminal window, type continue and press Enter.') };
+  if (run && run.status === 'busy') return { t: 'Working', c: 'var(--working)', why: said ? 'It is working again. Its last report is below.' : 'It is at work. The report appears here when it finishes.' };
+  if (merged) return { t: 'Merged', c: 'var(--ok)', why: run && !said ? 'Its pull request is merged, but Mewo found no report of it.' : '' };
+  if (run && !said) return run.status === 'ended' ? { t: 'Ended', c: '', why: 'It ended, and Mewo found no report of it.' } : { t: 'No report yet', c: '', why: 'It is idle and has not written its report. Look in its Terminal window.' };
+  if (/^\W*session \d+ BLOCKED\b/i.test(first(run))) return { t: 'Blocked', c: 'var(--waiting)' };
+  const rv = g.reviews[0];
+  if (rv && (!said || rv.report.ts > run.report.ts) && /^\W*session \d+ review BLOCKED\b/i.test(first(rv))) return { t: 'Review: blocked', c: 'var(--waiting)' };
+  return { t: 'Reported', c: '' };
+}
+// A reply as Claude wrote it, as HTML. Its text can quote anything, so every piece is escaped here and the
+// tags are only ever these: no image is loaded, and only web addresses become links.
+function reportInline(src) {
+  const held = [], hold = (h) => `\u0000${held.push(h) - 1}\u0000`;
+  const link = (u, label) => hold(`<a href="${esc(u)}" target="_blank" rel="noopener">${label}</a>`);
+  const style = (s) => esc(s).replace(/\*\*(?=\S)(.+?)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*\w])\*(?=[^\s*])([^*]+)\*(?![*\w])/g, '$1<em>$2</em>');
+  const addr = '((?:[^()\\s\\u0000]|\\([^()\\s\\u0000]*\\))*)(?:\\s+"[^"]*")?';
+  let s = String(src).replace(/\u0000/g, '')
+    .replace(/(`+)(.+?)\1(?!`)/g, (m, a, c) => hold(`<code>${esc(c)}</code>`))
+    .replace(/\\([\\`*_{}[\]()#+.!|-])/g, (m, c) => hold(esc(c)))
+    .replace(new RegExp(`!\\[([^\\]]*)\\]\\(${addr}\\)`, 'g'), (m, a) => a)
+    .replace(new RegExp(`\\[((?:[^[\\]]|\\[[^[\\]]*\\])+)\\]\\(${addr}\\)`, 'g'), (m, a, u) => /^https?:\/\//i.test(u) ? link(u, style(a)) : a)
+    .replace(/https?:\/\/[^\s<>"'`\u0000]+/gi, (m) => {
+      let u = m, tail = '';
+      while (/[.,;:!?*\]]$/.test(u) || (u.endsWith(')') && u.split(')').length > u.split('(').length)) { tail = u.slice(-1) + tail; u = u.slice(0, -1); }
+      return link(u, esc(u)) + tail;
+    });
+  s = style(s);
+  for (let k = 0; k < 4 && s.includes('\u0000'); k++) s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => held[+i]);
+  return s;
+}
+function reportHtml(text, deep) {
+  const L = String(text || '').replace(/\r/g, '').replace(/\t/g, '    ').split('\n'), out = [], item = /^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/, fence = /^\s*(```|~~~)/;
+  const rule = (l) => /^\s*([-*_])(\s*\1){2,}\s*$/.test(l), p = (l) => `<p dir="auto">${reportInline(l.trim())}</p>`;
+  let i = 0, m;
+  const code = () => { const end = fence.exec(L[i++])[1], b = []; while (i < L.length && !L[i].trim().startsWith(end)) b.push(L[i++]); i++; return `<pre><code>${esc(b.join('\n'))}</code></pre>`; };
+  const cells = (l) => { const c = ['']; let tick = false; const s = l.trim().replace(/^\|/, '').replace(/([^\\]|^)\|$/, '$1'); for (let k = 0; k < s.length; k++) { if (s[k] === '\\' && s[k + 1] === '|') { c[c.length - 1] += '|'; k++; } else if (s[k] === '|' && !tick) c.push(''); else { if (s[k] === '`') tick = !tick; c[c.length - 1] += s[k]; } } return c.map((x) => reportInline(x.trim())); };
+  // The points of one list, with the lines that belong to each, then nested by how far they are set in.
+  const list = () => {
+    const it = [];
+    while (i < L.length) {
+      const l = L[i];
+      if (!l.trim()) { let k = i; while (k < L.length && !L[k].trim()) k++; if (k < L.length && !rule(L[k]) && (item.test(L[k]) || /^\s{2,}\S/.test(L[k]))) { i = k; continue; } break; }
+      if (!rule(l) && (m = item.exec(l))) { it.push({ d: m[1].length, n: parseInt(m[2], 10), h: reportInline(m[3]) }); i++; }
+      else if (fence.test(l) && /^\s/.test(l)) it[it.length - 1].h += code();
+      else if (/^\s{2,}\S/.test(l)) { it[it.length - 1].h += '<br>' + reportInline(l.trim()); i++; }
+      else break;
+    }
+    let k = 0;
+    const level = (d) => {
+      let h = '';
+      while (k < it.length && it[k].d >= d) {
+        const ol = !isNaN(it[k].n), at = it[k].d; h += ol ? '<ol>' : '<ul>';
+        while (k < it.length && it[k].d >= d && it[k].d <= at + 1 && !isNaN(it[k].n) === ol) { const x = it[k++]; h += `<li dir="auto"${ol ? ` value="${x.n}"` : ''}>${x.h}${k < it.length && it[k].d > x.d + 1 ? level(x.d + 2) : ''}</li>`; }
+        h += ol ? '</ol>' : '</ul>';
+      }
+      return h;
+    };
+    return level(0);
+  };
+  while (i < L.length) {
+    const l = L[i];
+    if (!l.trim()) i++;
+    else if (fence.test(l)) out.push(code());
+    else if ((m = /^\s*#{1,6}\s+(.*)$/.exec(l)) || (m = /^\s*\*\*([^*]+)\*\*:?\s*$/.exec(l))) { out.push(`<h3 dir="auto">${reportInline(m[1].trim().replace(/:$/, ''))}</h3>`); i++; }
+    else if (rule(l)) { out.push('<hr>'); i++; }
+    else if (/^\s*>/.test(l)) { const q = []; while (i < L.length && /^\s*>/.test(L[i])) q.push(L[i++].replace(/^\s*> ?/, '')); out.push(`<blockquote>${(deep || 0) < 5 ? reportHtml(q.join('\n'), (deep || 0) + 1) : q.map(p).join('')}</blockquote>`); }
+    else if (/^\s*\|/.test(l) && i + 1 < L.length && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(L[i + 1])) { const row = (x, c) => `<tr>${cells(x).map((h) => `<${c} dir="auto">${h}</${c}>`).join('')}</tr>`; const h = [row(l, 'th')]; i += 2; while (i < L.length && /^\s*\|/.test(L[i])) h.push(row(L[i++], 'td')); out.push(`<table>${h.join('')}</table>`); }
+    else if (item.test(l)) out.push(list());
+    else { out.push(p(l)); i++; } // two plain lines are two points, not one paragraph
+  }
+  return out.join('\n');
+}
+// What the closing parts of the reports are about, across all sessions. Every session words its headings its
+// own way, so they are matched by meaning, in this order: "not tested" is not a check that was made.
+// 'end' closes a part and is not listed; a heading that matches nothing belongs to the one above it, if any.
+const RPCATS = [
+  ['unv', 'Not verified', /(\b(?:not|never|nothing)|n['’]t) (\w+ ){0,2}(verif|test|check|confirm|tried|try|seen|measur|review|proven)|\b(un(verified|tested|checked|confirmed))\b/],
+  ['end', '', /^(all )?(checks?|tests?|recap|summary|built|results?)\b|^what (works|changed|was (built|checked|tested|done)|i (did|built|found|checked|changed))|^what['’]?s (in it|new|done)|^no\b/],
+  ['diff', 'Differs from the design or plan', /\bdiffer|\bchoices?\b.*\b(i|we) made|\bdeviat|\b(left out|missing) (of|from)\b|\bnot in the (design|drawing|plan)/],
+  ['ask', 'Open questions', /\bopen questions?\b|\bwaiting for (you|your)\b|\byour (decision|answer|call|approval|yes)\b|\b(questions?|decisions?)\b.*\bfor you\b|\bfor you to (settle|decide|check|answer|confirm|approve|do|choose)\b|^for you\b(?! to know)|\bto settle\b|\bneeds? (you|your)\b|\b(i|we) need from you\b|\byou (need|have) to (decide|answer|confirm|choose|do)\b/],
+  ['rel', 'For release day', /\brelease (day|setup|steps?)\b|\b(before|at|for|on) (the )?(release|go-live|deploy)|\bto deploy\b/],
+  ['todo', 'Still to do or pass on', /\bstill (open|to|missing|needed)\b|\bnot (yet )?(done|finished|built|included|working|covered|started)\b|\bleft to do\b|\bnext steps?\b|\bknown (gaps?|issues?|problems?|limits?)\b|\bwhat['’]?s missing\b|\bfollow[- ]?ups?\b|\bpass on\b|^message for\b|^for (the )?(later |next )?sessions? \d/],
+  ['know', 'Worth knowing', /\bto know\b|\byou should know\b|\bworth (knowing|a look)\b|\bgood to know\b|\bto (watch|be aware of)\b|\bheads[- ]up\b|\brisks?\b|\bfound on the way\b|\blimits\b/],
+];
+const reportCat = (s) => { const x = s.toLowerCase().replace(/[`*]/g, '').replace(/\s+/g, ' ').trim(), c = RPCATS.find((k) => k[2].test(x)); return c ? c[0] : ''; };
+// The listed parts of one report, in its own words: [{ cat, head, md }].
+function reportParts(text) {
+  const out = [], up = []; let cur = { cat: '', head: '', md: [] }, own = null, end = '', m;
+  const start = (cat, head, first) => { own = null; out.push(cur = { cat, head, md: first ? [first] : [] }); };
+  for (const l of String(text || '').replace(/\r/g, '').replace(/\t/g, '    ').split('\n')) {
+    const to = own && (/^\s{2,}/.test(l) || !l.trim() || end) ? own : cur;
+    if (end) { to.md.push(l); if (l.trim().startsWith(end)) end = ''; continue; }
+    if ((m = /^\s*(```|~~~)/.exec(l))) { end = m[1]; to.md.push(l); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { up.length = 0; start('', ''); continue; }
+    if ((m = /^ {0,3}(#{1,6})\s+(.*)$/.exec(l)) || (m = /^ ?(\*\*)([^*]+)\*\*(.*)$/.exec(l))) {
+      const bold = m[1] === '**', head = m[2].replace(/[\s*:]+$/, '').replace(/^\*+/, '').trim(), rest = bold ? m[3].replace(/^\s*:?\s*/, '') : '', hit = reportCat(head);
+      // A bold start of a paragraph is a heading only when it reads as one of the kinds above.
+      const deep = !bold ? m[1].length : hit || !rest ? 7 : 8;
+      while (up.length && up[up.length - 1].deep >= deep) up.pop();
+      const cat = hit || (up.length ? up[up.length - 1].cat : '');
+      up.push({ deep, cat });
+      if (hit || cat !== cur.cat) start(cat, hit ? head : '', hit ? rest : l); else { own = null; cur.md.push(l); }
+      continue;
+    }
+    if ((m = /^ ?(?:[-*+]|\d{1,4}[.)])\s+(.*)$/.exec(l))) {
+      // One point under a general heading can say itself what it is: "- **Not tried on the real service:** …".
+      const b = /^\*\*([^*]+)\*\*/.exec(m[1]), c = b && ['', 'know', 'end'].includes(cur.cat) ? reportCat(b[1].replace(/[\s:.]+$/, '')) : '';
+      if (c && c !== 'end' && c !== cur.cat) { out.push(own = { cat: c, head: '', md: [l] }); continue; }
+      own = null; cur.md.push(l); continue;
+    }
+    if (l.trim() && to === cur) own = null;
+    to.md.push(l);
+  }
+  return out.filter((p) => p.cat && p.cat !== 'end').map((p) => {
+    const md = p.md.join('\n').trim();
+    // A whole sentence in bold is the point itself.
+    return !md && /[.!?]$/.test(p.head) ? { cat: p.cat, head: '', md: p.head } : { cat: p.cat, head: p.head, md };
+  }).filter((p) => p.md && !/^[\s>*_+-]*(nothing|none|n\/a)[\s.*_]*$/i.test(p.md));
+}
+// By kind: the sessions that say something about it, newest first, from the last report and review of each.
+function reportTopics(gs) {
+  const by = new Map(RPCATS.filter((c) => c[1]).map(([id, name]) => [id, { id, name, count: 0, from: [] }]));
+  for (const g of gs) {
+    const run = g.runs.find((r) => r.report), said = [[run, ''], [g.reviews[0], 'Review']].filter(([r]) => r && r.report);
+    for (const [r, who] of said) for (const p of reportParts(r.report.text)) {
+      const c = by.get(p.cat); let f = c.from[c.from.length - 1];
+      if (!f || f.g !== g || f.who !== who) c.from.push(f = { g, who, ts: r.report.ts, parts: [] });
+      f.parts.push(p); c.count += (p.md.match(/^ ?([-*+]|\d{1,4}[.)])\s/gm) || [0]).length;
+    }
+  }
+  return ['ask', 'unv', 'diff', 'todo', 'rel', 'know'].map((id) => by.get(id)).filter((c) => c.count);
+}
+function renderReports() {
+  const list = $('rplist'), body = $('rpbody'), gs = reportGroups();
+  // Only what changed is written, so a selection and the scroll stay while other sessions work.
+  const put = (l, b, k) => {
+    if (l !== rpList) { const top = list.scrollTop, had = list.contains(document.activeElement); rpList = l; list.innerHTML = l; list.scrollTop = top; const on = had && list.querySelector('[aria-pressed="true"]'); if (on) on.focus({ preventScroll: true }); }
+    if (b !== rpBody) { const top = body.dataset.k === k ? body.scrollTop : 0; rpBody = b; body.innerHTML = b; body.dataset.k = k; body.scrollTop = top; }
+  };
+  if (!gs.length) return put('', `<div class="empty">${esc(rpError || (reports ? 'No reports yet. When a build session finishes, how it ended appears here.' : 'Loading the reports…'))}</div>`, '');
+  // The one that was picked; else the one on the page, so a newer report does not push it away while it is read.
+  const topics = reportTopics(gs), topic = topics.find((c) => 'topic:' + c.id === rpPicked);
+  const g = topic ? null : gs.find((x) => x.k === rpPicked) || gs.find((x) => x.k === rpShown) || gs.find((x) => x.ts) || gs[0];
+  if (g && g.ts) rpShown = g.k;
+  const many = new Set(gs.map((x) => x.feature)).size > 1;
+  const at = (ts) => new Date(ts).toDateString() === new Date().toDateString() ? hm(ts) : new Date(ts).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + hm(ts);
+  const row = (x) => `<button class="rprow" type="button" data-k="${esc(x.k)}" aria-pressed="${x === g}" title="${esc(x.plan ? x.plan.goal : '')}"><span class="a"><b>Session ${+x.n}</b><span class="s"${x.state.c ? ` style="--c:${x.state.c}"` : ''}>${esc(x.state.t)}</span>${x.ts ? `<span class="w">${esc(at(x.ts))}</span>` : ''}</span><div class="g">${esc((many ? x.feature + ' · ' : '') + (x.plan ? x.plan.goal : ''))}</div></button>`;
+  const isOpen = (x) => x.state.need || (!x.ts && x.state.t !== 'Merged'), open = gs.filter(isOpen), done = gs.filter((x) => !isOpen(x));
+  const left = (topics.length ? `<div class="sec-h">All sessions</div>${topics.map((c) => `<button class="rprow" type="button" data-k="topic:${c.id}" aria-pressed="${c === topic}"><span class="a"><b>${esc(c.name)}</b><span class="w">${c.count}</span></span></button>`).join('')}` : '')
+    + (open.length ? `<div class="sec-h">Not finished</div>${open.map(row).join('')}` : '') + (done.length ? `<div class="sec-h">Finished</div>${done.map(row).join('')}` : '');
+  if (topic) {
+    const same = (a) => a.toLowerCase() === topic.name.toLowerCase();
+    return put(left, `<div class="rph">${esc(topic.name)}</div><div class="rpm"><span>What each session's last report says about it, newest first. Some of it may be settled by now.</span></div>${rpError ? `<div class="rpt">${esc(rpError)} This is what it said last.</div>` : ''}`
+      + topic.from.map(({ g: x, who, ts, parts }) => `<div class="rpt from"><button class="rpgo" type="button" data-k="${esc(x.k)}" title="Open the whole report">Session ${+x.n}${x.plan ? ' · ' + esc(x.plan.goal) : ''}</button><span>${esc([many ? x.feature : '', who, at(ts)].filter(Boolean).join(' · '))}</span></div><div class="rptx">${parts.map((p) => (p.head && !same(p.head) ? `<h3 dir="auto">${reportInline(p.head)}</h3>` : '') + reportHtml(p.md)).join('')}</div>`).join(''), rpPicked);
+  }
+  const h = [`<div class="rph">Session ${+g.n}${g.plan ? ' · ' + esc(g.plan.goal) : ''}</div><div class="rpm"><span class="pillx"${g.state.c ? ` style="--c:${g.state.c}"` : ''}>${esc(g.state.t)}</span><span>${esc(g.feature)}</span>${g.plan && /^https:\/\/[^"'<>\s]+$/.test(g.plan.pr_url || '') ? `<a href="${esc(g.plan.pr_url)}" target="_blank" rel="noopener">Pull request #${+g.plan.pr_number || ''}</a>` : ''}</div>`];
+  if (rpError) h.push(`<div class="rpt">${esc(rpError)} This is what it said last.</div>`);
+  if (g.state.why) h.push(`<div class="rptx"><p>${esc(g.state.why)}</p></div>`);
+  const part = (title, r, more) => h.push(`<div class="rpt">${esc(title)} · ${esc(at(r.ts))}</div><div class="rptx${more ? ' more' : ''}">${reportHtml(r.text)}</div>`);
+  g.runs.forEach((r, i) => {
+    const old = i ? ' (an earlier run)' : '';
+    if (r.report) part('End-of-session report' + old, r.report);
+    for (const x of [...(r.after || [])].reverse()) part('Said later' + old, x, true);
+    if (i === 0) for (const v of g.reviews) part('Review of the pull request', v.report, true);
+    for (const x of [...(r.before || [])].reverse()) part('Said earlier' + old, x, true);
+  });
+  if (!g.runs.length) { h.push('<div class="rpt">This session was not started by Mewo, so only its review is here.</div>'); for (const v of g.reviews) part('Review of the pull request', v.report); }
+  put(left, h.join(''), g.k);
+}
+$('reports').addEventListener('click', (e) => { const b = e.target.closest('.rprow, .rpgo'); if (!b) return; rpPicked = b.dataset.k; remember('rppicked', rpPicked); b.focus(); renderReports(); if (b.matches('.rpgo')) { const r = $('rplist').querySelector('[aria-pressed="true"]'); if (r) { r.scrollIntoView({ block: 'nearest' }); r.focus({ preventScroll: true }); } } });
 function setView(v) {
   view = v; remember('view', v);
-  for (const [id, k] of [['v-net', 'net'], ['v-feat', 'feat'], ['v-pipe', 'pipe']]) { $(id).classList.toggle('on', v === k); $(id).setAttribute('aria-selected', String(v === k)); }
+  for (const [id, k] of [['v-net', 'net'], ['v-feat', 'feat'], ['v-pipe', 'pipe'], ['v-reports', 'reports'], ['v-send', 'send']]) { $(id).classList.toggle('on', v === k); $(id).setAttribute('aria-selected', String(v === k)); }
   // #net, #graphbar, #zoom, #gempty and #tip show in the Graph view only: the stylesheet keys off data-view,
   // so whatever state they are in comes back with the view.
   $('center').dataset.view = v;
   $('pipe').classList.toggle('on', v === 'pipe');
+  showReports(v === 'reports');
+  $('send').classList.toggle('on', v === 'send');
   $('fnet').style.display = v === 'feat' ? 'block' : 'none'; $('fdetail').classList.toggle('on', v === 'feat' && !!fpicked);
   if (v === 'pipe') renderPipeline();
+  if (v === 'send') renderOutbox();
   if (v === 'feat') { sizeFnet(); requestAnimationFrame(drawFnet); if (fpicked) renderFeatureDetail(); }
   if (v === 'net') graph.wake();
 }
-$('v-net').addEventListener('click', () => setView('net')); $('v-pipe').addEventListener('click', () => setView('pipe')); $('v-feat').addEventListener('click', () => setView('feat'));
+$('v-net').addEventListener('click', () => setView('net')); $('v-pipe').addEventListener('click', () => setView('pipe')); $('v-reports').addEventListener('click', () => setView('reports')); $('v-feat').addEventListener('click', () => setView('feat')); $('v-send').addEventListener('click', () => setView('send'));
 picked = recall('picked') || null;
 // ---------- the features network (v2.9): one core per feature with sessions, its sessions around it ----------
 const fnet = $('fnet'), fx = fnet.getContext('2d'); let FW = 0, FH = 0, fmouse = { x: -1, y: -1 }, fhover = null, fpicked = null, flast = 0, ftime = 0, fdSig = '';
@@ -1772,6 +2243,26 @@ async function openSessionDetail(f, n) {
 }
 function closeSessionDetail() { $('sdetail').classList.remove('on'); clearInterval(sdTimer); sdTimer = null; sdCur = null; }
 $('sd-close').addEventListener('click', closeSessionDetail);
+// Merge: the daemon first says what speaks against it, and merges only on a yes to exactly that.
+const merging = new Set();
+const mergeBtn = (f, s) => MewoCore.canMerge(s) ? `<button class="btn go merge" type="button" data-n="${s.n}" title="Merge its pull request into the feature branch. Asks first."${merging.has(f.key + '|' + s.n) ? ' disabled>MERGING…' : '>MERGE'}</button>` : '';
+async function mergeSession(f, s, b) {
+  const id = f.key + '|' + s.n; if (merging.has(id)) return;
+  merging.add(id); b.disabled = true; b.textContent = 'CHECKING…';
+  const base = { cmd: 'session_merge', feature: f.key, workspace: f.workspace, n: s.n, ...pcArg(f) };
+  let r = await daemon(base), said = false;
+  while (r.ok && r.ask) {
+    if (!confirm(mergeQuestionOf(s, r, said))) { r = null; break; }
+    said = true; b.textContent = 'MERGING…';
+    r = await daemon({ ...base, seen: r.doubts || [], head: r.head, base: r.base });
+  }
+  merging.delete(id); $('pdetail').dataset.sig = ''; b.disabled = false; b.textContent = r && r.ok ? 'MERGED' : 'MERGE';
+  if (r && !r.ok) alert(r.error || 'Could not merge it');
+  else if (r && r.already) alert(`The pull request of session ${s.n} was already merged.`);
+  if (r && r.ok) b.disabled = true;
+  await refreshFeatures(); refreshSessionDetail();
+}
+const mergeQuestionOf = (s, r, again) => (again ? 'Something changed since you looked. ' : '') + MewoCore.mergeQuestion(s, r);
 async function refreshSessionDetail() {
   if (!sdCur || !$('sdetail').classList.contains('on')) return;
   const { f, n } = sdCur;
@@ -1786,7 +2277,7 @@ async function refreshSessionDetail() {
   const pct = eff === 'merged' ? 100 : eff === 'review' ? 90 : t.started_at ? Math.min(85, Math.round(100 * t.elapsed_s / Math.max(1, t.typical_s))) : 0;
   const now = live.find((l) => l.state === 'working' || l.state === 'waiting') || live[live.length - 1];
   const steps = now ? [...now.chat].slice(-10).reverse() : [];
-  const what = eff === 'merged' ? 'Merged. Done.' : eff === 'review' ? (reviewing ? `A reviewer session is on the pull request (${fmtDur(rv.elapsed_s)} so far): checklists G and H, lint, types, tests.` : 'Pull request open, waiting for its review.') : running ? 'Working headless on this Mac.' : eff === 'progress' ? (now && now.state === 'waiting' ? 'Waiting for your answer: see the phone.' : 'Started; no live run at the moment.') : eff === 'ready' ? 'Ready: its dependencies are merged. The autopilot starts it next, or press Start.' : eff === 'blocked' ? 'Blocked: a person decides.' : `Waiting for ${(s.depends_on || []).map((x) => 'S' + x).join(', ') || 'its turn'}.`;
+  const what = eff === 'merged' ? 'Merged. Done.' : eff === 'review' ? (reviewing ? `A reviewer session is on the pull request (${fmtDur(rv.elapsed_s)} so far): checklists G and H, lint, types, tests.` : 'Pull request open, waiting for its review.') : eff === 'progress' && now && MewoCore.statusOf(now) === 'failed' ? `${MewoCore.outcomeNote(now)}` : running ? 'Working headless on this Mac.' : eff === 'progress' ? (now && now.state === 'waiting' ? 'Waiting for your answer: answer it in Activity or on the phone.' : 'Started; no live run at the moment.') : eff === 'ready' ? 'Ready: its dependencies are merged. The autopilot starts it next, or press Start.' : eff === 'blocked' ? 'Blocked: a person decides.' : `Waiting for ${(s.depends_on || []).map((x) => 'S' + x).join(', ') || 'its turn'}.`;
   $('sd-body').innerHTML = `
     <div class="grid">
       <div class="card"><div class="k">NOW</div><div style="font-size:12.5px;line-height:1.45">${esc(what)}</div>
@@ -1794,7 +2285,7 @@ async function refreshSessionDetail() {
         <div class="row"><span>ELAPSED</span><span>${t.started_at ? fmtDur(t.elapsed_s) : '—'}</span></div>
         <div class="row"><span>ESTIMATE</span><span>${eff === 'progress' && t.eta_s !== null && t.eta_s !== undefined ? `about ${fmtDur(t.eta_s)} left` : `typically ${fmtDur(t.typical_s)} for tier ${s.tier}`}${t.typical_from ? ` <small style="color:var(--dim)">· from ${t.typical_from} finished</small>` : ' <small style="color:var(--dim)">· a default, no finished session of this tier yet</small>'}</span></div>
         <div class="row"><span>WHOLE BUILD</span><span>${t.build_merged}/${t.build_total} merged · roughly ${fmtDur(t.build_remaining_s)} left at ${t.parallel} at a time</span></div>
-        ${now ? `<div class="row"><span>SESSION</span><span>${esc(now.short)} · ${stateLabel(now.state)} · last ${fmtAt(now.last_ts)}</span></div>` : ''}
+        ${now ? `<div class="row"><span>SESSION</span><span>${esc(now.short)} · ${stateLabel(MewoCore.statusOf(now))} · last ${fmtAt(now.last_ts)}</span></div>` : ''}
       </div>
       <div class="card"><div class="k">WHAT IT IS</div>
         <div class="row"><span>REPOSITORY</span><span>${esc(s.repo || '')}</span></div>
@@ -1806,7 +2297,7 @@ async function refreshSessionDetail() {
         <div class="row"><span>IN REVIEW</span><span>${fmtAt(t.in_review_at)}</span></div>
         <div class="row"><span>MERGED</span><span>${fmtAt(t.merged_at)}</span></div>
         ${run ? `<div class="row"><span>RUN</span><span>${run.headless ? `headless · pid ${run.pid} · ${run.alive ? 'alive' : 'ended' + (run.exit !== null && run.exit !== undefined ? ' · exit ' + run.exit : '')}` : 'interactive'}</span></div>` : ''}
-        <div class="acts">${s.pr_url ? `<button class="btn" type="button" data-url="${esc(s.pr_url)}">OPEN THE PULL REQUEST</button>` : ''}${now && windowOf(now.id) ? `<button class="btn" type="button" data-win="${windowOf(now.id)}">SHOW THE SESSION</button>` : ''}${now && now.desktop ? `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(now.desktop)}">OPEN IN DESKTOP</button>` : ''}${running || reviewing ? '<button class="btn" id="sd-stop" type="button" style="border-color:var(--heat);color:var(--heat)">STOP THIS RUN</button>' : ''}</div>
+        <div class="acts">${s.pr_url ? `<button class="btn" type="button" data-url="${esc(s.pr_url)}">OPEN THE PULL REQUEST</button>` : ''}${mergeBtn(f, s)}${now && windowOf(now.id) ? `<button class="btn" type="button" data-win="${windowOf(now.id)}">SHOW THE SESSION</button>` : ''}${now && now.desktop ? `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(now.desktop)}">OPEN IN DESKTOP</button>` : ''}${running || reviewing ? '<button class="btn" id="sd-stop" type="button" style="border-color:var(--heat);color:var(--heat)">STOP THIS RUN</button>' : ''}</div>
       </div>
     </div>
     <div class="card" style="margin-top:12px"><div class="k">LAST STEPS${now ? ` · ${esc(now.short)}` : ''}</div>
@@ -1817,6 +2308,7 @@ async function refreshSessionDetail() {
     ${run && (run.log || run.err) ? `<div class="card" style="margin-top:12px"><div class="k">THE RUN'S OUTPUT · ${run.alive ? 'STILL RUNNING, THE REPORT COMES AT THE END' : 'FINAL'}</div><pre>${esc((run.log || '').trim() || (run.err || '').trim() || '(nothing yet)')}</pre></div>` : ''}
     ${rv && rv.log ? `<div class="card" style="margin-top:12px"><div class="k">THE REVIEWER'S REPORT</div><pre>${esc(rv.log.trim())}</pre></div>` : ''}`;
   for (const b of $('sd-body').querySelectorAll('button[data-url]')) b.onclick = () => openUrl(b.dataset.url);
+  const mb = $('sd-body').querySelector('button.merge'); if (mb) mb.onclick = () => mergeSession(f, s, mb);
   const stop = $('sd-body').querySelector('#sd-stop'); if (stop) stop.onclick = async () => { if (!confirm(`Stop the headless run of S${s.n}? The autopilot will treat it as stopped and may run it again.`)) return; stop.disabled = true; const r = await daemon({ cmd: 'session_stop', feature: f.key, workspace: f.workspace, n, ...pcArg(f) }); if (!r.ok) alert(r.error || 'Could not stop it'); refreshSessionDetail(); };
 }
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('sdetail').classList.contains('on')) { closeSessionDetail(); e.preventDefault(); } });
@@ -1832,12 +2324,20 @@ function flowHtml(f) {
     <div class="t">${esc(a.title || '')}</div><div class="d">${esc(a.detail || '')}${a.roles && a.roles.length && a.kind !== 'estimates' ? ` · ${esc(a.roles.join(', '))}` : ''}</div>
     ${est ? `<div class="d">ESTIMATES · ${est}${fl.estimates_done ? ' · IN THE PRD' : ''}</div>` : ''}
     <div class="a">${btn ? `<button class="btn go" id="fl-go" type="button">${btn}</button>` : ''}${a.kind === 'estimates' || (a.step === 2 && !fl.estimates_done) ? '<button class="btn" id="fl-est" type="button">ADD AN ESTIMATE</button>' : ''}${a.step === 2 && !fl.estimates_done && (fl.estimates || []).length >= 3 ? '<button class="btn" id="fl-estdone" type="button">ESTIMATES ARE IN THE PRD</button>' : ''}${a.step >= 11 || a.gate === 'uat' ? '<button class="btn" id="fl-uat" type="button">ADD A UAT USER</button>' : ''}${a.kind === 'ask' && a.gate ? '<button class="btn" id="fl-sign" type="button" title="Open this gate\'s signature form here">SIGN IT MYSELF</button>' : ''}${noPage}${REDO[actCode(a)] && a.kind !== 'run' ? `<button class="btn" id="fl-redo" type="button" title="A new session with the step's prompt as it stands now">${REDO[actCode(a)]}</button>` : ''}</div>
-    ${f.plan && (f.plan.sessions || []).length && a.step >= 8 && !f.released ? buildBlock(f, fl) : ''}
+    ${f.plan && (f.plan.sessions || []).length && a.step >= 8 && !f.released ? buildBlock(f, fl) : (f.plan && (f.plan.sessions || []).length ? closeBoxHtml(fl.build || {}) : '')}
     <div class="form" id="fl-estform" style="display:none"><div><label>ROLE</label><select id="es-role"><option>Design lead</option><option>FE lead</option><option>BE lead</option></select></div><div><label>PERSON-DAYS</label><input id="es-days" type="number" min="0" step="0.5"></div><div class="full"><label>ASSUMPTIONS</label><input id="es-ass" placeholder="What the estimate assumes"></div><div class="full"><button class="btn go" id="es-go" type="button">RECORD MY ESTIMATE</button></div><div class="msg" id="es-msg"></div></div>
     <div class="form" id="fl-uatform" style="display:none"><div><label>USER</label><input id="ua-user"></div><div><label>THEIR ROLE</label><input id="ua-role"></div><div class="full"><label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="ua-ok" style="width:auto"> COMPLETED THE CORE FLOWS UNAIDED</label></div><div class="full"><label>NOTES</label><input id="ua-notes"></div><div class="full"><button class="btn go" id="ua-go" type="button">RECORD</button></div><div class="msg" id="ua-msg"></div></div>
     ${log ? `<div class="log">${log}</div>` : ''}</div>`;
 }
 // The build autopilot: one button, every session of the plan runs by itself.
+function closeBoxHtml(b) {
+  return typeof b.close_done === 'boolean' ? `<div class="br" style="margin-top:7px"><label title="A session's Terminal window closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Working and asking sessions stay open, and so does the window you are in, and a session that is a tab among others. Mewo's notes say which conversation was closed"><input type="checkbox" id="bd-close" ${b.close_done ? 'checked' : ''}> CLOSE FINISHED WINDOWS</label></div>` : '';
+}
+// Only a daemon that knows the setting sends `model`: an older one would take the command for "build on".
+const BUILD_MODELS = [['', 'BY TIER'], ['opus', 'OPUS'], ['fable', 'FABLE'], ['sonnet', 'SONNET'], ['haiku', 'HAIKU']];
+function modelBoxHtml(b) {
+  return typeof b.model === 'string' ? `<div class="br" style="margin-top:7px"><label title="The model of the plan's sessions that start on this computer from now on, also with START. A session that is already running keeps its model; in a session's window you can type /model to change it. By tier: tier 1 on your account's default, tier 2 on Opus, tier 3 on Haiku">MODEL FOR NEW SESSIONS <select id="bd-model">${BUILD_MODELS.map(([v, n]) => `<option value="${v}" ${v === b.model ? 'selected' : ''}>${n}</option>`).join('')}</select></label></div>` : '';
+}
 function buildBlock(f, fl) {
   const b = fl.build || {}; const ss = (f.plan || {}).sessions || [];
   const cnt = (k) => ss.filter((s) => s.effective === k).length;
@@ -1846,13 +2346,15 @@ function buildBlock(f, fl) {
   const par = b.parallel || 2, rev = b.review !== false, paused = !b.on && (b.resume_at || 0) > 0, outside = b.on && b.within_hours === false, work = (typeof meta !== 'undefined' && meta.work) || {};
   const tomorrow = paused && new Date(b.resume_at).toDateString() !== new Date().toDateString();
   const mergeBox = `<label title="When the reviewer's report ends with PASS, the daemon merges the pull request itself: no approval on GitHub, the review comment is the record"><input type="checkbox" id="bd-merge" ${b.merge_on_pass ? 'checked' : ''}> MERGE ON PASS</label>`;
+  // Only a Mac's daemon says yes or no here: its sessions are Terminal windows of their own.
+  const closeBox = closeBoxHtml(b);
   return `<div class="build ${b.on ? 'on' : ''}"><div class="bh"><span class="k">BUILD AUTOPILOT${b.on ? (outside ? ' · AFTER HOURS' : b.attended ? ' · RUNNING WITH YOU' : ' · RUNNING') : paused ? ' · PAUSED' : done ? ' · DONE' : ''}</span><span class="p">${merged}/${ss.length} MERGED · ${running} RUNNING · ${review} IN REVIEW · ${ready} READY${blocked ? ' · ' + blocked + ' BLOCKED' : ''}</span></div>
     <div class="bar"><i style="width:${ss.length ? Math.round(merged / ss.length * 100) : 0}%"></i></div>
     <div class="br">${done ? '<span>EVERY SESSION MERGED · NEXT: STAGING</span>' : b.on
       ? `<button class="btn" id="bd-pause" type="button" title="What runs finishes; nothing new starts until the next work hours">PAUSE FOR TODAY</button><button class="btn" id="bd-stopnow" type="button" title="Ends the running sessions too; they run again from their branches when you resume" style="border-color:var(--heat);color:var(--heat)">STOP NOW</button><button class="btn" id="bd-stop" type="button" title="Off, no resume planned">OFF</button><span>${par} AT A TIME · ${b.attended ? 'IN WINDOWS, YOU ANSWER' : 'HEADLESS'} · ${rev ? 'CLAUDE REVIEWS AND MERGES' : 'YOU MERGE'}${outside ? ` · OUTSIDE WORK HOURS: FINISHING WHAT RUNS, OPENS ${hm(work.next_start || 0)}` : ''}</span>${mergeBox}`
       : paused
         ? `<button class="btn go" id="bd-go" type="button">RESUME NOW</button><span>PAUSED · RESUMES BY ITSELF AT ${hm(b.resume_at)}${tomorrow ? ' TOMORROW' : ''}</span>`
-        : `<button class="btn go" id="bd-go" type="button" title="Every session runs headless and decides by itself where the plan says to ask">BUILD EVERYTHING</button><button class="btn" id="bd-with" type="button" title="The same build, but every session opens in a Mewo session window you watch, and asks you where the plan says to ask (your phone gets the question too)" style="border-color:var(--fire);color:var(--fire)">BUILD WITH ME</button><label title="How many sessions of the plan run at the same time, each in its own git worktree; a session starts only once every session it depends on is merged">AT A TIME <select id="bd-par">${[1, 2, 3, 4].map((n) => `<option ${n === par ? 'selected' : ''}>${n}</option>`).join('')}</select></label><label><input type="checkbox" id="bd-rev" ${rev ? 'checked' : ''}> CLAUDE REVIEWS AND MERGES</label>${mergeBox}`}</div>
+        : `<button class="btn go" id="bd-go" type="button" title="Every session runs headless and decides by itself where the plan says to ask">BUILD EVERYTHING</button><button class="btn" id="bd-with" type="button" title="The same build, but every session opens in a Mewo session window you watch, and asks you where the plan says to ask (your phone gets the question too)" style="border-color:var(--fire);color:var(--fire)">BUILD WITH ME</button><label title="How many sessions of the plan run at the same time, each in its own git worktree; a session starts only once every session it depends on is merged">AT A TIME <select id="bd-par">${[1, 2, 3, 4].map((n) => `<option ${n === par ? 'selected' : ''}>${n}</option>`).join('')}</select></label><label><input type="checkbox" id="bd-rev" ${rev ? 'checked' : ''}> CLAUDE REVIEWS AND MERGES</label>${mergeBox}`}</div>${done ? '' : modelBoxHtml(b)}${closeBox}
     <div class="br" style="margin-top:7px"><span>WORK HOURS</span><input id="bd-hours" value="${esc(work.hours || '')}" placeholder="09:00-18:00 · empty: always" style="width:170px"><span>DAYS</span><input id="bd-days" value="${esc(daysText(work.days || []))}" placeholder="1-5 · empty: every day" style="width:120px"><button class="btn" id="bd-hours-save" type="button">SAVE</button><span>${work.hours ? (work.within ? 'INSIDE THEM NOW' : `OUTSIDE NOW · OPEN AGAIN ${hm(work.next_start || 0)}`) : 'ALWAYS ON: THE BUILD RUNS AT NIGHT TOO'}</span></div></div>`;
 }
 const daysText = (d) => { if (!d.length) return ''; const s = [...d].sort((a, b) => a - b); const run = s.every((v, i) => i === 0 || v === s[i - 1] + 1); return run && s.length > 2 ? `${s[0]}-${s[s.length - 1]}` : s.join(','); };
@@ -1875,6 +2377,15 @@ function wireFlow(box, f) {
     if (mg.checked && !confirm('Merge on pass? When a review ends with PASS, the daemon merges the pull request itself. GitHub records no approval; the reviewer\'s comment is the record.')) { mg.checked = false; return; }
     const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, on: !!b0.on, merge_on_pass: mg.checked, ...pcArg(f) });
     if (!r.ok) alert(r.error || 'Could not change it'); setTimeout(refreshFeatures, 500);
+  };
+  const cd = box.querySelector('#bd-close'); if (cd) cd.onchange = async () => {
+    if (cd.checked && !confirm('Close finished windows? The Terminal window of a session closes by itself once its own pull request is merged and nothing has happened in the window for 10 minutes. Sessions that are working or asking you something stay open, and so does the window you are in.\n\nmacOS asks whether mewo may control Terminal: allow it (it may ask again after an update of Mewo).')) { cd.checked = false; return; }
+    const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, close_done: cd.checked, ...pcArg(f) });
+    if (!r.ok) { cd.checked = !cd.checked; alert(r.error || 'Could not change it'); } setTimeout(refreshFeatures, 500);
+  };
+  const md = box.querySelector('#bd-model'); if (md) md.onchange = async () => {
+    md.disabled = true; const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, model: md.value, ...pcArg(f) });
+    md.disabled = false; if (!r.ok) { md.value = b0.model || ''; alert(r.error || 'Could not change the model'); } setTimeout(refreshFeatures, 500);
   };
   const pause = box.querySelector('#bd-pause'); if (pause) pause.onclick = async () => {
     pause.disabled = true; const r = await daemon({ cmd: 'build_set', feature: f.key, workspace: f.workspace, on: false, resume_next_work: true, ...pcArg(f) });
@@ -1989,9 +2500,9 @@ function renderFeature() {
     for (const r of (plan.revised || [])) h.push(`<div class="warn" style="background:var(--ready-bg);color:var(--ready)">REVISED ${esc(r)}</div>`);
     h.push(buildMapHtml(f, plan));
     for (const s of plan.sessions) {
-      const live = (s.live || []).map((l) => `${esc(l.short)} ${l.state.toUpperCase()}${l.tier ? ' T' + l.tier : ''}`).join(', ');
+      const live = (s.live || []).map((l) => `${esc(l.short)} ${stateLabel(MewoCore.statusOf(l)).toUpperCase()}${l.tier ? ' T' + l.tier : ''}`).join(', ');
       h.push(`<div class="srow" data-n="${s.n}"><div class="n">S${s.n}</div><div><div class="g">${esc(s.goal)} ${plLink('session:' + s.n)}</div><div class="i">${esc((s.level || '').toUpperCase())} · TIER ${s.tier || '?'} · ${esc(s.repo || f.repos[0] || '')}${s.owner ? ' · ' + esc(s.owner.toUpperCase()) : ''}${s.depends_on && s.depends_on.length ? ' · AFTER ' + s.depends_on.join(', ') : ''}${s.attempts ? ` · ${s.attempts} ATTEMPT${s.attempts > 1 ? 'S' : ''}` : ''}${live ? ' · ' + live : ''}${s.note ? ' · ' + esc(s.note.toUpperCase()) : ''}${(s.warnings || []).map((w) => ` <span class="w">· ${esc(w)}</span>`).join('')}</div></div>
-        <div class="a"><span class="pill ${esc(s.effective)}">${esc((s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : s.effective).toUpperCase())}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}</div></div>`);
+        <div class="a"><span class="pill ${esc(s.effective)}">${esc((s.effective === 'review' ? 'IN REVIEW' : s.effective === 'progress' ? 'IN PROGRESS' : s.effective).toUpperCase())}</span>${s.pr_url || s.pr ? `<button class="btn" type="button" data-url="${esc(s.pr_url || s.pr)}">PR${s.pr_number ? ' #' + s.pr_number : ''}</button>` : ''}${mergeBtn(f, s)}${(s.live || []).filter((l) => windowOf(l.id)).slice(0, 1).map((l) => `<button class="btn" type="button" data-win="${windowOf(l.id)}" title="Bring this session's window forward">SHOW</button>`).join('')}${(s.live || []).filter((l) => l.desktop).slice(0, 1).map((l) => `<button class="btn" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(l.desktop)}">OPEN</button>`).join('')}${s.effective === 'ready' || s.effective === 'progress' ? `${pcs.length > 1 ? `<select class="startpc" data-n="${s.n}" style="font-size:11.5px;padding:3px 6px">${pcs.map((p) => `<option value="${esc(p.pc_id)}" ${p.pc_id === f.pc_id ? 'selected' : ''}>ON ${esc((p.name || '').toUpperCase())}</option>`).join('')}</select>` : ''}<button class="btn go start" type="button" data-n="${s.n}" ${s.prompt ? '' : 'disabled title="No prompt in the plan"'}>START</button>` : ''}</div></div>`);
     }
   } else if (!f.light) {
     h.push(`<div class="sec"><span>SESSION PLAN</span></div><div class="lab">NO SESSION_PLAN.md YET · WRITE IT IN CLAUDE COWORK WITH THE session-plan SKILL</div>`);
@@ -2020,6 +2531,7 @@ function renderFeature() {
   };
   wireFlow(box, f);
   for (const b of box.querySelectorAll('button[data-url]')) b.onclick = () => openUrl(b.dataset.url);
+  for (const b of box.querySelectorAll('button.merge')) b.onclick = () => mergeSession(f, plan.sessions.find((s) => s.n === +b.dataset.n), b);
   for (const b of box.querySelectorAll('button.start')) b.onclick = async () => {
     b.disabled = true; b.textContent = 'STARTING…';
     const sel = box.querySelector(`select.startpc[data-n="${b.dataset.n}"]`);
@@ -2147,7 +2659,7 @@ function renderNotes() {
   const send = $('pv-send'); send.disabled = !open.length; send.textContent = open.length ? `Send ${open.length} note${open.length > 1 ? 's' : ''} to the designer` : 'Nothing to send';
   const s = (model.sessions || []).find((x) => (x.artifacts || []).some((a) => a.id === pvCurrent.id));
   $('pv-dtext').innerHTML = s
-    ? `<b>THE DESIGNER · ${esc((s.title || '').toUpperCase())} · ${stateLabel(s.state)}${s.last_ts ? ' · ' + hm(s.last_ts) : ''}</b>${esc(s.last_text || 'Nothing said yet.')}`
+    ? `<b>THE DESIGNER · ${esc((s.title || '').toUpperCase())} · ${stateLabel(MewoCore.statusOf(s))}${s.last_ts ? ' · ' + hm(s.last_ts) : ''}</b>${esc(s.last_text || 'Nothing said yet.')}`
     : '<b>THE DESIGNER</b>No session of this design on this PC: the notes open a new one.';
 }
 async function sendNotes() {
@@ -2235,13 +2747,15 @@ async function preview(a) {
 }
 // Markdown, enough for a document: headings, lists, code, quotes, tables, links.
 function md(src) {
-  const e = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const e = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // A web address, mail, or a file beside the document: never javascript: or data:.
+  const safe = (u) => /^(https?:|mailto:|[^:]*$)/i.test(u.replace(/&amp;/g, '&')) ? u : '#';
   const inline = (s) => e(s)
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*\w])\*([^*]+)\*/g, '$1<em>$2</em>')
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, '<img alt="$1" src="$2">')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, a, u) => `<img alt="${a}" src="${safe(u)}">`)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, a, u) => `<a href="${safe(u)}" target="_blank" rel="noopener">${a}</a>`);
   const lines = src.replace(/\r/g, '').split('\n'), out = []; let i = 0, m;
   const block = /^(#{1,6}\s|```|\s*[-*+]\s|\s*\d+[.)]\s|>|\|)/;
   while (i < lines.length) {
@@ -2296,7 +2810,7 @@ let prefs = MewoCore.defaultPrefs(), prefsLive = false, showHidden = false;
 const filters = MewoCore.defaultFilters();
 const DIMS = ['status', 'projects', 'pcs'];
 const RANGE_LABEL = { '1h': 'Last hour', today: 'Today', '7d': 'Last 7 days' };
-const STATE_COLOR = { working: 'var(--working)', waiting: 'var(--waiting)', idle: 'var(--done)', ended: 'var(--closed)' };
+const STATE_COLOR = { working: 'var(--working)', waiting: 'var(--waiting)', idle: 'var(--done)', failed: 'var(--failed)', stopped: 'var(--closed)', ended: 'var(--closed)' };
 const ICON_FOLDER = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.75 4.25c0-.83.67-1.5 1.5-1.5h2.6l1.5 1.5h5.4c.83 0 1.5.67 1.5 1.5v6c0 .83-.67 1.5-1.5 1.5h-9.5c-.83 0-1.5-.67-1.5-1.5z"/></svg>';
 const ICON_LAPTOP = '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3.25" width="10" height="7" rx="1"/><path d="M1.25 12.75h13.5"/></svg>';
 // The sidebar, chips and menus redraw on every poll: the DOM changes only when the html does,
@@ -2486,6 +3000,24 @@ function clearFeed() {
   toast('Cleared the activity feed', () => { prefs.feed_cleared_at = before; savePrefs(); render(); });
 }
 
+// v4.6: the tick box for carrying on after the internet dropped; hidden with a daemon that does not know it.
+let autoContBusy = false;
+renderers.push(() => {
+  const on = (model.daemon || {}).auto_continue;
+  $('autocont').hidden = typeof on !== 'boolean';
+  if (typeof on === 'boolean' && !autoContBusy) $('autocont-on').checked = on;
+});
+$('autocont-on').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  autoContBusy = true;
+  const r = await daemon({ cmd: 'auto_continue', on: want });
+  autoContBusy = false;
+  const ok = !!(r && r.ok);
+  if (ok && model.daemon) model.daemon.auto_continue = r.on;
+  e.target.checked = ok ? r.on : !want;
+  toast(!ok ? 'Not saved: ' + ((r && r.error) || 'the daemon did not answer') : r.on ? 'Sessions carry on by themselves after the internet drops' : 'Sessions wait for you after the internet drops');
+});
+
 // Menus: Clean up in the toolbar, and a session's right-click menu (the graph calls openCtxMenu).
 const CLEAN = [['finished', 'Hide finished sessions'], ['closed', 'Hide closed sessions'], ['stale', 'Hide anything idle for over a day']];
 // Bulk actions take only what the filters show.
@@ -2528,7 +3060,7 @@ function openCtxMenu(s, x, y) {
   const hide = isHiddenSession(cur) ? '<button type="button" role="menuitem" data-ctx="unhide">Unhide</button>'
     : cur.state === 'idle' || cur.state === 'ended' ? '<button type="button" role="menuitem" data-ctx="hide">Hide</button>' : '';
   if (hide) { if (items.length) items.push('<hr>'); items.push(hide); }
-  if (!items.length) items.push(`<button type="button" role="menuitem" disabled>${esc(stateLabel(cur.state))}</button>`);
+  if (!items.length) items.push(`<button type="button" role="menuitem" disabled>${esc(stateLabel(MewoCore.statusOf(cur)))}</button>`);
   const m = $('ctxmenu'); m.innerHTML = items.join('');
   m.style.left = '0px'; m.style.top = '0px'; m.classList.add('on');
   m.style.left = Math.max(8, Math.min(x, innerWidth - m.offsetWidth - 8)) + 'px';
@@ -2637,7 +3169,7 @@ $('ap-go').addEventListener('click', async () => {
 const insEl = $('inspector'), insBody = $('ins-body');
 const HOUR = 3600e3;
 let insSig = '', insKey = null, insKeys = null, insArts = [], insArtsPeer = false;
-const stateVar = (st) => st === 'working' ? 'var(--working)' : st === 'waiting' ? 'var(--waiting)' : st === 'ended' ? 'var(--closed)' : 'var(--done)';
+const stateVar = (st) => st === 'working' ? 'var(--working)' : st === 'waiting' ? 'var(--waiting)' : st === 'failed' ? 'var(--failed)' : st === 'stopped' || st === 'ended' ? 'var(--closed)' : 'var(--done)';
 const stateDot = (st) => `<span class="dot${st === 'ended' ? ' ring' : ''}" style="color:${stateVar(st)}"></span>`;
 const statePill = (st) => `<span class="pillx" style="--c:${stateVar(st)}">${stateDot(st)}${esc(stateLabel(st))}</span>`;
 // Today's times as 14:05, older ones with their day.
@@ -2651,23 +3183,173 @@ const kv = (k, v) => `<div class="kv"><span>${esc(k)}</span><span>${v}</span></d
 const pickLink = (id, text) => `<button class="link" type="button" data-sid="${esc(id)}">${esc(text)}</button>`;
 const insHead = (title) => `<div class="ins-h"><button class="back" type="button" data-back aria-label="Back to activity" title="Back to activity (Esc)"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.25 5.25 8 10 12.75"/></svg></button><div class="ins-t" title="${esc(title)}">${esc(title)}</div></div>`;
 const sessionOf = (id) => (model.all || []).find((s) => s.id === id);
-const sessRow = (s, now) => `<div class="ev" role="button" tabindex="0" data-sid="${esc('s:' + s.id)}">${stateDot(s.state)}<span class="p">${esc(s.title || s.id)}</span><span class="tm">${when(s.last_ts, now)}</span><div class="tx">${s._hidden ? 'Hidden · ' : ''}${esc(stateLabel(s.state))}${s.peer ? ' · ' + esc(s.pc_name || '') : ''}${s.last_text ? ' · ' + esc(trunc(s.last_text, 200)) : ''}</div></div>`;
-const evKind = (k) => k === 'needs_input' ? ['Needs you', 'var(--waiting)'] : k === 'session_end' ? ['Closed', 'var(--closed)'] : k === 'warning' ? ['Policy', 'var(--ready)'] : k === 'signoff' ? ['Sign-off', 'var(--phone)'] : ['Finished', 'var(--done)'];
+const sessRow = (s, now) => `<div class="ev" role="button" tabindex="0" data-sid="${esc('s:' + s.id)}">${stateDot(MewoCore.statusOf(s))}<span class="p">${esc(s.title || s.id)}</span><span class="tm">${when(s.last_ts, now)}</span><div class="tx">${s._hidden ? 'Hidden · ' : ''}${esc(stateLabel(MewoCore.statusOf(s)))}${s.peer ? ' · ' + esc(s.pc_name || '') : ''}${s.last_text ? ' · ' + esc(trunc(s.last_text, 200)) : ''}</div></div>`;
+const evKind = (k, detail) => k === 'needs_input' && detail === 'error' ? ['Failed', 'var(--failed)'] : k === 'needs_input' ? ['Needs you', 'var(--waiting)'] : k === 'session_end' ? ['Closed', 'var(--closed)'] : k === 'warning' ? ['Policy', 'var(--ready)'] : k === 'signoff' ? ['Sign-off', 'var(--phone)'] : ['Finished', 'var(--done)'];
 const evKey = (e) => `${e.id}:${e.ts}`;
 
+// ---------- needs-you cards: a prompt is answered in its card (v4.2) ----------
+// A half-written answer lives in `drafts` under MewoCore.reqKey, outside the DOM, so it survives every
+// redraw of the inspector and the way between Activity and the session's view. Picks, sending and the
+// error are part of the HTML string. Typed text never is: the fields are filled from the drafts after
+// each redraw, so a new event changes nothing under the fingers. answeredHere: cards answered in this
+// window, hidden until a state no longer lists their request.
+const drafts = new Map(), answeredHere = new Set();
+const newDraft = () => ({ picks: {}, other: {}, msg: '', sending: false, error: '' });
+const NO_DRAFT = newDraft();
+const draftOf = (r) => { const k = MewoCore.reqKey(r); if (!drafts.has(k)) drafts.set(k, newDraft()); return drafts.get(k); };
+const reqByKey = (k) => (model.requests || []).find((r) => MewoCore.reqKey(r) === k);
+const pendingReqs = () => (model.requests || []).filter((r) => !answeredHere.has(MewoCore.reqKey(r))).sort((a, b) => (b.ts || 0) - (a.ts || 0));
+// The session a request came from: its short id, on the request's own computer.
+function reqSession(r) {
+  const pc = r.pc_id || (model.daemon || {}).pc_id;
+  return r.session ? (model.all || []).find((x) => x.pc_id === pc && (x.short === r.session || String(x.id).startsWith(r.session))) || null : null;
+}
+// Called with every state: what belonged to a request that is gone goes with it.
+function pruneReqDrafts() {
+  const live = new Set((model.requests || []).map(MewoCore.reqKey));
+  for (const k of [...drafts.keys()]) if (!live.has(k)) drafts.delete(k);
+  for (const k of [...answeredHere]) if (!live.has(k)) answeredHere.delete(k);
+}
+function reqHint(r, d) {
+  if (d.sending) return 'Sending…';
+  if (r.kind !== 'question') return '';
+  const qs = MewoCore.questionsOf(r), n = MewoCore.answeredCount(r, d);
+  if (qs.length > 1) return `${n} of ${qs.length} answered`;
+  return n ? '' : qs[0].multiSelect ? 'Pick what applies, or type an answer.' : 'Picking an option sends it.';
+}
+// One card, for Activity and for the session's view. Everything of the request is untrusted text: it
+// goes through esc(), and questions and options are addressed by their index, never by their text.
+function reqCardHtml(r, now, inActivity) {
+  const key = MewoCore.reqKey(r), d = drafts.get(key) || NO_DRAFT, s = inActivity ? reqSession(r) : null;
+  const kind = r.kind === 'question' ? 'Question' : r.kind === 'plan' ? 'Plan approval' : 'Permission';
+  const off = d.sending ? ' disabled' : '', can = MewoCore.canAnswer(r), text = r.detail || r.summary || '';
+  // The block scrolls, so the keyboard has to reach it.
+  const block = (cls, label) => text ? `<div class="rq-detail${cls}" dir="auto" tabindex="0" role="group" aria-label="${label}" data-rd>${esc(text)}</div>` : '';
+  const field = (label) => `<input type="text" data-rf="m" dir="auto" autocomplete="off" placeholder="${label}" aria-label="${label}"${off}>`;
+  const btn = (a, label, primary) => `<button class="act${primary ? ' primary' : ''}" type="button" data-ra="${a}"${off}>${label}</button>`;
+  const h = [`<div class="req" data-rq="${esc(key)}"><div class="hd"><span>${kind} · ${esc(MewoCore.projectOf(r))}${r.pc_name ? ' · ' + esc(r.pc_name) : ''}</span><span class="r">${s ? `<button class="link" type="button" data-sid="${esc('s:' + s.id)}" title="Open this session">Open session</button>` : ''}<span>${esc(when(r.ts, now))}</span></span></div><div class="t" dir="auto">${esc(r.title || kind)}</div>`];
+  if (!can) h.push(block('', 'Details'), '<div class="note-s rq-none">Answer this one in the session.</div>');
+  else if (r.kind === 'permission') {
+    if (r.tool) h.push(`<div class="rq-tool" dir="auto">${esc(r.tool)}</div>`);
+    h.push(block(' mono', 'Details'), field('Reason for Claude (optional)'), `<div class="acts">${btn('allow', 'Allow', true)}${r.can_allow_always === true ? btn('allow_always', 'Always allow') : ''}${btn('deny', 'Deny')}</div>`);
+  } else if (r.kind === 'plan') {
+    h.push(block(' plan', 'The plan'), MewoCore.planCut(r) ? '<div class="note-s rq-cut">Cut at 4000 characters. Read the rest in the session.</div>' : '', field('Feedback for Claude (optional)'), `<div class="acts">${btn('approve', 'Approve plan', true)}${btn('reject', 'Reject')}</div>`);
+  } else {
+    MewoCore.questionsOf(r).forEach((q, qi) => {
+      const picks = d.picks[qi] || [], opts = q.options.length > 0;
+      h.push(`<div class="rq-q">${q.header ? `<span class="pillx" dir="auto">${esc(q.header)}</span>` : ''}<div class="rq-qt" dir="auto">${esc(q.question)}</div>`);
+      if (opts) h.push(`<div class="note-s">${q.multiSelect ? 'Select all that apply' : 'Pick one'}</div><div class="rq-opts">${q.options.map((o, oi) => `<button class="act rq-opt" type="button" data-ro="${qi}:${oi}" aria-pressed="${picks.includes(o.label)}"${off}><span class="l" dir="auto">${esc(o.label)}</span>${o.description ? `<span class="d" dir="auto">${esc(o.description)}</span>` : ''}</button>`).join('')}</div>`);
+      h.push(`<input type="text" data-rf="o${qi}" dir="auto" autocomplete="off" placeholder="${opts ? 'Something else…' : 'Your answer'}" aria-label="${esc(trunc('Your own answer to: ' + q.question, 160))}"${off}></div>`);
+    });
+    h.push(`<div class="acts"><button class="act primary" type="button" data-ra="send"${d.sending || !MewoCore.answerFor(r, d) ? ' disabled' : ''}>Send</button></div>`);
+  }
+  if (can) h.push(`<div class="note-s rq-hint">${esc(reqHint(r, d))}</div>`);
+  if (d.error) h.push(`<div class="rq-err" role="alert">${esc(d.error)}</div>`);
+  h.push('</div>');
+  return h.join('');
+}
+// After the fields changed a draft: the marks, the Send button and the hint follow in place. No redraw,
+// so the focus and the caret stay where they are, and an IME composition is not cut.
+function reqSync(card, r, d) {
+  const qs = MewoCore.questionsOf(r);
+  for (const b of card.querySelectorAll('[data-ro]')) {
+    const [qi, oi] = b.dataset.ro.split(':').map(Number), o = qs[qi] && qs[qi].options[oi];
+    b.setAttribute('aria-pressed', String(!!o && (d.picks[qi] || []).includes(o.label)));
+  }
+  const send = card.querySelector('[data-ra="send"]'); if (send) send.disabled = d.sending || !MewoCore.answerFor(r, d);
+  const hint = card.querySelector('.rq-hint'); if (hint) hint.textContent = reqHint(r, d);
+  // The card now is what the next redraw would draw: keep that string, so the redraw is skipped.
+  // Not while a redraw is owed: the DOM is then older than the model, and the string would hide that.
+  if (!insOwed && (selection || '') === insKey) insSig = inspectorHtml(model.now || Date.now());
+}
+const reqFieldValue = (d, f) => f === 'm' ? d.msg : d.other[f.slice(1)] || '';
+// Which control of a card: a field, an option, a button, the link or the scrolling block.
+const reqCtl = (el) => { const ds = el.dataset; return ds.rf ? 'f' + ds.rf : ds.ro ? 'o' + ds.ro : ds.ra ? 'a' + ds.ra : 'rd' in ds ? 'd' : 'sid' in ds ? 'l' : ''; };
+// Before a redraw: where the focus and the caret are in a card, and how far its block is scrolled.
+function reqKeep() {
+  const keep = { scroll: new Map() };
+  for (const el of insBody.querySelectorAll('.req[data-rq] [data-rd]')) if (el.scrollTop) keep.scroll.set(el.closest('[data-rq]').dataset.rq, el.scrollTop);
+  const a = document.activeElement, card = a && a !== insBody && insBody.contains(a) ? a.closest('.req[data-rq]') : null;
+  if (!card) return keep;
+  const typed = a.matches('input[data-rf]');
+  return { ...keep, key: card.dataset.rq, ctl: reqCtl(a), start: typed ? a.selectionStart : null, end: typed ? a.selectionEnd : null, dir: typed ? a.selectionDirection : null };
+}
+// After it: the typed text back in the fields, the same control focused, the caret where it was.
+function reqRestore(keep, sameView) {
+  for (const card of insBody.querySelectorAll('.req[data-rq]')) {
+    const key = card.dataset.rq, d = drafts.get(key);
+    if (d) for (const el of card.querySelectorAll('input[data-rf]')) el.value = reqFieldValue(d, el.dataset.rf);
+    const top = keep.scroll.get(key), block = top ? card.querySelector('[data-rd]') : null;
+    if (block) block.scrollTop = top;
+    if (key !== keep.key || !keep.ctl) continue;
+    const el = [...card.querySelectorAll('[data-rf], [data-ro], [data-ra], [data-rd], [data-sid]')].find((x) => reqCtl(x) === keep.ctl);
+    if (!el) continue;
+    el.focus({ preventScroll: sameView });
+    if (keep.start != null) try { el.setSelectionRange(keep.start, keep.end, keep.dir || 'none'); } catch (e) {}
+  }
+}
+// The first answer wins, here as on a phone: `gone` says who was first.
+async function sendAnswer(r, answer) {
+  const k = MewoCore.reqKey(r), d = draftOf(r);
+  if (!answer || d.sending || answeredHere.has(k)) return;
+  d.sending = true; d.error = '';
+  renderInspector();
+  const res = (await daemon({ cmd: 'answer', request_id: r.id, answer, ...(r.pc_id ? { pc_id: r.pc_id } : {}) })) || {};
+  d.sending = false;
+  if (res.ok || res.error === 'gone') {
+    // The card leaves now, not with the next state.
+    drafts.delete(k); if (reqByKey(k)) answeredHere.add(k);
+    toast(res.ok ? 'Answer sent' : res.by === 'phone' ? 'Already answered on a phone' : res.by === 'timeout' ? 'The request expired' : 'Already answered on the PC');
+  } else {
+    d.error = res.error === 'unknown_cmd' ? 'This needs a newer daemon. Run mewo install.'
+      : res.error === 'not a console command' ? 'This needs a newer Mewo Console. Install it again.'
+      : res.error === 'bad_answer' ? String(res.detail || 'This answer does not fit the request.')
+      : String(res.error || 'The answer could not be sent.');
+  }
+  renderInspector(); renderNeedBtn();
+}
+// A click on an option or on a button of a card.
+function reqClick(t) {
+  const card = t.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq);
+  if (!r || answeredHere.has(card.dataset.rq)) return;
+  // The cards just moved (a prompt arrived, a card left): this click was aimed at what stood here before.
+  if (performance.now() - reqMovedAt < REQ_SETTLE_MS) return;
+  const d = draftOf(r);
+  if (d.sending) return;
+  if (t.dataset.ra) { sendAnswer(r, MewoCore.answerFor(r, d, t.dataset.ra)); return; }
+  const [qi, oi] = t.dataset.ro.split(':').map(Number), qs = MewoCore.questionsOf(r), q = qs[qi], o = q && q.options[oi];
+  if (!o) return;
+  const picks = d.picks[qi] || [];
+  if (q.multiSelect) d.picks[qi] = picks.includes(o.label) ? picks.filter((l) => l !== o.label) : [...picks, o.label];
+  // One answer for a single-select question: a pick clears the typed text.
+  else { d.picks[qi] = [o.label]; d.other[qi] = ''; }
+  d.error = '';
+  // A single question with one pick is complete with the click, as on the phone's chat card.
+  if (qs.length === 1 && !q.multiSelect) sendAnswer(r, MewoCore.answerFor(r, d));
+  else renderInspector();
+}
+// Typed text goes to the draft with every keystroke. In a single-select question it wins over the pick.
+function reqInput(el) {
+  const card = el.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq);
+  if (!r) return;
+  const d = draftOf(r), f = el.dataset.rf;
+  if (f === 'm') { d.msg = el.value; return; }
+  const qi = +f.slice(1), q = MewoCore.questionsOf(r)[qi];
+  if (!q) return;
+  d.other[qi] = el.value;
+  if (!q.multiSelect && el.value.trim()) d.picks[qi] = [];
+  reqSync(card, r, d);
+}
+
 function activityHtml(now) {
-  const d = model.daemon || {}, all = model.all || [], evs = model.events || [], h = [];
+  const d = model.daemon || {}, evs = model.events || [], h = [];
   const cleared = prefs.feed_cleared_at || 0;
   const list = evs.filter((e) => MewoCore.eventPasses(e, filters, now, new Set(hiddenNow().map((x) => x.id)), cleared)).sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, 60);
   h.push(`<div class="ins-h"><div class="ins-t">Activity</div>${list.length ? '<button class="link" id="feedclear" type="button" title="Clear the activity feed">Clear</button>' : ''}</div>`);
-  // Needs-you cards: what waits for an answer, whatever the filters say.
-  const reqs = [...(model.requests || [])].sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  // Needs-you cards: what waits for an answer, whatever the filters say. Answered right here (v4.2).
+  const reqs = pendingReqs();
   if (reqs.length) h.push('<div class="group">Needs you</div>');
-  for (const r of reqs) {
-    const pc = r.pc_id || d.pc_id, s = r.session ? all.find((x) => x.pc_id === pc && (x.short === r.session || String(x.id).startsWith(r.session))) : null;
-    const kind = r.kind === 'question' ? 'Question' : r.kind === 'plan' ? 'Plan approval' : 'Permission';
-    h.push(`<div class="req"${s ? ` role="button" tabindex="0" data-sid="${esc('s:' + s.id)}"` : ''}><div class="hd"><span>${kind} · ${esc(MewoCore.projectOf(r))}${r.pc_name ? ' · ' + esc(r.pc_name) : ''}</span><span>${when(r.ts, now)}</span></div><div class="t">${esc(r.title || kind)}</div>${r.summary || r.detail ? `<div class="s">${esc(r.summary || r.detail)}</div>` : ''}</div>`);
-  }
+  for (const r of reqs) h.push(reqCardHtml(r, now, true));
   if (!list.length) {
     const why = model.legacy ? 'The activity feed needs a newer daemon. Run <code>mewo install</code>.'
       : evs.some((e) => (e.ts || 0) > cleared) ? 'No activity matches the filters'
@@ -2681,27 +3363,41 @@ function activityHtml(now) {
   for (const e of list) {
     const g = (e.ts || 0) >= day ? 'Today' : 'Earlier';
     if (g !== group) { group = g; h.push(`<div class="group">${g}</div>`); }
-    const [label, c] = evKind(e.kind), s = e.session_id ? sessionOf(e.session_id) : null;
+    const [label, c] = evKind(e.kind, e.detail), s = e.session_id ? sessionOf(e.session_id) : null;
     const peer = e.pc_id && e.pc_id !== d.pc_id && e.pc_name;
     h.push(`<div class="ev"${s ? ` role="button" tabindex="0" data-sid="${esc('s:' + s.id)}"` : ''} data-ek="${esc(evKey(e))}" title="${esc(label)}"><span class="dot" style="color:${c}"></span><span class="p">${esc(MewoCore.projectOf(e))}${peer ? ' · ' + esc(e.pc_name) : ''}</span><span class="tm">${when(e.ts, now)}</span><div class="tx">${esc(e.message || e.detail || label)}</div></div>`);
   }
   return h.join('');
 }
 
+// v4.8: sessions whose Try again was clicked and is not answered yet.
+const retrying = new Set();
+async function retrySession(id) {
+  if (retrying.has(id)) return;
+  retrying.add(id); renderInspector();
+  const r = await daemon({ cmd: 'session_retry', id });
+  retrying.delete(id); renderInspector();
+  toast(r && r.ok ? 'Told it to try again' : 'Not sent: ' + ((r && r.error) || 'the daemon did not answer'));
+}
+
 function sessionHtml(id, now) {
   const s = sessionOf(id); if (!s) return null;
   const d = model.daemon || {}, hidden = isHiddenSession(s), win = s.peer ? 0 : windowOf(s.id);
   insArts = [...(s.artifacts || [])].reverse(); insArtsPeer = !!s.peer;
-  const pills = [statePill(s.state)];
+  const pills = [statePill(MewoCore.statusOf(s))];
   if (hidden) pills.push('<span class="pillx">Hidden</span>');
   if (s.queued) pills.push(`<span class="pillx" style="--c:var(--phone)">${s.queued} queued from phone</span>`);
   const acts = [];
+  if (MewoCore.canRetry(s)) acts.push(`<button class="act primary" type="button" data-retry="${esc(s.id)}"${retrying.has(s.id) ? ' disabled' : ''}>Try again</button>`);
   if (win) acts.push(`<button class="act primary" type="button" data-win="${win}">Show window</button>`);
   if (!s.peer && s.desktop) acts.push(`<button class="act${win ? '' : ' primary'}" type="button" data-url="claude://claude.ai/epitaxy/${encodeURIComponent(s.desktop)}">Open in Claude</button>`);
   if (hidden) acts.push(`<button class="act" type="button" data-unhide="${esc(s.id)}">Unhide</button>`);
   else if (s.state === 'idle' || s.state === 'ended') acts.push(`<button class="act" type="button" data-hide="${esc(s.id)}">Hide</button>`);
   const note = s.peer ? `On ${esc(s.pc_name || 'another PC')}${s.desktop ? ': open it there' : ''}` : !win && !s.desktop ? 'Not a Claude Desktop session' : '';
   const h = [insHead(s.title || s.project || s.id), '<div class="ins-pad">', `<div class="ins-pills">${pills.join('')}</div>`];
+  // v4.2: what this session waits for is answered here too, with the card Activity shows.
+  for (const r of pendingReqs()) { const x = reqSession(r); if (x && x.id === s.id && x.pc_id === s.pc_id) h.push(reqCardHtml(r, now, false)); }
+  if (MewoCore.outcomeNote(s)) h.push(`<div class="note-s">${esc(MewoCore.outcomeNote(s))}</div>`);
   if (s.last_text) h.push(`<div class="lastmsg">${esc(s.last_text)}</div>`);
   if (note) h.push(`<div class="note-s">${note}</div>`);
   if (acts.length) h.push(`<div class="acts">${acts.join('')}</div>`);
@@ -2725,12 +3421,13 @@ function projectHtml(name, now) {
   const all = (model.all || []).filter((s) => MewoCore.projectOf(s) === name); if (!all.length) return null;
   const vis = visibleSessions().filter((s) => MewoCore.projectOf(s) === name).sort((a, b) => (b.last_ts || 0) - (a.last_ts || 0));
   const on = (filters.projects || []).includes(name), pcs = [...new Set(all.map((s) => s.pc_name).filter(Boolean))];
-  const count = (st) => all.filter((s) => s.state === st).length;
+  const count = (st) => all.filter((s) => MewoCore.statusOf(s) === st).length;
   const h = [insHead(name), '<div class="ins-pad">'];
   h.push(`<div class="acts"><button class="act${on ? '' : ' primary'}" type="button" data-filter-project="${esc(name)}" aria-pressed="${on}">${on ? 'Stop filtering to this project' : 'Filter to this project'}</button></div>`);
   h.push(kv('Sessions', String(all.length)));
   h.push(kv('Working', String(count('working'))));
   if (count('waiting')) h.push(kv('Needs you', String(count('waiting'))));
+  if (count('failed')) h.push(kv('Failed', String(count('failed'))));
   if (pcs.length) h.push(kv(pcs.length > 1 ? 'Computers' : 'Computer', esc(pcs.join(', '))));
   h.push('</div>');
   h.push(`<div class="group">Sessions${vis.length < all.length ? ` · ${vis.length} of ${all.length} shown` : ''}</div>`);
@@ -2821,8 +3518,8 @@ function featureHtml(key, now) {
   return h.join('');
 }
 
-function renderInspector() {
-  const now = model.now || Date.now();
+// The inspector as one string: what `selection` names, else the activity.
+function inspectorHtml(now) {
   let html = null;
   if (selection) {
     const i = selection.indexOf(':'), kind = selection.slice(0, i), id = selection.slice(i + 1);
@@ -2831,13 +3528,36 @@ function renderInspector() {
     if (html === null) { selection = null; graph.wake(); }
   }
   if (html === null) html = activityHtml(now);
+  return html;
+}
+// v4.2: the field of a card an IME composition is running in. A redraw would cut the composition,
+// so the inspector waits for its end (compositionend draws it again).
+let reqComposing = null;
+// insOwed: a redraw was held back for a composition, so the DOM is older than the model until the next
+// draw. reqSync must not take the model's string as drawn meanwhile, or that draw would be skipped.
+let insOwed = false;
+// The cards in the order they are drawn, and when that last changed. A new prompt is drawn above the
+// others and an answered card leaves at once, so for a moment a click can land on another card's
+// button: reqClick lets the answering controls rest for REQ_SETTLE_MS after the cards moved.
+const REQ_SETTLE_MS = 500;
+let reqOrder = '', reqMovedAt = -Infinity;
+function renderInspector() {
+  if (reqComposing && reqComposing.isConnected && document.activeElement === reqComposing) { insOwed = true; return; }
+  insOwed = false;
+  const now = model.now || Date.now();
+  const html = inspectorHtml(now);
   // Events that were not in the previous state arrived just now: their rows fade in. The first state shows as it is.
   const keys = new Set((model.events || []).map(evKey)), fresh = insKeys && model.daemon ? keys : null;
   const prev = insKeys; if (model.daemon) insKeys = keys;
   const key = selection || '';
   if (html === insSig && key === insKey) return;
-  const top = key === insKey ? insEl.scrollTop : 0;
+  const same = key === insKey, top = same ? insEl.scrollTop : 0;
+  // v4.2: a card keeps its typed text, its focus and its caret through the redraw.
+  const keep = reqKeep();
   insSig = html; insBody.innerHTML = html; insEl.scrollTop = top; insKey = key;
+  reqRestore(keep, same);
+  const order = [...insBody.querySelectorAll('.req[data-rq]')].map((c) => c.dataset.rq).join('\n');
+  if (order !== reqOrder) { reqOrder = order; reqMovedAt = performance.now(); }
   if (fresh) for (const el of insBody.querySelectorAll('.ev[data-ek]')) if (!prev.has(el.dataset.ek)) el.classList.add('new');
   drawInsChart();
 }
@@ -2852,7 +3572,10 @@ async function removePc(id) {
 }
 // One listener for everything in the inspector; [data-win] buttons go to the page-wide listener.
 insBody.addEventListener('click', (e) => {
-  const t = e.target.closest('[data-back], #feedclear, [data-sid], [data-hide], [data-unhide], [data-filter-project], [data-remove-pc], [data-open-feature], [data-open-pipeline], [data-art], [data-url]');
+  // v4.2: an option or a button of a needs-you card comes first; its "Open session" link is a [data-sid] below.
+  const rq = e.target.closest('[data-ro], [data-ra]');
+  if (rq) { reqClick(rq); return; }
+  const t = e.target.closest('[data-back], #feedclear, [data-sid], [data-hide], [data-unhide], [data-retry], [data-filter-project], [data-remove-pc], [data-open-feature], [data-open-pipeline], [data-art], [data-url]');
   if (!t) return;
   const ds = t.dataset;
   if ('back' in ds) setSelection(null);
@@ -2860,6 +3583,7 @@ insBody.addEventListener('click', (e) => {
   else if (ds.sid) setSelection(ds.sid);
   else if (ds.hide) { const s = sessionOf(ds.hide); if (s) hideSessions([s]); }
   else if (ds.unhide) unhideSessions([ds.unhide]);
+  else if (ds.retry) retrySession(ds.retry);
   else if (ds.filterProject) toggleFilter('projects', ds.filterProject);
   else if (ds.removePc) removePc(ds.removePc);
   else if (ds.openFeature) { fpicked = ds.openFeature; remember('fpicked', fpicked); fdSig = ''; setView('feat'); }
@@ -2870,7 +3594,20 @@ insBody.addEventListener('click', (e) => {
 // Rows are role=button: Enter and Space open them too.
 insBody.addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-sid]')) { e.preventDefault(); e.target.click(); }
+  // v4.2: Enter in a question's field sends the answer once it is complete. Never while an IME composes
+  // (keyCode 229: WebKit ends the composition before this keydown). Not in a reason or feedback field:
+  // a stray Enter must not deny or reject, only the buttons do.
+  if (e.key !== 'Enter' || !e.target.matches('input[data-rf]') || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (e.target.dataset.rf === 'm' || e.repeat) return;
+  const card = e.target.closest('.req[data-rq]'), r = card && reqByKey(card.dataset.rq);
+  if (r) sendAnswer(r, MewoCore.answerFor(r, draftOf(r)));
 });
+// v4.2: typed text lives in the draft, not in the HTML string.
+insBody.addEventListener('input', (e) => { if (e.target.matches('input[data-rf]')) reqInput(e.target); });
+insBody.addEventListener('compositionstart', (e) => { if (e.target.matches('input[data-rf]')) reqComposing = e.target; });
+// The last input event of a composition can come after its end: draw once both are through.
+insBody.addEventListener('compositionend', () => { if (reqComposing) { reqComposing = null; setTimeout(renderInspector, 0); } });
 // The computer's name in the toolbar picks this computer.
 function pickThisPc() { const id = (model.daemon || {}).pc_id; if (!id) return; setView('net'); setSelection('pc:' + id); }
 $('tb-pc').addEventListener('click', pickThisPc);
@@ -2889,6 +3626,185 @@ addEventListener('keydown', (e) => {
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', drawInsChart);
 let insResize = 0;
 addEventListener('resize', () => { if (!insResize) insResize = requestAnimationFrame(() => { insResize = 0; drawInsChart(); }); });
+
+// ---------- messages to send (v4.3) ----------
+// The To send view: what sessions asked the user to send to other people (the daemon's outbox, this
+// PC's and its peers'), by person. Both columns are HTML strings written with setHtml, so a state every
+// 2 s that changes nothing leaves the DOM alone: a selection, the scroll and a hovered card stay as they
+// are. Names and message text are Claude's output: always through esc(), never md().
+let obPerson = '', obShowSent = false;
+// Changes the daemon has just confirmed, by item key. A state collected before a change can arrive
+// after it and must not undo it on screen: the change is held until a state collected later says the
+// same, or for OUTBOX_HOLD_MS.
+const OUTBOX_HOLD_MS = 8000;
+const obPending = new Map(), obBusy = new Set();
+// The same id can sit on two computers, so an item is keyed with its PC.
+const obKey = (it) => `${it.pc_id || ''}:${it.id}`;
+const obSent = (it) => (it.sent_at || 0) > 0;
+// The keyboard was on a card's button: after the list is rewritten it goes to the same button of the
+// same card, or to the card now in its place.
+let obFocus = null;
+const obCards = () => [...$('slist').querySelectorAll('.scard')];
+const obWhere = (btn) => { const card = btn.closest('.scard'); return { k: card.dataset.k, a: btn.dataset.ob, i: obCards().indexOf(card) }; };
+function obRefocus(f) {
+  const cards = obCards(), card = cards.find((c) => c.dataset.k === f.k) || cards[Math.min(f.i, cards.length - 1)];
+  const flip = f.a === 'sent' ? 'unsent' : f.a === 'unsent' ? 'sent' : f.a;
+  const b = card && (card.querySelector(`button[data-ob="${f.a}"]`) || card.querySelector(`button[data-ob="${flip}"]`) || card.querySelector('button[data-ob]'));
+  if (b) b.focus({ preventScroll: true });
+}
+// A state's outbox with the held changes on top. `now` is when the state was collected.
+function settleOutbox(list, now) {
+  const t = Date.now(), byKey = new Map(list.map((it) => [obKey(it), it]));
+  for (const [k, p] of [...obPending]) {
+    const it = byKey.get(k);
+    // Gone from the daemon's list, held long enough, or said by a state from after the change.
+    if (!it || t > p.until || (!p.removed && now >= p.at && obSent(it) === (p.sent_at > 0))) obPending.delete(k);
+  }
+  if (!obPending.size) return list;
+  const out = [];
+  for (const it of list) {
+    const p = obPending.get(obKey(it));
+    if (!p) out.push(it); else if (!p.removed) out.push({ ...it, sent_at: p.sent_at });
+  }
+  return out;
+}
+// After the daemon said yes: the list shows the change at once, the next state confirms it.
+function holdOutbox(k, change) {
+  const t = Date.now();
+  obPending.set(k, { ...change, at: t, until: t + OUTBOX_HOLD_MS });
+  // Only this change: an earlier removal is still held against a late state (settleOutbox, in apply).
+  model.outbox = (model.outbox || []).flatMap((it) => obKey(it) !== k ? [it] : change.removed ? [] : [{ ...it, sent_at: change.sent_at }]);
+  renderOutboxTab(); renderOutbox();
+  const f = obFocus; obFocus = null;
+  if (f && f.k === k && document.activeElement === document.body) obRefocus(f);
+}
+// The tab says how many messages wait, in every view.
+function renderOutboxTab() {
+  const n = MewoCore.outboxCounts(model.outbox).unsent;
+  setHtml($('v-send'), n ? `To send <span class="n">${n}</span>` : 'To send');
+}
+function outboxCardHtml(it, now) {
+  const sent = obSent(it), s = sessionOf(it.session_id);
+  const meta = [it.session_title || (s && s.title) || '', it.project || '', it.ts ? when(it.ts, now) : ''].filter(Boolean).map(esc).join(' · ');
+  return `<div class="scard${sent ? ' sent' : ''}" data-k="${esc(obKey(it))}">`
+    + `<div class="hd"><span class="to" dir="auto">${esc(MewoCore.personName(it.to))}</span>${it.via ? `<span class="pillx" dir="auto">${esc(it.via)}</span>` : ''}${it.peer ? `<span class="pillx">On ${esc(it.pc_name || 'another PC')}</span>` : ''}${sent ? `<span class="st">Sent ${esc(when(it.sent_at, now))}</span>` : ''}</div>`
+    + `<div class="tx" dir="auto">${esc(it.text || '')}</div>`
+    + (meta ? `<div class="meta">${meta}</div>` : '')
+    + `<div class="acts"><button class="act${sent ? '' : ' primary'}" type="button" data-ob="copy">Copy</button><button class="act" type="button" data-ob="${sent ? 'unsent' : 'sent'}">${sent ? 'Mark not sent' : 'Mark sent'}</button>${s ? '<button class="act" type="button" data-ob="open">Open session</button>' : ''}<button class="act rm" type="button" data-ob="remove">Remove</button></div></div>`;
+}
+function renderOutbox() {
+  const people = $('speople'), list = $('slist');
+  // Nothing is known before the first state, and behind the offline notice.
+  if (!model.daemon) { setHtml(people, ''); setHtml(list, ''); return; }
+  const now = model.now || Date.now(), all = model.outbox || [], counts = MewoCore.outboxCounts(all), sent = counts.total - counts.unsent;
+  const everyone = MewoCore.outboxPeople(all, { showSent: true }), listed = MewoCore.outboxPeople(all, { showSent: obShowSent });
+  // The picked person has nothing left to show (their last message was sent or removed): back to everyone.
+  if (obPerson && !listed.some((p) => p.key === obPerson)) obPerson = '';
+  const row = (key, name, n) => `<button class="frow" type="button" data-person="${esc(key)}" aria-pressed="${obPerson === key}"><span class="n" dir="auto">${esc(name)}</span><span class="c">${n}</span></button>`;
+  setHtml(people, `<div class="sec-h"><span>People</span><button class="link" type="button" data-ob-sent aria-pressed="${obShowSent}" title="${obShowSent ? 'List only what is still to send' : `List the sent messages too (${sent})`}">${obShowSent ? 'Hide sent' : 'Show sent'}</button></div>`
+    + row('', 'Everyone', counts.unsent) + listed.map((p) => row(p.key, p.name, p.unsent)).join(''));
+  const shown = MewoCore.sortOutbox(all.filter((it) => MewoCore.outboxPasses(it, { person: obPerson, showSent: obShowSent })));
+  const h = [];
+  if (!counts.total) h.push('<div class="empty">Nothing to send. When a session asks you to send someone a message, it is listed here by person.</div>');
+  else if (!shown.length) h.push(`<div class="empty">Nothing left to send. <button class="link" type="button" data-ob-sent aria-pressed="false">Show sent</button> lists the ${sent} message${sent === 1 ? '' : 's'} you have sent.</div>`);
+  const byKey = new Map(everyone.map((p) => [p.key, p]));
+  let group = null;
+  for (const it of shown) {
+    const key = MewoCore.personKey(it.to);
+    if (key !== group) {
+      group = key;
+      const p = byKey.get(key), done = p.total - p.unsent;
+      const tally = [p.unsent ? `${p.unsent} to send` : '', obShowSent && done ? `${done} sent` : ''].filter(Boolean).join(' · ');
+      h.push(`<div class="who"><span dir="auto">${esc(p.name)}</span><span class="c">${tally}</span></div>`);
+    }
+    h.push(outboxCardHtml(it, now));
+  }
+  // A new or changed message rewrites the list: it stays scrolled where it was.
+  const top = list.scrollTop;
+  const fb = list.contains(document.activeElement) ? document.activeElement.closest('button[data-ob]') : null, f = fb && obWhere(fb);
+  setHtml(list, h.join(''));
+  if (list.scrollTop !== top) list.scrollTop = top;
+  if (fb && !fb.isConnected) obRefocus(f);
+}
+// Copy: the Mac app writes the pasteboard itself (main.swift, cmd "copy"). A browser has the clipboard
+// API, and where that is missing or refused, a hidden field and the old copy command.
+async function copyText(text) {
+  if (inMacApp()) { window.webkit.messageHandlers.mewo.postMessage({ cmd: 'copy', text }); return true; }
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
+  const back = document.activeElement, ta = document.createElement('textarea');
+  ta.value = text; ta.readOnly = true; ta.setAttribute('aria-hidden', 'true');
+  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0';
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  if (back && back.isConnected) back.focus();
+  return ok;
+}
+async function outboxCopy(it, btn) {
+  if (!await copyText(it.text || '')) { alert('Could not copy the message. Select its text and copy it from there.'); return; }
+  // The label changes in place: nothing else of the card is touched.
+  btn.textContent = 'Copied';
+  clearTimeout(btn._copied); btn._copied = setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+}
+const outboxError = (r, fallback) => !r || !r.error ? fallback : r.error === 'not_found' ? 'This message is no longer on the list.' : String(r.error);
+// A change to an item, asked of the daemon. obBusy holds the item until the answer: the click listener
+// starts no second change (and asks nothing about a removal) meanwhile.
+async function outboxAsk(it, btn, req, fallback) {
+  const k = obKey(it);
+  obFocus = document.activeElement === btn ? obWhere(btn) : null;
+  obBusy.add(k); btn.disabled = true;
+  const r = await daemon({ ...req, id: it.id, ...pcArg(it) });
+  obBusy.delete(k);
+  if (r && r.ok) return r;
+  btn.disabled = false;
+  if (obFocus && obFocus.k === k) { if (btn.isConnected && document.activeElement === document.body) btn.focus({ preventScroll: true }); obFocus = null; }
+  alert(outboxError(r, fallback));
+  return null;
+}
+async function outboxSetSent(it, sent, btn) {
+  const r = await outboxAsk(it, btn, { cmd: 'outbox_set', sent }, sent ? 'Could not mark it as sent' : 'Could not mark it as not sent');
+  if (r) holdOutbox(obKey(it), { sent_at: sent ? (r.item && r.item.sent_at) || Date.now() : 0 });
+}
+async function outboxRemove(it, btn) {
+  if (!confirm(`Remove this message to ${MewoCore.personName(it.to)} from the list? It is not listed again.`)) return;
+  const r = await outboxAsk(it, btn, { cmd: 'outbox_remove' }, 'Could not remove it');
+  if (r) holdOutbox(obKey(it), { removed: true });
+}
+// One listener for the whole view: the people rows, the Show sent toggle and the buttons of a card.
+$('send').addEventListener('click', (e) => {
+  const row = e.target.closest('button[data-person]');
+  if (row) {
+    const key = row.dataset.person, focused = document.activeElement === row;
+    // Picking the person again, or Everyone, shows everyone.
+    obPerson = key === obPerson ? '' : key;
+    renderOutbox(); $('slist').scrollTop = 0;
+    // The rows were rewritten: the keyboard stays on the one that was pressed.
+    const again = focused && [...$('speople').querySelectorAll('button[data-person]')].find((b) => b.dataset.person === key);
+    if (again) again.focus();
+    return;
+  }
+  const toggle = e.target.closest('button[data-ob-sent]');
+  if (toggle) {
+    const focused = document.activeElement === toggle;
+    obShowSent = !obShowSent;
+    renderOutbox();
+    const again = focused && $('speople').querySelector('button[data-ob-sent]');
+    if (again) again.focus();
+    return;
+  }
+  const b = e.target.closest('button[data-ob]'), card = b && b.closest('[data-k]');
+  const it = card && (model.outbox || []).find((x) => obKey(x) === card.dataset.k);
+  if (!it) return;
+  const a = b.dataset.ob;
+  if (a === 'copy') outboxCopy(it, b);
+  else if (a === 'open') { if (sessionOf(it.session_id)) { setView('net'); setSelection('s:' + it.session_id); } }
+  // One change at a time for an item: a click during a request waits for its answer.
+  else if (obBusy.has(obKey(it))) return;
+  else if (a === 'remove') outboxRemove(it, b);
+  else outboxSetSent(it, a === 'sent', b);
+});
+renderers.push(renderOutboxTab, () => { if (view === 'send') renderOutbox(); });
 
 // The Mac app drags the window from the toolbar: it needs the toolbar's rect and every control's in it.
 if (window.mewoHost === 'mac' && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo) {
@@ -2921,7 +3837,7 @@ function apply(s) {
   const now = s.now || Date.now();
   if (s.version) version = s.version;
   if (!s.ok) {
-    model = { sessions: [], all: [], daemon: null, legacy: false, peers: [], events: [], requests: [], ownEvents: [], now };
+    model = { sessions: [], all: [], daemon: null, legacy: false, peers: [], events: [], requests: [], ownEvents: [], outbox: [], now };
     $('pcname').textContent = '—'; setPcState('var(--waiting)', 'Daemon offline');
     $('offline').style.display = 'flex'; $('why').textContent = s.error || '';
     render();
@@ -2935,11 +3851,17 @@ function apply(s) {
   const ownEvents = (s.events || []).map((e) => ({ ...e, pc_id: e.pc_id || d.pc_id }));
   const peerEvents = peers.flatMap((p) => (p.events || []).map((e) => ({ ...e, id: `${p.pc_id}:${e.id}`, pc_id: p.pc_id, pc_name: p.name })));
   const peerRequests = peers.flatMap((p) => (p.requests || []).map((r) => ({ ...r, pc_id: p.pc_id, pc_name: p.name })));
+  // v4.3: what there is to send, this PC's and its peers', each item naming its computer as the sessions do.
+  const ownOutbox = (s.outbox || []).map((x) => ({ ...x, pc_id: d.pc_id, pc_name: d.name }));
+  const peerOutbox = peers.flatMap((p) => (p.outbox || []).map((x) => ({ ...x, pc_id: p.pc_id, pc_name: p.name, peer: true })));
   model = {
     sessions, all: [...sessions, ...peerSessions], daemon: d, legacy: !!s.legacy, peers,
-    events: [...ownEvents, ...peerEvents], requests: [...(s.requests || []), ...peerRequests], ownEvents, now,
+    events: [...ownEvents, ...peerEvents], requests: [...(s.requests || []), ...peerRequests], ownEvents,
+    outbox: settleOutbox([...ownOutbox, ...peerOutbox].filter((x) => !x.removed), now), now,
   };
-  if (Array.isArray(s.features)) { features = s.features; if (s.features_meta) meta = { ...s.features_meta, members: meta.members || [] }; if (view === 'pipe') renderPipeline(); if (view === 'feat' && fpicked) renderFeatureDetail(); }
+  // v4.2: a half-written answer goes when its request left the state.
+  pruneReqDrafts();
+  if (Array.isArray(s.features)) { features = s.features; if (s.features_meta) meta = { ...s.features_meta, members: meta.members || [] }; if (view === 'pipe') renderPipeline(); if (view === 'reports') renderReports(); if (view === 'feat' && fpicked) renderFeatureDetail(); }
   $('legacy').style.display = s.legacy ? 'block' : 'none';
   $('pcname').textContent = d.name || 'This computer';
   const live = d.connected || 0;
@@ -2952,8 +3874,9 @@ function apply(s) {
   }
   render();
 }
+// v4.2: seen=1 says this page is on screen now, so the daemon keeps a prompt for it when no phone is connected.
 async function poll() {
-  try { const r = await fetch('/api/state', { cache: 'no-store' }); apply(await r.json()); }
+  try { const r = await fetch(document.visibilityState === 'visible' ? '/api/state?seen=1' : '/api/state', { cache: 'no-store' }); apply(await r.json()); }
   catch (e) { apply({ ok: false, error: 'The console process stopped (`mewo dashboard`).' }); }
 }
 // ---------- the sidebar and the inspector: collapsed in a wide window, sliding over in a narrow one ----------
@@ -2991,6 +3914,7 @@ function togglePanel(k) {
     const collapsed = document.body.classList.toggle(p.collapsed);
     prefs.collapsed = { side: false, inspector: false, ...(prefs.collapsed || {}), [k]: collapsed };
     savePrefs();
+    if (k === 'inspector') insForNeeds = false;
   }
   syncPanelBtns();
 }
@@ -2999,7 +3923,8 @@ function applyPanelPrefs() {
   const b = document.body.classList, c = prefs.collapsed || {};
   b.add('panels-still');
   b.toggle('side-collapsed', c.side === true);
-  b.toggle('ins-collapsed', c.inspector === true);
+  // v4.2: not under an inspector that was just opened for the prompts (the settings can load after that click).
+  b.toggle('ins-collapsed', c.inspector === true && !insForNeeds);
   syncPanelBtns();
   requestAnimationFrame(() => requestAnimationFrame(() => { b.remove('panels-still'); dispatchEvent(new Event('resize')); }));
 }
@@ -3007,6 +3932,34 @@ for (const k of Object.keys(PANELS)) {
   $(PANELS[k].btn).addEventListener('click', () => togglePanel(k));
   PANELS[k].narrow.addEventListener('change', syncPanelBtns);
 }
+// v4.2: the prompts that wait, counted in the toolbar. Their cards are in the inspector's Activity, which
+// can be out of sight: collapsed, closed in a narrow window, or showing a session. Nothing opens by
+// itself when a prompt arrives; the button takes you to the cards.
+// insForNeeds: that button showed the inspector. A collapsed one opens without saving that (the next
+// launch opens the way it was left), and the saved setting, which can load after the click, must not
+// close it again. The inspector's own button clears it.
+let insForNeeds = false;
+function renderNeedBtn() {
+  const btn = $('needbtn'), n = pendingReqs().length, label = n ? MewoCore.needsLabel(n) : '';
+  if (btn.hidden !== !n) btn.hidden = !n;
+  if (!n || btn.textContent === label) return;
+  // The count, then the words: a narrow window shows the count alone.
+  const digits = String(n);
+  btn.innerHTML = `${digits}<span class="w">${esc(label.slice(digits.length))}</span>`;
+  btn.setAttribute('aria-label', `${label}. Show the prompts that wait.`);
+  btn.title = `${label}. Show the prompts that wait.`;
+}
+renderers.push(renderNeedBtn);
+$('needbtn').addEventListener('click', () => {
+  const p = PANELS.inspector, b = document.body.classList;
+  if (p.narrow.matches) b.add(p.open);
+  else if (b.contains(p.collapsed)) { panelsMoving(); b.remove(p.collapsed); }
+  insForNeeds = true;
+  // Activity lists the cards first: go there, to its top.
+  setSelection(null);
+  insEl.scrollTop = 0;
+  syncPanelBtns();
+});
 addEventListener('keydown', (e) => {
   if (e.code !== 'KeyB' || e.shiftKey || !(onMac ? e.metaKey : e.ctrlKey) || e.repeat) return;
   e.preventDefault();
@@ -3016,7 +3969,7 @@ syncPanelBtns();
 $('fl-add').addEventListener('click', openAddPc);
 // The Mac app sets mewoHost: its traffic lights sit over the toolbar's left end.
 if (window.mewoHost === 'mac') document.body.classList.add('mac');
-{ const v = recall('view'); if (v === 'pipe' || v === 'feat') setView(v); }
+{ const v = recall('view'); if (v === 'pipe' || v === 'reports' || v === 'feat' || v === 'send') setView(v); }
 // Inside the Mac app (pc/console) the page gets its state pushed instead of polling.
 const native = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mewo);
 window.__apply = apply;
@@ -3025,6 +3978,8 @@ if (native) {
   window.webkit.messageHandlers.mewo.postMessage('ready');
 } else {
   poll(); setInterval(poll, 2000);
+  // v4.2: a hidden tab polls slowly; back on screen it says so at once.
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') poll(); });
 }
 })();
 </script>

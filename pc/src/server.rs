@@ -21,6 +21,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::config::{Device, Identity};
 use crate::daemon::{AppState, Push, Subscription};
+use crate::outbox;
 use crate::requests::Request;
 use crate::sessions::Session;
 use crate::store::Event;
@@ -43,6 +44,8 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Drop a subscriber we have heard nothing from (no pong/ping/frame) for this long.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_DEVICE_NAME_CHARS: usize = 64;
+/// v4.3: how many messages to send a phone that fell behind gets again.
+const OUTBOX_RESEND: usize = 100;
 
 pub fn tls_acceptor(identity: &Identity) -> Result<TlsAcceptor> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -148,6 +151,21 @@ async fn send_resolved(sink: &mut WsSink, request_id: &str, by: &str) -> Result<
 
 async fn send_session(sink: &mut WsSink, session: &Session) -> Result<()> {
     send_json(sink, &json!({"type": "session", "session": session})).await
+}
+
+/// v4.3: a message to send that is new, changed, or removed (`removed`).
+async fn send_outbox_item(sink: &mut WsSink, item: &outbox::Item) -> Result<()> {
+    send_json(sink, &json!({"type": "outbox_item", "item": item})).await
+}
+
+/// v4.3: what a phone that fell behind the live stream gets again of the
+/// messages to send (`list`: all of them, newest first): the ones still to
+/// send, at most OUTBOX_RESEND.
+fn outbox_resend(list: Vec<outbox::Item>) -> Vec<outbox::Item> {
+    list.into_iter()
+        .filter(|item| item.sent_at == 0 && !item.removed)
+        .take(OUTBOX_RESEND)
+        .collect()
 }
 
 async fn close(sink: &mut WsSink) {
@@ -318,10 +336,12 @@ async fn subscriber_loop(
                     }
                     Ok(Push::Session(session)) if !session.empty => send_session(sink, &session).await?,
                     Ok(Push::Session(_)) => {}
+                    Ok(Push::Outbox(item)) => send_outbox_item(sink, &item).await?,
                     Err(RecvError::Lagged(_)) => {
                         // Fell behind the live stream: catch up from the store
-                        // and re-send the pending requests and the sessions
-                        // (the phone dedupes them by id).
+                        // and re-send the pending requests, the sessions and
+                        // the messages still to send (the phone dedupes them
+                        // by id).
                         for ev in state.events_since(last_sent) {
                             send_event(sink, &ev).await?;
                             last_sent = ev.id;
@@ -331,6 +351,9 @@ async fn subscriber_loop(
                         }
                         for session in state.session_list().into_iter().filter(|s| !s.empty) {
                             send_session(sink, &session).await?;
+                        }
+                        for item in outbox_resend(state.outbox_list()) {
+                            send_outbox_item(sink, &item).await?;
                         }
                     }
                     Err(RecvError::Closed) => return Ok(()),
@@ -417,10 +440,12 @@ async fn handle_frame(
             send_json(sink, &v).await
         }
         "sign" | "plan_status" | "start_session" | "request_sign" | "get_scan" | "set_check"
-        | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "work_hours"
+        | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours"
         | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_status"
         // v3.4: the Mewo Session windows on the phone.
-        | "get_windows" | "show_session" | "window_stop" => handle_policy(state, device, sink, &msg).await,
+        | "get_windows" | "show_session" | "window_stop"
+        // v4.3: the messages to send.
+        | "get_outbox" | "outbox_set" | "outbox_remove" => handle_policy(state, device, sink, &msg).await,
         _ => Ok(()),
     }
 }
@@ -516,6 +541,7 @@ async fn handle_project_sessions(state: &AppState, sink: &mut WsSink, msg: &Valu
                 "first_prompt": p.first_prompt,
                 "last_ts": p.last_ts.max(live.map(|s| s.last_ts).unwrap_or(0)),
                 "state": live.map(|s| s.state.clone()).unwrap_or_default(),
+                "outcome": live.map(|s| s.outcome.clone()).unwrap_or_default(),
             })
         })
         .collect();
@@ -574,7 +600,8 @@ async fn handle_get_prs(state: &AppState, sink: &mut WsSink, msg: &Value) -> Res
 }
 
 /// The policy frames (v1.7): each answers with the same shape as the
-/// control command, typed `<frame>_result` and carrying `client_id` back.
+/// control command, typed `<frame>_result` and carrying `client_id` back
+/// (`get_outbox` → `outbox_result`, v4.3: a `get_` in front is left off).
 async fn handle_policy(state: &AppState, device: &Device, sink: &mut WsSink, msg: &Value) -> Result<()> {
     let frame = str_field(msg, "type").to_string();
     let client_id = str_field(msg, "client_id").to_string();
@@ -594,6 +621,7 @@ async fn handle_policy(state: &AppState, device: &Device, sink: &mut WsSink, msg
         let cmd = match frame.as_str() {
             "get_scan" => "scan",
             "get_windows" => "windows",
+            "get_outbox" => "outbox",
             other => other,
         };
         o.insert("cmd".to_string(), json!(cmd));
@@ -768,6 +796,14 @@ async fn handle_answer(
     msg: &Value,
 ) -> Result<()> {
     let request_id = msg.get("request_id").and_then(Value::as_str).unwrap_or("");
+    // v4.2: from the console of a hub this PC is paired with (a phone's
+    // frame has no `from`).
+    if str_field(msg, "from") == "console" {
+        return match console_answer_reply(state, device, msg) {
+            Some(reply) => send_json(sink, &reply).await,
+            None => Ok(()),
+        };
+    }
     let answer = match msg.get("answer") {
         Some(a) if a.is_object() => a.clone(),
         _ => {
@@ -787,4 +823,115 @@ async fn handle_answer(
     }
     // Unknown or already resolved: tell this phone only.
     send_resolved(sink, request_id, state.resolved_by(request_id)).await
+}
+
+/// v4.2: an `answer` frame from a hub's console. The answer is checked here
+/// too (requests.rs `console_answer`) and resolves the request by "pc". The
+/// frame to send back: `answer_result` for the frame's `client_id` (ok, or
+/// `gone` with who had it, or `bad_answer` with why). Without a `client_id`
+/// nobody waits for an ack: a request that is gone gets the `resolved` a
+/// phone gets, anything else nothing.
+fn console_answer_reply(state: &AppState, device: &Device, msg: &Value) -> Option<Value> {
+    let request_id = str_field(msg, "request_id");
+    let mut reply = state.answer_from_console(request_id, msg.get("answer").unwrap_or(&Value::Null));
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        eprintln!(
+            "mewo: request {request_id} answered in the console of device {} ({})",
+            device.id, device.name
+        );
+    }
+    let client_id = str_field(msg, "client_id");
+    if client_id.is_empty() {
+        return (str_field(&reply, "error") == "gone")
+            .then(|| json!({"type": "resolved", "request_id": request_id, "by": reply.get("by")}));
+    }
+    if let Some(o) = reply.as_object_mut() {
+        o.insert("type".to_string(), json!("answer_result"));
+        o.insert("client_id".to_string(), json!(client_id));
+    }
+    Some(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_state;
+    use crate::requests::AskReply;
+
+    fn hub() -> Device {
+        Device { id: "d1".to_string(), name: "Hub: Office".to_string(), token: String::new(), created: 0 }
+    }
+
+    fn permission() -> Request {
+        Request { kind: "permission".to_string(), tool: "Bash".to_string(), ..Request::default() }
+    }
+
+    #[test]
+    fn a_hub_console_answer_is_checked_resolved_by_pc_and_acknowledged() {
+        let state = test_state("server-console-answer");
+        let (id, mut reply_rx) = state.add_request(permission(), String::new());
+        let frame = |answer: Value| json!({"type": "answer", "request_id": id, "answer": answer, "from": "console", "client_id": "hub-7-ab12"});
+
+        // One that does not fit is refused and the request stays.
+        assert_eq!(
+            console_answer_reply(&state, &hub(), &frame(json!({"action": "allow_always"}))),
+            Some(json!({"ok": false, "error": "bad_answer", "detail": "Always allow is not offered for this request", "type": "answer_result", "client_id": "hub-7-ab12"}))
+        );
+        assert_eq!(state.pending_count(), 1);
+
+        assert_eq!(
+            console_answer_reply(&state, &hub(), &frame(json!({"action": "deny", "extra": 1}))),
+            Some(json!({"ok": true, "type": "answer_result", "client_id": "hub-7-ab12"}))
+        );
+        assert!(matches!(reply_rx.try_recv(), Ok(AskReply::Answer(a)) if a == json!({"action": "deny", "message": "Denied in the Mewo console"})));
+        assert_eq!(state.resolved_by(&id), "pc");
+
+        // Too late: told who had it.
+        assert_eq!(
+            console_answer_reply(&state, &hub(), &frame(json!({"action": "allow"}))),
+            Some(json!({"ok": false, "error": "gone", "by": "pc", "type": "answer_result", "client_id": "hub-7-ab12"}))
+        );
+    }
+
+    #[test]
+    fn a_phone_that_fell_behind_gets_the_messages_still_to_send() {
+        let item = |n: u64, sent_at: u64, removed: bool| outbox::Item {
+            id: format!("{n:016x}"),
+            session_id: "s1".to_string(),
+            to: "Ahmed".to_string(),
+            text: format!("message {n}"),
+            ts: 1_000_000 - n,
+            sent_at,
+            removed,
+            ..outbox::Item::default()
+        };
+        let ids = |list: Vec<outbox::Item>| list.into_iter().map(|i| i.id).collect::<Vec<String>>();
+        assert!(outbox_resend(Vec::new()).is_empty());
+        // Sent and removed ones are left out; the order stays.
+        let list = vec![item(1, 0, false), item(2, 500, false), item(3, 0, true), item(4, 0, false)];
+        assert_eq!(ids(outbox_resend(list)), [format!("{:016x}", 1), format!("{:016x}", 4)]);
+        // The newest hundred of a long list.
+        let long: Vec<outbox::Item> = (0..250).map(|n| item(n, if n % 2 == 1 { 9 } else { 0 }, false)).collect();
+        let again = outbox_resend(long);
+        assert_eq!(again.len(), OUTBOX_RESEND);
+        assert_eq!(again[0].id, format!("{:016x}", 0));
+        assert_eq!(again[OUTBOX_RESEND - 1].id, format!("{:016x}", 198));
+        assert!(again.iter().all(|i| i.sent_at == 0));
+    }
+
+    #[test]
+    fn a_console_answer_without_a_client_id_gets_no_ack() {
+        let state = test_state("server-console-no-ack");
+        let (id, _reply_rx) = state.add_request(permission(), String::new());
+        let frame = |answer: Value| json!({"type": "answer", "request_id": id, "answer": answer, "from": "console"});
+        assert_eq!(console_answer_reply(&state, &hub(), &frame(json!({"action": "approve"}))), None);
+        assert_eq!(state.pending_count(), 1);
+        assert_eq!(console_answer_reply(&state, &hub(), &frame(json!({"action": "allow"}))), None);
+        assert_eq!(state.pending_count(), 0);
+        // Gone: the `resolved` a phone gets.
+        assert_eq!(
+            console_answer_reply(&state, &hub(), &frame(json!({"action": "allow"}))),
+            Some(json!({"type": "resolved", "request_id": id, "by": "pc"}))
+        );
+    }
 }

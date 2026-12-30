@@ -63,10 +63,23 @@ class ChatImage {
   String error = '';
 }
 
-/// UI-isolate state. Only writer of `pcs` and `settings`; talks to the task
-/// isolate via `{"cmd": ...}` messages and receives status / event / requests /
-/// sessions / chat / send_result messages. `pending_requests` and
-/// `sessions_cache` are owned by the task: [requests] and [sessions] are copies.
+/// A message to send (v4.3) whose "sent" mark is on its way to the PC:
+/// what the list [shows] meanwhile, the message as the PC last [confirmed]
+/// it (the list goes back to it when the change fails), and what the PC
+/// [said] of the message before it heard of the change.
+class _OutboxChange {
+  _OutboxChange(this.shows, this.confirmed);
+
+  final OutboxItem shows;
+  OutboxItem confirmed;
+  OutboxItem? said;
+}
+
+/// UI-isolate state. Only writer of `pcs`, `settings` and `outbox_cache`;
+/// talks to the task isolate via `{"cmd": ...}` messages and receives status /
+/// event / requests / sessions / chat / send_result messages.
+/// `pending_requests` and `sessions_cache` are owned by the task: [requests]
+/// and [sessions] are copies.
 class AppState extends ChangeNotifier with WidgetsBindingObserver {
   AppState._();
   static final AppState instance = AppState._();
@@ -153,6 +166,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       events = await Store.loadEvents();
       requests = await Store.loadPendingRequests();
       sessions = await Store.loadSessions();
+      _restoreOutbox(await Store.loadOutbox());
     } catch (e) {
       debugPrint('mewo: loading state failed: $e');
     }
@@ -175,6 +189,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _send('status');
     }
     _applyKeepAlive();
+    // The PCs that are connected already; the others are asked as they connect.
+    _scheduleOutboxRefresh(const Duration(seconds: 1));
   }
 
   /// iOS: stay running in the background only while there is something to
@@ -251,6 +267,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
     if (serviceRunning) {
       _send('reconnect'); // PROTOCOL: reconnect immediately on app resume
+      // A message may have been listed while the app was away.
+      _scheduleOutboxRefresh(const Duration(seconds: 1));
     } else if (pcs.isNotEmpty && !_userStopped) {
       await startService();
     }
@@ -309,8 +327,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (type == 'status') {
       final p = msg['pcs'];
       if (p is Map) {
+        final before = status;
         status = <String, String>{for (final e in p.entries) '${e.key}': '${e.value}'};
         serviceRunning = true;
+        // A PC that just connected may have listed messages to send meanwhile.
+        final up = <String>[
+          for (final e in status.entries)
+            if (e.value == PcStatus.connected && before[e.key] != PcStatus.connected) e.key,
+        ];
+        if (loaded && up.isNotEmpty) {
+          // A question still waiting went into the connection that is gone.
+          up.forEach(_outboxAsks.remove);
+          _scheduleOutboxRefresh(const Duration(milliseconds: 400));
+        }
         notifyListeners();
       }
     } else if (type == 'event') {
@@ -332,6 +361,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           Timer(const Duration(seconds: 3), () => refreshPrs(pcId, ev.sessionId));
         }
       }
+      // The reply that just ended may ask to send someone a message (v4.3).
+      if (ev.kind == EventKind.stop) _scheduleOutboxRefresh(const Duration(seconds: 2));
       notifyListeners();
     } else if (type == 'requests') {
       requests = _parseRequests(msg['requests']);
@@ -363,6 +394,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       _onArtifactFrame(msg);
     } else if (type == 'features') {
       _onFeatures(msg);
+    } else if (type == 'outbox_item') {
+      _onOutboxItem(msg);
     } else if (type is String && type.endsWith('_result') && type != 'new_session_result') {
       final c = _policyWaits.remove('${msg['client_id']}');
       c?.complete(msg);
@@ -467,6 +500,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       if (old == null ||
           old.lastTs != e.session.lastTs ||
           old.state != e.session.state ||
+          old.outcome != e.session.outcome ||
           (chat != null && chat.error.isNotEmpty)) {
         _scheduleChatRefresh(e.pcId, e.session.id);
       }
@@ -700,7 +734,282 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     return r['ok'] == true ? '' : '${r['error'] ?? 'Could not stop it'}';
   }
 
-  String _clientId() => DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+  // ---- messages to send (v4.3) ----
+
+  /// What each PC's sessions asked the user to send to other people, newest
+  /// first (PROTOCOL.md v4.3 "OutboxItem"). The PC keeps the list; a copy
+  /// is kept in `outbox_cache` (written here only), so the tab shows the
+  /// last known list before a PC connects.
+  final Map<String, List<OutboxItem>> _outbox = {};
+  final Map<String, String> _outboxErrors = {};
+  bool _outboxKnown = false;
+
+  /// [outbox] as last built; null after anything in it changed.
+  List<OutboxEntry>? _outboxFlat;
+
+  /// The PCs being asked for their list, so no PC is asked twice at once.
+  final Map<String, Future<void>> _outboxAsks = {};
+
+  /// How often each PC was asked: a question left behind by a reconnect
+  /// must not report over the newer one.
+  final Map<String, int> _outboxAskSeq = {};
+
+  /// The "sent" marks on their way to a PC, by [outboxKey].
+  final Map<String, _OutboxChange> _outboxChanges = {};
+  Timer? _outboxRefreshTimer;
+  Timer? _outboxSaveTimer;
+  Future<void> _outboxSaveChain = Future<void>.value();
+
+  /// Every message to send of every paired PC, with the PC that lists it:
+  /// PCs in pairing order, newest first within a PC. The same list object
+  /// until something in it changes.
+  List<OutboxEntry> get outbox => _outboxFlat ??= <OutboxEntry>[
+        for (final pc in pcs)
+          for (final item in _outbox[pc.id] ?? const <OutboxItem>[])
+            OutboxEntry(pcId: pc.id, pcName: pc.name, item: item),
+      ];
+
+  /// Messages not sent yet (the To send tab's badge).
+  int get outboxUnsent => outbox.where((e) => !e.item.sent).length;
+
+  /// Whether a PC has answered at least once.
+  bool get outboxKnown => _outboxKnown;
+
+  /// Why a PC's messages are not known ('' when they are).
+  String outboxErrorOf(String pcId) => _outboxErrors[pcId] ?? '';
+
+  static int _newestOutboxFirst(OutboxItem a, OutboxItem b) {
+    final byTime = b.ts.compareTo(a.ts);
+    return byTime != 0 ? byTime : a.id.compareTo(b.id);
+  }
+
+  OutboxItem? _outboxItem(String pcId, String id) {
+    for (final item in _outbox[pcId] ?? const <OutboxItem>[]) {
+      if (item.id == id) return item;
+    }
+    return null;
+  }
+
+  /// Adds [item] to a PC's list, or puts it in the place of the one with
+  /// its id.
+  void _putOutbox(String pcId, OutboxItem item) {
+    _outbox[pcId] = <OutboxItem>[
+      for (final i in _outbox[pcId] ?? const <OutboxItem>[])
+        if (i.id != item.id) i,
+      item,
+    ]..sort(_newestOutboxFirst);
+  }
+
+  void _dropOutbox(String pcId, String id) {
+    _outbox[pcId] = <OutboxItem>[
+      for (final i in _outbox[pcId] ?? const <OutboxItem>[])
+        if (i.id != id) i,
+    ];
+  }
+
+  /// After any change of the lists: the tab and the badge rebuild, the
+  /// cache follows.
+  void _outboxChanged() {
+    _outboxFlat = null;
+    _scheduleOutboxSave();
+    notifyListeners();
+  }
+
+  /// The cached list, for the PCs that are still paired.
+  void _restoreOutbox(List<OutboxEntry> cached) {
+    for (final e in cached) {
+      if (pcs.any((pc) => pc.id == e.pcId)) (_outbox[e.pcId] ??= <OutboxItem>[]).add(e.item);
+    }
+    for (final list in _outbox.values) {
+      list.sort(_newestOutboxFirst);
+    }
+    _outboxFlat = null;
+  }
+
+  /// Forgets the messages of PCs that are no longer paired.
+  void _pruneOutbox() {
+    bool unpaired(String id) => !pcs.any((pc) => pc.id == id);
+    final lists = _outbox.length;
+    _outbox.removeWhere((id, _) => unpaired(id));
+    _outboxErrors.removeWhere((id, _) => unpaired(id));
+    _outboxFlat = null;
+    if (_outbox.length != lists) _scheduleOutboxSave();
+  }
+
+  void _scheduleOutboxSave() {
+    _outboxSaveTimer?.cancel();
+    _outboxSaveTimer = Timer(const Duration(seconds: 1), () {
+      _outboxSaveTimer = null;
+      final entries = outbox;
+      // One write after the other, so an older list never lands last.
+      _outboxSaveChain = _outboxSaveChain.then((_) => Store.saveOutbox(entries)).catchError((Object e) {
+        debugPrint('mewo: saving the messages to send failed: $e');
+      });
+    });
+  }
+
+  /// A refresh nobody asked for, once things have settled for [after].
+  void _scheduleOutboxRefresh(Duration after) {
+    _outboxRefreshTimer?.cancel();
+    _outboxRefreshTimer = Timer(after, () {
+      _outboxRefreshTimer = null;
+      unawaited(refreshOutbox(quiet: true));
+    });
+  }
+
+  /// Asks the PCs for their messages to send. A PC that does not answer
+  /// keeps what was known of it, with its error (a PC with an older Mewo on
+  /// Fire never answers). [quiet], for the refreshes nobody asked for,
+  /// leaves the PCs that are not connected alone: they are asked when they
+  /// connect. Nothing is asked, and no PC gets an error, while no PC is
+  /// paired or the background service is stopped.
+  Future<void> refreshOutbox({bool quiet = false}) async {
+    if (pcs.isEmpty) return;
+    if (!await _isRunning()) {
+      if (_outboxErrors.isNotEmpty) {
+        _outboxErrors.clear();
+        notifyListeners();
+      }
+      return;
+    }
+    await Future.wait([
+      for (final pc in pcs)
+        if (!quiet || status[pc.id] == PcStatus.connected) _outboxAsks[pc.id] ??= _askOutbox(pc.id),
+    ]);
+  }
+
+  Future<void> _askOutbox(String pcId) async {
+    final seq = _outboxAskSeq[pcId] = (_outboxAskSeq[pcId] ?? 0) + 1;
+    bool newest() => _outboxAskSeq[pcId] == seq;
+    try {
+      final r = await policy(pcId, 'get_outbox', {}, timeout: const Duration(seconds: 10));
+      if (!pcs.any((pc) => pc.id == pcId)) return; // unpaired meanwhile
+      if (r['ok'] == true) {
+        final items = <OutboxItem>[];
+        for (final raw in r['items'] is List ? r['items'] as List : const <dynamic>[]) {
+          if (raw is! Map) continue;
+          var item = OutboxItem.fromJson(Map<String, dynamic>.from(raw));
+          if (item.id.isEmpty || item.removed) continue;
+          // A mark that is still on its way wins over what the PC said
+          // before it heard of it.
+          final change = _outboxChanges[outboxKey(pcId, item.id)];
+          if (change != null && change.shows.sent != item.sent) {
+            change.said = item;
+            item = _outboxItem(pcId, item.id) ?? item;
+          }
+          items.add(item);
+        }
+        _outbox[pcId] = items..sort(_newestOutboxFirst);
+        _outboxErrors.remove(pcId);
+        _outboxKnown = true;
+        _outboxChanged();
+      } else if (newest()) {
+        final error = '${r['error'] ?? 'No answer'}';
+        _outboxErrors[pcId] = error.startsWith('No answer') ? '$error. Is Mewo on Fire up to date on that PC?' : error;
+        notifyListeners();
+      }
+    } finally {
+      if (newest()) _outboxAsks.remove(pcId);
+    }
+  }
+
+  /// A live `outbox_item` of a PC: a new message, a changed one, or one
+  /// that left the list (`removed`).
+  void _onOutboxItem(Map<String, dynamic> msg) {
+    final raw = msg['item'];
+    final pcId = '${msg['pc_id']}';
+    if (raw is! Map || !pcs.any((pc) => pc.id == pcId)) return;
+    final item = OutboxItem.fromJson(Map<String, dynamic>.from(raw));
+    if (item.id.isEmpty) return;
+    final current = _outboxItem(pcId, item.id);
+    if (item.removed) {
+      if (current == null) return;
+      _dropOutbox(pcId, item.id);
+    } else {
+      final change = _outboxChanges[outboxKey(pcId, item.id)];
+      if (current != null && change != null && change.shows.sent != item.sent) {
+        // The list shows a newer tap already; this is from before the PC
+        // heard of it. Kept for the case that the PC refuses the tap.
+        change.said = item;
+        return;
+      }
+      if (current == item) return; // the PC confirming what is shown
+      _putOutbox(pcId, item);
+    }
+    _outboxChanged();
+  }
+
+  /// Marks a message sent (or not sent) on its PC; '' or the error. The
+  /// list shows it at once and goes back when the PC does not take it.
+  Future<String> setOutboxSent(String pcId, String id, bool sent) async {
+    final before = _outboxItem(pcId, id);
+    if (before == null) return 'That message is no longer on the list';
+    final key = outboxKey(pcId, id);
+    final change = _OutboxChange(
+      before.withSentAt(sent ? DateTime.now().millisecondsSinceEpoch : 0),
+      _outboxChanges[key]?.confirmed ?? before,
+    );
+    _outboxChanges[key] = change;
+    _putOutbox(pcId, change.shows);
+    _outboxChanged();
+    final r = await policy(pcId, 'outbox_set', {'id': id, 'sent': sent}, timeout: const Duration(seconds: 10));
+    // When the message was tapped again meanwhile, that tap settles it.
+    final latest = identical(_outboxChanges[key], change);
+    if (latest) _outboxChanges.remove(key);
+    final current = _outboxItem(pcId, id);
+    if (r['ok'] == true) {
+      final raw = r['item'];
+      final item = raw is Map ? OutboxItem.fromJson(Map<String, dynamic>.from(raw)) : null;
+      // The newer tap goes back to this one when the PC refuses it.
+      if (!latest && item != null && item.id == id && !item.removed) _outboxChanges[key]?.confirmed = item;
+      if (latest && current != null && item != null && item.id == id && !item.removed && item != current) {
+        _putOutbox(pcId, item);
+        _outboxChanged();
+      }
+      // The PC said otherwise meanwhile, before or after this change: ask.
+      if (latest && change.said != null) _scheduleOutboxRefresh(const Duration(milliseconds: 400));
+      return '';
+    }
+    final error = '${r['error'] ?? 'No answer'}';
+    if (error == 'not_found') {
+      if (current != null) {
+        _dropOutbox(pcId, id);
+        _outboxChanged();
+      }
+      return 'That message is no longer on ${pcNameFor(pcId)}';
+    }
+    if (latest && current != null) {
+      final said = change.said;
+      if (said != null) {
+        _putOutbox(pcId, said);
+        _outboxChanged();
+      } else if (identical(current, change.shows)) {
+        _putOutbox(pcId, change.confirmed);
+        _outboxChanged();
+      }
+    }
+    return error;
+  }
+
+  /// Takes a message off its PC's list for good; '' or the error.
+  Future<String> removeOutbox(String pcId, String id) async {
+    final r = await policy(pcId, 'outbox_remove', {'id': id}, timeout: const Duration(seconds: 10));
+    final error = r['ok'] == true ? '' : '${r['error'] ?? 'No answer'}';
+    // `not_found`: the PC dropped it already, which is what was asked.
+    if (error.isNotEmpty && error != 'not_found') return error;
+    if (_outboxItem(pcId, id) != null) {
+      _dropOutbox(pcId, id);
+      _outboxChanged();
+    }
+    return '';
+  }
+
+  int _clientSeq = 0;
+
+  /// Never the same twice, also for two PCs asked in the same microsecond:
+  /// an answer goes to the request with its id.
+  String _clientId() =>
+      '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${(_clientSeq++ % 36).toRadixString(36)}';
 
   /// A policy frame to [pcId], answered by its `*_result`. The map has
   /// `ok` and, when false, `error`.
@@ -1320,6 +1629,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     pcs = <PairedPc>[...pcs.where((p) => p.id != pc.id), pc];
     await Store.savePcs(pcs);
     status[pc.id] = PcStatus.connecting;
+    _pruneOutbox();
     notifyListeners();
     if (await _isRunning()) {
       _send('reload');
@@ -1339,6 +1649,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     pcs = pcs.where((p) => p.id != id).toList();
     await Store.savePcs(pcs);
     status.remove(id);
+    _pruneOutbox();
     notifyListeners();
     _applyKeepAlive();
     if (!await _isRunning()) return;

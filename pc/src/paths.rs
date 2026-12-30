@@ -22,9 +22,12 @@ pub fn state_dir() -> PathBuf {
 /// v3.1: true on the daemon's first start after the computer restarted
 /// (the boot it remembers in `<state>/boot` is not this one). False when
 /// it cannot tell: the first run, or a system that does not say.
+/// On a Mac the boot is `kern.bootsessionuuid`, not `kern.boottime`: that
+/// time moves a little whenever the clock is corrected, which looked like a
+/// restart and closed every session at work.
 pub fn restarted_since_last_start() -> bool {
     let now = if cfg!(target_os = "macos") {
-        std::process::Command::new("sysctl").args(["-n", "kern.boottime"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+        std::process::Command::new("sysctl").args(["-n", "kern.bootsessionuuid"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
     } else {
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_default()
     };
@@ -37,7 +40,13 @@ pub fn restarted_since_last_start() -> bool {
         let _ = std::fs::create_dir_all(state_dir());
         let _ = std::fs::write(&file, &now);
     }
-    !before.is_empty() && before != now
+    another_boot(&before, &now)
+}
+
+/// Is `now` another boot than the one remembered? A `{ sec = …` time, kept
+/// by a Mewo from before, cannot be compared: no.
+fn another_boot(before: &str, now: &str) -> bool {
+    !before.is_empty() && !before.starts_with('{') && before != now
 }
 
 pub fn config_file() -> PathBuf {
@@ -66,6 +75,11 @@ pub fn sessions_file() -> PathBuf {
 
 pub fn console_file() -> PathBuf {
     state_dir().join("console.json")
+}
+
+/// v4.3: the messages to send (outbox.rs).
+pub fn outbox_file() -> PathBuf {
+    state_dir().join("outbox.json")
 }
 
 /// `/tmp/mewo-on-fire-$USER.sock`
@@ -234,4 +248,19 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> 
     }
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::another_boot;
+
+    #[test]
+    fn only_another_boot_is_a_restart() {
+        let (a, b) = ("7D8EBA00-1AF6-48CD-8497-889FF3E2B7E9", "0C1B6F52-93D4-4E0A-A7B1-5D2F8E6C4A10");
+        assert!(another_boot(a, b));
+        assert!(!another_boot(a, a));
+        // The first run, and a time kept by an older Mewo.
+        assert!(!another_boot("", a));
+        assert!(!another_boot("{ sec = 1797641870, usec = 964155 } Sat Dec 19 03:57:50 2026", a));
+    }
 }

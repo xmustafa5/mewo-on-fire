@@ -284,6 +284,8 @@ struct SessionRow: View {
     switch session.state {
     case "working": return ("Working", "arrow.triangle.2.circlepath", .blue)
     case "waiting": return ("Needs you", "exclamationmark.circle.fill", .orange)
+    case _ where session.outcome == "failed": return ("Failed", "xmark.octagon.fill", .red)
+    case _ where session.outcome == "stopped": return ("Stopped", "stop.circle.fill", .gray)
     case "ended": return ("Closed", "stop.circle", .gray)
     default: return ("Finished", "checkmark.circle.fill", .green)
     }

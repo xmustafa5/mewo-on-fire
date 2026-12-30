@@ -451,6 +451,12 @@ pub struct PlanSession {
     pub pr_state: String,
     pub pr_url: String,
     pub pr_number: u64,
+    /// The matched pull request's branch and merge time, and whether the
+    /// plan itself names it (not only its title or text).
+    pub pr_branch: String,
+    pub pr_merged_at: String,
+    pub pr_in_plan: bool,
+    pub pr_draft: bool,
     pub warnings: Vec<String>,
 }
 
@@ -930,6 +936,8 @@ fn repo_in(text: &str) -> Option<String> {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .collect();
+        // "Work in code/x." ends a sentence: the full stop is not the name's.
+        let name = name.trim_end_matches('.');
         if !name.is_empty() && name != "README.md" {
             return Some(format!("code/{name}"));
         }
@@ -1126,7 +1134,11 @@ pub fn app_display(ws: &Path, app: &str) -> String {
 /// (`{App}_{Feature}_PRD_V…`), else the app's own (`{App}_App_PRD_V…`),
 /// since a full-app PRD covers its features (policy 5.2).
 pub fn prd_file(ws: &Path, app: &str, slug: &str, named: &str, pick: &str) -> Option<(PathBuf, u32, u32, &'static str)> {
-    let all = all_prds(ws);
+    prd_among(&all_prds(&product_docs(ws)), ws, app, slug, named, pick)
+}
+
+/// `prd_file` among PRDs already read (`all_prds`).
+fn prd_among(all: &[Prd], ws: &Path, app: &str, slug: &str, named: &str, pick: &str) -> Option<(PathBuf, u32, u32, &'static str)> {
     // v2.2: the family the feature was pointed at, its newest version.
     let pick_l = pick.trim().to_ascii_lowercase();
     if !pick_l.is_empty() {
@@ -1206,6 +1218,11 @@ fn newest_in(dir: &Path, prefix: &str, marker: &str) -> Option<(PathBuf, u32)> {
 /// `{App}_Brief_V….md` in the `Brief/` folder beside the PRD's `PRD/`
 /// folder, else one named after the app anywhere under torch-product.
 pub fn brief_file(ws: &Path, app: &str, prd: Option<&Path>) -> Option<(PathBuf, u32)> {
+    brief_among(&product_docs(ws), ws, app, prd)
+}
+
+/// `brief_file` among documents already read (`product_docs`).
+fn brief_among(docs: &[PathBuf], ws: &Path, app: &str, prd: Option<&Path>) -> Option<(PathBuf, u32)> {
     if let Some(dir) = prd.and_then(|p| p.parent()).and_then(|d| d.parent()).map(|d| d.join("Brief")) {
         if let Some(found) = newest_in(&dir, "", "_brief_v") {
             return Some(found);
@@ -1214,17 +1231,17 @@ pub fn brief_file(ws: &Path, app: &str, prd: Option<&Path>) -> Option<(PathBuf, 
     let app_l = app_display(ws, app).to_ascii_lowercase().replace(' ', "_").replace('&', "and");
     let needle = format!("{app_l}_brief_v");
     let mut best: Option<((u32, u32, u32), PathBuf)> = None;
-    walk_prds(&product_dir(ws), 0, &mut |path| {
+    for path in docs {
         let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if !name.starts_with(&needle) || name.contains("_draft") || path.components().any(|c| c.as_os_str() == "Working") {
-            return;
+            continue;
         }
         if let Some(v) = doc_version(&name, "_brief_v") {
             if best.as_ref().map(|(b, _)| v > *b).unwrap_or(true) {
-                best = Some((v, path.to_path_buf()));
+                best = Some((v, path.clone()));
             }
         }
-    });
+    }
     best.map(|((major, _, _), p)| (p, major))
 }
 
@@ -1276,14 +1293,24 @@ fn prd_facts(path: &Path) -> (String, bool, String) {
     (owner, no_page, track)
 }
 
-/// Every `…_PRD_V….md` under torch-product: `(path, lowercased name,
-/// major, minor, patch rank)`, newest first.
-fn all_prds(ws: &Path) -> Vec<(PathBuf, String, u32, u32, u32)> {
-    let mut all: Vec<(PathBuf, String, u32, u32, u32)> = Vec::new();
-    walk_prds(&product_dir(ws), 0, &mut |path| {
+/// Every `.md` under torch-product. Walking that folder is thousands of
+/// file reads: a caller with many features reads it once for all of them.
+fn product_docs(ws: &Path) -> Vec<PathBuf> {
+    let mut docs = Vec::new();
+    walk_prds(&product_dir(ws), 0, &mut |path| docs.push(path.to_path_buf()));
+    docs
+}
+
+/// A PRD: `(path, lowercased name, major, minor, patch rank)`.
+type Prd = (PathBuf, String, u32, u32, u32);
+
+/// Every `…_PRD_V….md` among the documents, newest first.
+fn all_prds(docs: &[PathBuf]) -> Vec<Prd> {
+    let mut all: Vec<Prd> = Vec::new();
+    for path in docs {
         let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         if !name.contains("_prd_v") {
-            return;
+            continue;
         }
         let ver = name.rsplit("_prd_v").next().unwrap_or("").trim_end_matches(".md");
         let mut it = ver.split('.');
@@ -1291,8 +1318,8 @@ fn all_prds(ws: &Path) -> Vec<(PathBuf, String, u32, u32, u32)> {
         let minor: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         // A third number when there is one; a suffix like `_delta` ranks below the plain file.
         let patch: u32 = it.next().and_then(|s| s.split('_').next()).and_then(|s| s.parse().ok()).map(|p: u32| if ver.contains('_') { p * 2 } else { p * 2 + 1 }).unwrap_or(1);
-        all.push((path.to_path_buf(), name, major, minor, patch));
-    });
+        all.push((path.clone(), name, major, minor, patch));
+    }
     all.sort_by_key(|(_, _, a, b, c)| std::cmp::Reverse((*a, *b, *c)));
     all
 }
@@ -1304,7 +1331,7 @@ pub fn prd_choices(ws: &Path, app: &str, pick: &str) -> Vec<Value> {
     let pick_l = pick.trim().to_ascii_lowercase();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<Value> = Vec::new();
-    for (p, n, a, _, _) in all_prds(ws) {
+    for (p, n, a, _, _) in all_prds(&product_docs(ws)) {
         let Some(i) = n.find("_prd_v") else { continue };
         if !seen.insert(n[..i].to_string()) {
             continue;
@@ -1514,7 +1541,12 @@ fn walk_prds(dir: &Path, depth: u8, f: &mut dyn FnMut(&Path)) {
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if p.is_dir() {
+        // The listing already says what an entry is; only a link needs a look.
+        let is_dir = match e.file_type() {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => p.is_dir(),
+        };
+        if is_dir {
             if !name.starts_with('.') && name != "Archived" && name != "node_modules" {
                 walk_prds(&p, depth + 1, f);
             }
@@ -1635,6 +1667,11 @@ pub fn features(ws: &Path) -> Vec<Feature> {
 
 fn read_features(ws: &Path) -> Vec<Feature> {
     let repos_by_app = app_repos(ws);
+    // Once for every feature: a walk per feature kept a core busy.
+    let docs = product_docs(ws);
+    let prds = all_prds(&docs);
+    let ws_refs = branch_refs(ws);
+    let mut repo_refs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut out = Vec::new();
     for app in apps(ws) {
         let features_dir = notebook(ws, &app).join("features");
@@ -1691,7 +1728,7 @@ fn read_features(ws: &Path) -> Vec<Feature> {
                 .unwrap_or(0);
             let named = plan.as_ref().map(|p| p.prd.clone()).unwrap_or_default();
             let pick = crate::flow::picked_prd(ws, &format!("{app}/{slug}"));
-            let prd_path = prd_file(ws, &app, &slug, &named, &pick);
+            let prd_path = prd_among(&prds, ws, &app, &slug, &named, &pick);
             let (prd, prd_signed, prd_source) = match &prd_path {
                 Some((path, major, _, source)) => (path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), prd_signed(path, *major), source.to_string()),
                 None => (String::new(), false, String::new()),
@@ -1700,7 +1737,7 @@ fn read_features(ws: &Path) -> Vec<Feature> {
             fn fname(p: &Path) -> String {
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             }
-            let (brief, brief_signed) = match brief_file(ws, &app, prd_path.as_ref().map(|(p, _, _, _)| p.as_path())) {
+            let (brief, brief_signed) = match brief_among(&docs, ws, &app, prd_path.as_ref().map(|(p, _, _, _)| p.as_path())) {
                 Some((p, major)) => (fname(&p), self::prd_signed(&p, major)),
                 None => (String::new(), false),
             };
@@ -1772,8 +1809,9 @@ fn read_features(ws: &Path) -> Vec<Feature> {
             .map(|f| mtime(&dir.join(f)))
             .max()
             .unwrap_or(0);
-            let sync = sync_state(ws, &branch);
-            let branches: Vec<String> = fetched.iter().filter(|r| git(&ws.join(r), &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some()).cloned().collect();
+            let sync = sync_state(&ws_refs, ws, &branch);
+            let head = format!("refs/heads/{branch}");
+            let branches: Vec<String> = fetched.iter().filter(|r| repo_refs.entry(r.to_string()).or_insert_with(|| branch_refs(&ws.join(r))).contains(&head)).cloned().collect();
             let mut f = Feature {
                 sync,
                 branches,
@@ -1971,6 +2009,10 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
             })
         });
         if let Some(pr) = pr {
+            ps.pr_in_plan = !ps.pr.is_empty() && s(pr, "url") == ps.pr.trim_matches(|c| c == '<' || c == '>');
+            ps.pr_branch = s(pr, "branch");
+            ps.pr_draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false);
+            ps.pr_merged_at = s(pr, "merged_at");
             ps.pr_state = s(pr, "state").to_ascii_lowercase();
             ps.pr_url = s(pr, "url");
             ps.pr_number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
@@ -1983,7 +2025,7 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
         ps.running = live.iter().any(|x| matches!(x.state.as_str(), "working" | "waiting"));
         ps.live = live
             .iter()
-            .map(|x| json!({"id": x.id, "short": x.short, "state": x.state, "model": x.model, "tier": x.tier, "title": x.title, "desktop": x.desktop}))
+            .map(|x| json!({"id": x.id, "short": x.short, "state": x.state, "outcome": x.outcome, "model": x.model, "tier": x.tier, "title": x.title, "desktop": x.desktop}))
             .collect();
         for x in &live {
             if x.tier != 0 && ps.tier != 0 && x.tier > ps.tier {
@@ -2002,8 +2044,9 @@ pub fn enrich(f: &mut Feature, sessions: &[Session], prs: &[Value]) {
             let mut g = PLAN_OVERLAY.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(map) = g.as_mut() {
                 let k = (f.key.clone(), ps.n);
-                if let Some(cell) = map.get(&k) {
-                    if status_word(cell) == status_word(&ps.status) {
+                if let Some((cell, file)) = map.get(&k) {
+                    // The working copy was pulled since: what it says is newer.
+                    if status_word(cell) == status_word(&ps.status) || *file != ps.status {
                         map.remove(&k);
                     } else {
                         ps.status = cell.clone();
@@ -2166,12 +2209,11 @@ pub fn sync_pull(ws: &Path, branch: &str) -> Result<(), String> {
 }
 
 /// Ahead / behind the remote for a branch, after the last fetch.
-pub fn sync_state(ws: &Path, branch: &str) -> Value {
-    if git(ws, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_none() {
+fn sync_state(refs: &HashSet<String>, ws: &Path, branch: &str) -> Value {
+    if !refs.contains(&format!("refs/heads/{branch}")) {
         return json!({"remote": false, "ahead": 0, "behind": 0, "local": false});
     }
-    let remote = git(ws, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).is_some();
-    if !remote {
+    if !refs.contains(&format!("refs/remotes/origin/{branch}")) {
         return json!({"remote": false, "ahead": 0, "behind": 0, "local": true});
     }
     let counts = git(ws, &["rev-list", "--left-right", "--count", &format!("origin/{branch}...{branch}")]).unwrap_or_default();
@@ -2179,6 +2221,14 @@ pub fn sync_state(ws: &Path, branch: &str) -> Value {
     let behind: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let ahead: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     json!({"remote": true, "ahead": ahead, "behind": behind, "local": true})
+}
+
+/// Every branch of a repository, its own and origin's, as full ref names:
+/// one git call, where asking for each branch in turn is one call each.
+fn branch_refs(repo: &Path) -> HashSet<String> {
+    git(repo, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"])
+        .map(|t| t.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Commits the files on the feature branch and pushes them: the commit's
@@ -2437,10 +2487,23 @@ pub fn status_word(cell: &str) -> String {
     cell.split(':').next().unwrap_or("").trim().to_ascii_lowercase()
 }
 
+/// What the daemon writes after a session's third attempt.
+pub const NO_PULL_REQUEST: &str = "three attempts without a pull request";
+
+/// The Status cell says Blocked: "Blocked: no key", "**Blocked** (question 4)".
+pub fn says_blocked(cell: &str) -> bool {
+    cell.trim_start_matches(|c: char| !c.is_alphanumeric()).get(..7).is_some_and(|w| w.eq_ignore_ascii_case("blocked"))
+}
+
 /// v3.3: what the plan's Status cell should be changed to so it follows
 /// GitHub (`effective`), by the status word only; None when it already does.
 pub fn status_to_write(cell: &str, effective: &str) -> Option<&'static str> {
     let word = status_word(cell);
+    // An open pull request does not unblock a session. Only what the daemon
+    // itself wrote for want of one is over with it.
+    if effective == "review" && says_blocked(cell) && !cell.contains(NO_PULL_REQUEST) {
+        return None;
+    }
     match effective {
         "merged" if word != "merged" => Some("Merged"),
         "review" if word != "in review" && word != "merged" => Some("In review"),
@@ -2450,13 +2513,15 @@ pub fn status_to_write(cell: &str, effective: &str) -> Option<&'static str> {
 
 /// Statuses the daemon committed that the working copy may not show yet (it
 /// is pulled by people and sessions, never by the daemon): feature key and
-/// session number → the cell committed. `enrich` reads them until the
-/// working copy shows the same status word.
-static PLAN_OVERLAY: Mutex<Option<HashMap<(String, u32), String>>> = Mutex::new(None);
+/// session number → the cell committed, and the working copy's cell then.
+/// `enrich` reads them until the working copy's cell changes: kept longer,
+/// they would hide a Blocked that the session wrote after them.
+type Overlay = HashMap<(String, u32), (String, String)>;
+static PLAN_OVERLAY: Mutex<Option<Overlay>> = Mutex::new(None);
 
-fn overlay_set(key: &str, n: u32, cell: &str) {
+fn overlay_set(key: &str, n: u32, cell: &str, file: &str) {
     let mut g = PLAN_OVERLAY.lock().unwrap_or_else(|p| p.into_inner());
-    g.get_or_insert_with(HashMap::new).insert((key.to_string(), n), cell.to_string());
+    g.get_or_insert_with(HashMap::new).insert((key.to_string(), n), (cell.to_string(), file.to_string()));
 }
 
 /// The plan's text with session `n`'s Status cell set to `cell`, and its
@@ -2566,19 +2631,36 @@ pub fn commit_on_branch(ws: &Path, branch: &str, file: &str, message: &str, edit
 /// v3.3 it is a commit on the feature branch (`commit_on_branch`), never an
 /// edit of the workspace's working copy.
 pub fn set_plan_status(ws: &Path, key: &str, n: u32, status: &str, pr: &str) -> Result<Value, String> {
+    write_plan_status(ws, key, n, status, pr, false)
+}
+
+/// The daemon's own correction (`status_to_write`): the branch may already
+/// say Blocked while the working copy does not yet. "In review" never
+/// replaces that; it is taken over instead.
+pub fn follow_plan_status(ws: &Path, key: &str, n: u32, status: &str, pr: &str) -> Result<Value, String> {
+    write_plan_status(ws, key, n, status, pr, true)
+}
+
+fn write_plan_status(ws: &Path, key: &str, n: u32, status: &str, pr: &str, follow: bool) -> Result<Value, String> {
     let f = find_feature(ws, key).ok_or_else(|| format!("No feature {key}"))?;
     let plan = f.plan.as_ref().ok_or_else(|| "This feature has no session plan".to_string())?;
     let word = status_word(status);
     let cell = if !pr.is_empty() && !status.contains(':') && (word == "merged" || word == "in review") { format!("{}: {pr}", status.trim()) } else { status.trim().to_string() };
     let prev = std::cell::RefCell::new(String::new());
     let commit = commit_on_branch(ws, &f.branch, &plan.file, &format!("records({}): Session {n} {}", f.app, status.trim()), |text| {
-        plan_with_status(text, n, &cell, pr).map(|(out, was)| {
-            *prev.borrow_mut() = was;
-            out
-        })
+        let (out, was) = plan_with_status(text, n, &cell, pr)?;
+        let keep = follow && word == "in review" && status_to_write(&was, "review").is_none();
+        *prev.borrow_mut() = was;
+        (!keep).then_some(out)
     })?;
+    let file = plan.sessions.iter().find(|s| s.n == n).map(|s| s.status.clone()).unwrap_or_default();
+    if commit.is_none() && says_blocked(&prev.borrow()) {
+        overlay_set(key, n, &prev.borrow(), &file);
+        invalidate();
+        return Ok(json!({"ok": true, "file": plan.file, "committed": false, "note": "the branch says Blocked"}));
+    }
     // Shown at once, whatever the working copy says until it is pulled.
-    overlay_set(key, n, &cell);
+    overlay_set(key, n, &cell, &file);
     invalidate();
     let Some(hash) = commit else {
         return Ok(json!({"ok": true, "file": plan.file, "committed": false, "note": "origin already had it"}));
@@ -2895,6 +2977,20 @@ pub fn session_warning(cwd: &str) -> Option<String> {
 mod plan_status_tests {
     use super::*;
 
+    #[test]
+    fn a_blocked_that_the_working_copy_shows_later_is_not_hidden() {
+        let key = "test/overlay-blocked";
+        let shown = |file: &str| {
+            let mut f = Feature { key: key.to_string(), plan: Some(Plan { sessions: vec![PlanSession { n: 19, status: file.to_string(), ..Default::default() }], ..Default::default() }), ..Default::default() };
+            enrich(&mut f, &[], &[]);
+            f.plan.unwrap().sessions[0].status.clone()
+        };
+        overlay_set(key, 19, "In progress", "Not started");
+        assert_eq!(shown("Not started"), "In progress");
+        assert_eq!(shown("Blocked: waits for #525"), "Blocked: waits for #525");
+        assert_eq!(shown("Not started"), "Not started");
+    }
+
     const PLAN: &str = "# Plan\n\n## Order\n\n| # | Session | Level | Tier | Depends on | Owner | Status |\n|---|---|---|---|---|---|---|\n| 16 | FE · Wallpaper | Build | 2 | 8 | Mustafa.M | Merged: https://github.com/o/r/pull/26 |\n| 17 | FE · Domains | Build | 2 | 8 | Mustafa.M | Merged: https://github.com/o/r/pull/31, review follow-up https://github.com/o/r/pull/35 |\n| 18 | FE · DNS | Build | 2 | 8 | Mustafa.M | In review: https://github.com/o/r/pull/30 |\n| 26 | FE · Notifications | Build | 2 | 8 | Mustafa.M | Not started |\n\n## Session 17: FE · Domains\n\n**Pull request:** https://github.com/o/r/pull/31; review follow-up https://github.com/o/r/pull/35\n\n## Session 26: FE · Notifications\n\n**Pull request:**\r\n\r\nDone when: tests pass.\n";
 
     #[test]
@@ -2915,6 +3011,12 @@ mod plan_status_tests {
         assert_eq!(status_to_write("In progress", "merged"), Some("Merged"));
         assert_eq!(status_to_write("In progress", "review"), Some("In review"));
         assert_eq!(status_to_write("Not started", "ready"), None);
+        // Blocked stays while the pull request is open, unless it was for want of one.
+        for cell in ["Blocked", "Blocked: waits for #525", "**Blocked** (question 4)"] {
+            assert_eq!(status_to_write(cell, "review"), None, "{cell}");
+            assert_eq!(status_to_write(cell, "merged"), Some("Merged"), "{cell}");
+        }
+        assert_eq!(status_to_write(&format!("Blocked: {NO_PULL_REQUEST}"), "review"), Some("In review"));
         // Every row of the plan above, as GitHub sees it: nothing to write.
         for (cell, effective) in [("Merged: https://github.com/o/r/pull/26", "merged"), ("In review: https://github.com/o/r/pull/30", "review"), ("Not started", "ready")] {
             assert_eq!(status_to_write(cell, effective), None, "{cell}");
@@ -3010,5 +3112,18 @@ mod git_tests {
             .min()
             .unwrap();
         assert!(fastest < Duration::from_millis(20), "{fastest:?}");
+    }
+}
+
+#[cfg(test)]
+mod repo_in_tests {
+    use super::repo_in;
+
+    #[test]
+    fn leaves_the_full_stop_out() {
+        assert_eq!(repo_in("Work in code/torch-core-backend. If git").as_deref(), Some("code/torch-core-backend"));
+        assert_eq!(repo_in("code/Contact-Center/CLAUDE.md").as_deref(), Some("code/Contact-Center"));
+        assert_eq!(repo_in("see code/my.repo, then").as_deref(), Some("code/my.repo"));
+        assert_eq!(repo_in("code/... and code/x.").as_deref(), Some("code/x"));
     }
 }

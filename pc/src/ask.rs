@@ -4,6 +4,8 @@
 //! unless a phone answered. The original `tool_input` and
 //! `permission_suggestions` never leave this process: the decision is built
 //! here from the hook input + the phone's answer.
+//! v4.2: the Mewo console answers as a phone does, and its answer comes back
+//! here the same way (checked by the daemon first, requests.rs).
 //!
 //! Claude Code does not kill the hook when the prompt is answered on the PC,
 //! so a transcript watcher thread exits the process (silently) once the
@@ -14,7 +16,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -28,6 +30,15 @@ pub const MAX_DETAIL_CHARS: usize = 4000;
 const MAX_SNIPPET_CHARS: usize = 1500;
 /// Bounds sending the request; the reply itself is awaited without a timeout.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A daemon that goes away while it holds a prompt (a restart, `mewo install`)
+/// is asked again: how long, how often, and how long a connection must have
+/// lasted to count as a daemon at work. The window also gives the phones and
+/// the console the time to come back.
+const AGAIN: Again = Again { window: Duration::from_secs(60), delay: Duration::from_secs(1), held: Duration::from_secs(5) };
+/// Connections dropped sooner than `held`, one after another, before the hook
+/// gives up: a daemon that falls over this very prompt must not send it to the
+/// phones again and again.
+const MAX_QUICK_LOSSES: u32 = 3;
 const DEFAULT_DENY_MESSAGE: &str = "Denied from phone (Mewo on Fire)";
 const DEFAULT_REJECT_MESSAGE: &str = "Plan rejected from phone (Mewo on Fire)";
 /// Transcript watcher: how much of the transcript tail is searched for the
@@ -76,7 +87,7 @@ fn try_run() -> Option<String> {
     // v3.6: so does a VS Code session: its prompt is on screen already.
     let wait = hook_input.get("mewo_wait_for_phone").and_then(Value::as_bool) == Some(true)
         || prompt_shown_beside_hook();
-    let resp = ask_daemon(&request, str_of(&hook_input, "agent_id"), wait).ok()?;
+    let resp = ask_daemon(&request, str_of(&hook_input, "agent_id"), wait)?;
     let answer = reply_answer(&resp)?;
     let output = hook_output(&hook_input, answer)?;
     serde_json::to_string(&output).ok()
@@ -85,17 +96,88 @@ fn try_run() -> Option<String> {
 /// True when Claude Code shows this session's prompt on the PC without waiting
 /// for this hook, so the hook can wait for a phone as long as it likes
 /// (verified on the VS Code extension 2.1.318, PROTOCOL.md v3.6). A terminal
-/// session is left out: it must get its answer back at once.
+/// session is left out: with no phone connected it gets its answer back at
+/// once, unless a console window is on screen (v4.2); a prompt the daemon
+/// keeps only for the console comes back as soon as the console goes away
+/// (control.rs `handle_ask`).
 fn prompt_shown_beside_hook() -> bool {
     std::env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() == Ok("claude-vscode")
 }
 
-/// Send `{"cmd":"ask"}` and block (no read timeout) until the daemon replies.
-/// `agent_id` (private, never forwarded to phones) is set for prompts from a
-/// subagent.
-pub fn ask_daemon(request: &Value, agent_id: &str, wait: bool) -> Result<Value> {
+/// Send `{"cmd":"ask"}` and block (no read timeout) until the daemon replies,
+/// through its restarts. `agent_id` (private, never forwarded to phones) is
+/// set for prompts from a subagent.
+fn ask_daemon(request: &Value, agent_id: &str, wait: bool) -> Option<Value> {
+    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default();
+    through_restarts(|again| send_ask(request, agent_id, wait, &entrypoint, again), &AGAIN)
+}
+
+struct Again {
+    window: Duration,
+    delay: Duration,
+    held: Duration,
+}
+
+/// The reply to `ask`, asked again when the daemon went away while it had the
+/// prompt (`ask` is told so with true). None at once when no daemon was there
+/// to begin with, and once `window` is over. The transcript watcher ends the
+/// process when the prompt is answered on the PC meanwhile.
+fn through_restarts(mut ask: impl FnMut(bool) -> Result<Value>, t: &Again) -> Option<Value> {
+    let mut give_up_at: Option<Instant> = None;
+    let mut quick_losses = 0;
+    loop {
+        let asked = Instant::now();
+        let reply = ask(give_up_at.is_some());
+        let held = asked.elapsed() >= t.held;
+        match reply {
+            // Just after a restart the phones and the console are not back
+            // yet: "nobody here" is not the last word.
+            Ok(resp) if give_up_at.is_some() && str_of(&resp, "error") == "no_devices" => {}
+            Ok(resp) => return Some(resp),
+            Err(e) if went_away(&e) => {
+                quick_losses = if held { 0 } else { quick_losses + 1 };
+                if quick_losses >= MAX_QUICK_LOSSES {
+                    return None;
+                }
+            }
+            // Not up (yet).
+            Err(_) => {
+                give_up_at?;
+            }
+        }
+        if held {
+            give_up_at = None;
+        }
+        let deadline = *give_up_at.get_or_insert_with(|| Instant::now() + t.window);
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(t.delay);
+    }
+}
+
+/// True when the daemon took the connection and then dropped it without a
+/// reply, unlike one that is not running.
+fn went_away(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    match e.downcast_ref::<std::io::Error>() {
+        Some(io) => matches!(io.kind(), BrokenPipe | ConnectionReset | UnexpectedEof),
+        // The connection closed with no reply, or in the middle of one.
+        None => true,
+    }
+}
+
+/// `ask` once, for a given `entrypoint` (v4.2): how Claude Code runs the
+/// session (`cli`, `claude-vscode`, `sdk-cli`, … or empty). The daemon does
+/// not keep a headless session's prompt for the console alone.
+pub fn ask_daemon_from(request: &Value, agent_id: &str, wait: bool, entrypoint: &str) -> Result<Value> {
+    send_ask(request, agent_id, wait, entrypoint, false)
+}
+
+/// `again`: a daemon that went away had this prompt, so it is open on the PC.
+fn send_ask(request: &Value, agent_id: &str, wait: bool, entrypoint: &str, again: bool) -> Result<Value> {
     control::request_blocking(
-        &json!({"cmd": "ask", "request": request, "agent_id": agent_id, "wait": wait}),
+        &json!({"cmd": "ask", "request": request, "agent_id": agent_id, "wait": wait, "entrypoint": entrypoint, "again": again}),
         WRITE_TIMEOUT,
     )
 }
@@ -703,4 +785,105 @@ fn is_prompt(v: &Value) -> bool {
         let text = text.trim();
         !text.is_empty() && !text.starts_with("<task-notification>")
     })
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use anyhow::Context;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+    const T: Again = Again { window: Duration::from_millis(150), delay: Duration::from_millis(5), held: Duration::from_millis(40) };
+
+    fn dropped() -> Result<Value> {
+        anyhow::bail!("empty response from daemon")
+    }
+    fn not_up() -> Result<Value> {
+        Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)).context("connecting to the socket")
+    }
+    fn nobody() -> Result<Value> {
+        Ok(json!({"ok": false, "error": "no_devices"}))
+    }
+    fn answer() -> Result<Value> {
+        Ok(json!({"ok": true, "answer": {"action": "allow"}}))
+    }
+
+    /// The reply, and what `again` was at each ask.
+    fn run(mut step: impl FnMut(usize) -> Result<Value>) -> (Option<Value>, Vec<bool>) {
+        let mut asks = Vec::new();
+        let got = through_restarts(
+            |again| {
+                asks.push(again);
+                step(asks.len())
+            },
+            &T,
+        );
+        (got, asks)
+    }
+
+    #[test]
+    fn a_prompt_comes_back_after_a_restart() {
+        // Held, the daemon goes, is not up yet, is up with no phone yet, and then answers.
+        let (got, asks) = run(|n| match n {
+            1 => {
+                std::thread::sleep(MS(50));
+                dropped()
+            }
+            2 | 3 => not_up(),
+            4 | 5 => nobody(),
+            _ => answer(),
+        });
+        assert_eq!(got, answer().ok());
+        assert_eq!(asks, [false, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn a_prompt_just_asked_comes_back_too() {
+        let (got, asks) = run(|n| if n == 1 { dropped() } else { answer() });
+        assert_eq!((got, asks), (answer().ok(), vec![false, true]));
+    }
+
+    #[test]
+    fn without_a_restart_nothing_is_asked_twice() {
+        assert_eq!(run(|_| not_up()), (None, vec![false]));
+        assert_eq!(run(|_| nobody()), (nobody().ok(), vec![false]));
+        let cancelled = || Ok(json!({"ok": false, "error": "cancelled"}));
+        assert_eq!(run(|_| cancelled()), (cancelled().ok(), vec![false]));
+        // Nor is a prompt that was resolved after a restart.
+        assert_eq!(run(|n| if n == 1 { dropped() } else { cancelled() }), (cancelled().ok(), vec![false, true]));
+    }
+
+    #[test]
+    fn it_gives_up_when_nobody_comes_back() {
+        for gone in [not_up as fn() -> Result<Value>, nobody] {
+            let from = Instant::now();
+            assert_eq!(run(|n| if n == 1 { dropped() } else { gone() }).0, None);
+            assert!(from.elapsed() >= T.window);
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_falls_over_the_prompt_is_left_alone() {
+        let (got, asks) = run(|_| dropped());
+        assert_eq!((got, asks.len()), (None, MAX_QUICK_LOSSES as usize));
+        // Restarts hours apart are not that: each one held the prompt.
+        let (got, asks) = run(|n| {
+            if n > 8 {
+                return answer();
+            }
+            std::thread::sleep(MS(45));
+            dropped()
+        });
+        assert_eq!((got, asks.len()), (answer().ok(), 9));
+    }
+
+    #[test]
+    fn a_dropped_connection_is_told_from_a_daemon_that_is_not_there() {
+        assert!(went_away(&dropped().unwrap_err()));
+        assert!(went_away(&std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()));
+        assert!(!went_away(&not_up().unwrap_err()));
+        assert!(!went_away(&std::io::Error::from(std::io::ErrorKind::NotFound).into()));
+        // A daemon that hangs.
+        assert!(!went_away(&std::io::Error::from(std::io::ErrorKind::WouldBlock).into()));
+    }
 }

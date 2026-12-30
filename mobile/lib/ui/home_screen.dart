@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../app_state.dart';
 import 'history_tab.dart';
+import 'outbox_tab.dart';
 import 'pcs_tab.dart';
 import 'sessions_tab.dart';
 import 'settings_tab.dart';
@@ -13,7 +14,7 @@ import 'theme/flame.dart';
 import 'theme/glass.dart';
 import 'theme/motion.dart';
 
-/// The shell: the four tabs over the ember background, with the floating
+/// The shell: the five tabs over the ember background, with the floating
 /// glass tab bar. Tabs keep their state; the one in front fades in.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -25,7 +26,7 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _index = 0;
 
-  static const List<Widget> _tabs = <Widget>[PcsTab(), SessionsTab(), HistoryTab(), SettingsTab()];
+  static const List<Widget> _tabs = <Widget>[PcsTab(), SessionsTab(), OutboxTab(), HistoryTab(), SettingsTab()];
 
   @override
   void initState() {
@@ -58,6 +59,7 @@ class _HomeScreenState extends State<HomeScreen> {
         builder: (context, _) => EmberTabBar(
           index: _index,
           waiting: AppState.instance.waitingCount,
+          toSend: AppState.instance.outboxUnsent,
           onChanged: _select,
         ),
       ),
@@ -118,25 +120,65 @@ class _TabPageState extends State<_TabPage> with SingleTickerProviderStateMixin 
   }
 }
 
-/// Floating glass pill with four destinations; the lit segment slides to the
-/// chosen one, and Home carries the count of requests waiting for you.
+/// Floating glass pill with five destinations; the lit segment slides to the
+/// chosen one. Home carries the count of requests waiting for you, To send
+/// the count of messages not sent yet (v4.3).
 class EmberTabBar extends StatelessWidget {
-  const EmberTabBar({super.key, required this.index, required this.waiting, required this.onChanged});
+  const EmberTabBar({
+    super.key,
+    required this.index,
+    required this.waiting,
+    required this.toSend,
+    required this.onChanged,
+  });
 
   final int index;
   final int waiting;
+  final int toSend;
   final ValueChanged<int> onChanged;
+
+  static const int _homeTab = 0;
+  static const int _sendTab = 2;
 
   static const List<(IconData, IconData, String)> _items = <(IconData, IconData, String)>[
     (Icons.space_dashboard_outlined, Icons.space_dashboard_rounded, 'Home'),
     (Icons.forum_outlined, Icons.forum_rounded, 'Sessions'),
+    (Icons.send_outlined, Icons.send_rounded, 'To send'),
     (Icons.history_rounded, Icons.history_rounded, 'History'),
     (Icons.tune_rounded, Icons.tune_rounded, 'Settings'),
   ];
 
+  /// The badge of tab [i]: its count, what a screen reader says of it, its
+  /// colour, and whether it pulses (only what Claude is waiting for does).
+  ({int count, String says, Color color, bool urgent}) _badge(int i) => switch (i) {
+        _homeTab => (count: waiting, says: '$waiting waiting for you', color: Ember.amber, urgent: true),
+        _sendTab => (
+            count: toSend,
+            says: toSend == 1 ? '1 message not sent yet' : '$toSend messages not sent yet',
+            color: Ember.mewoSoft,
+            urgent: false,
+          ),
+        _ => (count: 0, says: '', color: Ember.amber, urgent: false),
+      };
+
   /// Room the tabs need under their content so nothing hides behind the bar.
   static double bottomInset(BuildContext context) =>
       math.max(MediaQuery.paddingOf(context).bottom, 12) + 64 + 20;
+
+  Widget _item(int i) {
+    final badge = _badge(i);
+    return _TabItem(
+      icon: _items[i].$1,
+      activeIcon: _items[i].$2,
+      label: _items[i].$3,
+      selected: i == index,
+      badge: badge.count,
+      badgeSays: badge.says,
+      badgeColor: badge.color,
+      urgent: badge.urgent,
+      onTap: () => onChanged(i),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -171,17 +213,7 @@ class EmberTabBar extends StatelessWidget {
                   ),
                   Row(
                     children: [
-                      for (var i = 0; i < _items.length; i++)
-                        Expanded(
-                          child: _TabItem(
-                            icon: _items[i].$1,
-                            activeIcon: _items[i].$2,
-                            label: _items[i].$3,
-                            selected: i == index,
-                            badge: i == 0 ? waiting : 0,
-                            onTap: () => onChanged(i),
-                          ),
-                        ),
+                      for (var i = 0; i < _items.length; i++) Expanded(child: _item(i)),
                     ],
                   ),
                 ],
@@ -201,6 +233,9 @@ class _TabItem extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.badge,
+    required this.badgeSays,
+    required this.badgeColor,
+    required this.urgent,
     required this.onTap,
   });
 
@@ -208,7 +243,13 @@ class _TabItem extends StatelessWidget {
   final IconData activeIcon;
   final String label;
   final bool selected;
+
+  /// The count on the icon (none when 0), what a screen reader says of it,
+  /// its colour, and whether it pulses.
   final int badge;
+  final String badgeSays;
+  final Color badgeColor;
+  final bool urgent;
   final VoidCallback onTap;
 
   @override
@@ -217,7 +258,7 @@ class _TabItem extends StatelessWidget {
     return Semantics(
       button: true,
       selected: selected,
-      label: badge > 0 ? '$label, $badge waiting' : label,
+      label: badge > 0 ? '$label, $badgeSays' : label,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
@@ -249,16 +290,18 @@ class _TabItem extends StatelessWidget {
                     child: Breathe(
                       min: 0.75,
                       scale: 0.08,
+                      enabled: urgent,
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                         constraints: const BoxConstraints(minWidth: 18),
                         decoration: BoxDecoration(
-                          color: Ember.amber,
+                          color: badgeColor,
                           borderRadius: BorderRadius.circular(999),
-                          boxShadow: [BoxShadow(color: Ember.amber.withValues(alpha: 0.6), blurRadius: 10)],
+                          boxShadow: [BoxShadow(color: badgeColor.withValues(alpha: 0.6), blurRadius: 10)],
                         ),
                         child: Text(
-                          '$badge',
+                          // Capped, so the pill never grows over the whole icon.
+                          badge > 99 ? '99+' : '$badge',
                           textAlign: TextAlign.center,
                           style: const TextStyle(
                             color: Ember.bg,
@@ -281,7 +324,8 @@ class _TabItem extends StatelessWidget {
                 letterSpacing: 0.2,
                 color: color,
               ),
-              child: Text(label),
+              // One line whatever the width: five labels share a 320 dp phone.
+              child: Text(label, maxLines: 1, softWrap: false, overflow: TextOverflow.fade),
             ),
           ],
         ),

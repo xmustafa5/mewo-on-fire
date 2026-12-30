@@ -75,13 +75,38 @@ pub fn ready() -> Result<(), String> {
     Ok(())
 }
 
-/// The model for a plan tier: the account's default for Tier 1, Sonnet
+/// The model for a plan tier: the account's default for Tier 1, Opus
 /// for Tier 2, Haiku for Tier 3 (policy 9.1 moves a repeat one tier up).
 pub fn model_for(tier: u8) -> Option<&'static str> {
     match tier {
-        2 => Some("sonnet"),
+        2 => Some("opus"),
         3 => Some("haiku"),
         _ => None,
+    }
+}
+
+/// The models a person may pick for a feature's build sessions, by Claude
+/// Code's own aliases. The name goes into a session's script as it is, so
+/// nothing outside this list gets that far.
+pub const MODELS: [&str; 4] = ["opus", "fable", "sonnet", "haiku"];
+
+/// The model a build session starts on: the picked one, whatever the tier;
+/// with none picked (or one this build does not know), the tier's.
+pub fn pick_model(picked: &str, tier: u8) -> Option<&'static str> {
+    MODELS.iter().copied().find(|m| *m == picked).or_else(|| model_for(tier))
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::{model_for, pick_model};
+
+    #[test]
+    fn a_picked_model_wins_over_the_tier() {
+        for tier in 0..=3 {
+            assert_eq!(pick_model("sonnet", tier), Some("sonnet"));
+            assert_eq!(pick_model("", tier), model_for(tier));
+            assert_eq!(pick_model("opus; rm -rf ~", tier), model_for(tier));
+        }
     }
 }
 
@@ -107,8 +132,19 @@ pub fn spawn(folder: &str, prompt: &str, model: Option<&str>, tag: &str) -> Resu
     let log = dir.join(format!("{safe}-{}.log", now_ms()));
     let out = File::create(&log).map_err(|e| e.to_string())?;
     let err = File::create(log.with_extension("err")).map_err(|e| e.to_string())?;
-    let mut cmd = outliving(&bin);
-    cmd.current_dir(folder).arg("-p").arg(prompt).arg("--dangerously-skip-permissions").arg("--output-format").arg("text");
+    // As for a session in a window: it finds the run's conversation later (`reports::by_folder`).
+    let _ = fs::write(log.with_extension("prompt"), prompt);
+    // v4.6: with auto-continue on, `mewo headless` stands around the run: it
+    // resumes the same conversation after the internet dropped, under one pid.
+    let around = if crate::config::auto_continue() { std::env::current_exe().ok() } else { None };
+    let mut cmd = outliving(around.as_deref().unwrap_or(&bin));
+    cmd.current_dir(folder);
+    if around.is_some() {
+        cmd.arg("headless").arg(crate::reconnect::new_session_id()).arg(&bin).arg(prompt);
+    } else {
+        cmd.arg("-p").arg(prompt);
+    }
+    cmd.arg("--dangerously-skip-permissions").arg("--output-format").arg("text");
     if let Some(m) = model {
         cmd.arg("--model").arg(m);
     }
@@ -183,7 +219,7 @@ pub fn spawn_visible(folder: &str, prompt: &str, model: Option<&str>, tag: &str,
     let model_arg = model.map(|m| format!(" --model {m}")).unwrap_or_default();
     // The chat: JSON lines on stdin and stdout; the window sends the prompt and answers what asks.
     sh.push_str(&format!(
-        "if [ \"$1\" = chat ]; then\n  cd {} || exit 1\n  exec {} -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --dangerously-skip-permissions{}\nfi\n",
+        "if [ \"$1\" = chat ]; then\n  cd {} || exit 1\n  export MEWO_CHAT=1\n  exec {} -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --dangerously-skip-permissions{}\nfi\n",
         sq(folder),
         sq(&bin.to_string_lossy()),
         model_arg
@@ -192,10 +228,13 @@ pub fn spawn_visible(folder: &str, prompt: &str, model: Option<&str>, tag: &str,
     sh.push_str(COLOURS);
     sh.push('\n');
     sh.push_str(&format!("cd {} || exit 1\n", sq(folder)));
+    // Named, so the window, Claude Code's own list and the phone say which session of the plan it is.
+    let name_arg = info.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(" --name {}", sq(n))).unwrap_or_default();
     sh.push_str(&format!(
-        "exec {} --dangerously-skip-permissions{} \"$(cat {})\"\n",
+        "exec {} --dangerously-skip-permissions{}{} \"$(cat {})\"\n",
         sq(&bin.to_string_lossy()),
         model_arg,
+        name_arg,
         sq(&prompt_file.to_string_lossy())
     ));
     fs::write(&script, sh).map_err(|e| e.to_string())?;

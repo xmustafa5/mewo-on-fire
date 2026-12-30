@@ -1238,7 +1238,7 @@ class CcTaskHandler extends TaskHandler {
       case EventKind.needsInput:
         ch = _chNeedsInput;
         priority = fln.Priority.high;
-        title = '⏳ ${ev.project} needs input';
+        title = ev.failed ? '❌ ${ev.project} failed' : '⏳ ${ev.project} needs input';
         break;
       case EventKind.stop:
         ch = _chStop;

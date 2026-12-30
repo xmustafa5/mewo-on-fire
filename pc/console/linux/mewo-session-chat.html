@@ -260,13 +260,15 @@ function list(block) {
 }
 const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
 const isSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l || '');
+// The lines Claude writes for Mewo ([send]: a message to send, [next]: suggestions); no Markdown shows them.
+const isMark = (l) => /^\s*\[(send|next)\]:\s*#/.test(l);
 function md(src) {
   const lines = String(src).replace(/\r/g, '').split('\n'), out = []; let i = 0, m;
-  const blockStart = (l) => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || LIST.test(l) || /^\s*(---+|\*\*\*+)\s*$/.test(l);
+  const blockStart = (l) => /^\s*```/.test(l) || /^#{1,6}\s/.test(l) || /^\s*>/.test(l) || LIST.test(l) || isMark(l) || /^\s*(---+|\*\*\*+)\s*$/.test(l);
   while (i < lines.length) {
     const l = lines[i];
     if ((m = l.match(/^\s*```+\s*([^\s`]*)[^`]*$/))) { const buf = []; i++; while (i < lines.length && !/^\s*```+\s*$/.test(lines[i])) buf.push(lines[i++]); i++; out.push(codeBlock(buf.join('\n'), m[1])); continue; }
-    if (/^\s*$/.test(l)) { i++; continue; }
+    if (/^\s*$/.test(l) || isMark(l)) { i++; continue; }
     if ((m = l.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) { const n = Math.min(4, m[1].length); out.push(`<h${n}>${inline(m[2])}</h${n}>`); i++; continue; }
     if (/^\s*(---+|\*\*\*+)\s*$/.test(l)) { out.push('<hr>'); i++; continue; }
     if (/^\s*>/.test(l)) { const buf = []; while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, '')); out.push(`<blockquote>${md(buf.join('\n'))}</blockquote>`); continue; }
@@ -526,7 +528,7 @@ function fromWindow(ev) {
     const mine = S.models.find((m) => m.value === (S.model || 'default')); if (mine && mine.resolved) S.model = mine.resolved;
     paintChips();
   }
-  else if (ev.kind === 'resolved') { closeAsk(ev.request_id); if (ev.by === 'phone') addNote('Answered from your phone'); }
+  else if (ev.kind === 'resolved') { closeAsk(ev.request_id); if (ev.by === 'phone') addNote('Answered from your phone or the Mewo console'); }
   else if (ev.kind === 'files') { if (ev.q === mentionQ) showPop(ev.files.map((f) => ({ n: f, pick: () => insertMention(f) })), { head: ev.files.length ? '' : 'No file matches' }); }
   else if (ev.kind === 'translation') { TR.set(ev.id, ev.error ? { error: ev.error } : { questions: ev.questions }); if (trOpen && trOpen.id === ev.id) paintTr(); }
   else if (ev.kind === 'note') addNote(ev.text || '', ev.err ? 'err' : '');

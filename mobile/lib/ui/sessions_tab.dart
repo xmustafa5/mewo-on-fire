@@ -70,9 +70,11 @@ class _SessionsTabState extends State<SessionsTab> {
     if (sessions.isEmpty) return 'Nothing running yet';
     final working = sessions.where((e) => e.session.state == SessionState.working).length;
     final waiting = sessions.where((e) => e.session.state == SessionState.waiting).length;
+    final failed = sessions.where((e) => e.session.status == SessionState.failed).length;
     final parts = <String>[
       if (working > 0) '$working working',
       if (waiting > 0) '$waiting ${waiting == 1 ? 'needs' : 'need'} you',
+      if (failed > 0) '$failed failed',
       '${sessions.length} ${sessions.length == 1 ? 'session' : 'sessions'}',
     ];
     return parts.join(' · ');
@@ -242,7 +244,7 @@ class _SessionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = entry.session;
     final t = Theme.of(context).textTheme;
-    final heat = Ember.heatOf(s.state);
+    final heat = Ember.heatOf(s.status);
     final working = s.state == SessionState.working;
     final waiting = s.state == SessionState.waiting;
     final lit = working || waiting;
@@ -278,7 +280,7 @@ class _SessionCard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 10),
-                    HeatChip(state: s.state, compact: true),
+                    HeatChip(state: s.status, compact: true),
                   ],
                 ),
                 const SizedBox(height: 4),

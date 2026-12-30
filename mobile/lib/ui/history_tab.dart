@@ -254,7 +254,7 @@ class _HistoryTabState extends State<HistoryTab> {
                         delay: Motion.stagger(i),
                         child: _EventRow(
                           entry: h,
-                          icon: _iconFor(h.event.kind),
+                          icon: h.event.failed ? Icons.close_rounded : _iconFor(h.event.kind),
                           first: row.first,
                           last: row.last,
                           muted: state.settings.mutedProjects.contains(h.event.project),
@@ -315,7 +315,7 @@ class _EventRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final e = entry.event;
     final t = Theme.of(context).textTheme;
-    final color = Ember.eventColor(e.kind);
+    final color = e.failed ? Ember.danger : Ember.eventColor(e.kind);
     final text = e.text.replaceAll(RegExp(r'\s+'), ' ');
     return PressScale(
       onTap: onTap,

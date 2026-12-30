@@ -83,6 +83,9 @@ class Ember {
         return flame;
       case SessionState.waiting:
         return amber;
+      case SessionState.failed:
+        return danger;
+      case SessionState.stopped:
       case SessionState.ended:
         return ash;
       default:

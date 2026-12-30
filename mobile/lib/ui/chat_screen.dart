@@ -62,6 +62,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   /// "Open in VS Code" was tapped and the PC has not answered yet (v4.0).
   bool _opening = false;
+  bool _retrying = false; // Try again was tapped just now
 
   /// Request cards shown at the last update: key → answered from this phone.
   Map<String, bool> _cards = <String, bool>{};
@@ -228,6 +229,18 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     _scrollToBottomSoon();
     await _state.sendMessage(widget.pcId, widget.sessionId, text, images: images);
+  }
+
+  /// v4.8: tells a session that stopped on an error to go on. The button
+  /// goes away when the PC says that it works; until then, one message only.
+  Future<void> _tryAgain() async {
+    if (_retrying) return;
+    HapticFeedback.lightImpact();
+    setState(() => _retrying = true);
+    _scrollToBottomSoon();
+    await _state.sendMessage(widget.pcId, widget.sessionId, 'Try again');
+    await Future<void>.delayed(const Duration(seconds: 3));
+    if (mounted) setState(() => _retrying = false);
   }
 
   /// The start of [text] as a one-paragraph Markdown quote, so Claude sees
@@ -666,7 +679,7 @@ class _ChatScreenState extends State<ChatScreen> {
             AnimatedSwitcher(
               duration: Motion.base,
               transitionBuilder: fadeScaleTransition,
-              child: HeatChip(key: ValueKey<String>(session.state), state: session.state, compact: true),
+              child: HeatChip(key: ValueKey<String>(session.status), state: session.status, compact: true),
             ),
           GhostIconButton(icon: Icons.refresh_rounded, tooltip: 'Refresh', onPressed: _refresh),
         ],
@@ -1132,7 +1145,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final old = s == null && (_state.chatOf(widget.pcId, widget.sessionId)?.loaded ?? false);
     final canOpen = (s != null && s.ended) || old;
     if (s != null && s.ended) {
-      blocked = 'This session is closed.';
+      blocked = s.outcomeNote.isEmpty ? 'This session is closed.' : s.outcomeNote;
     } else if (old) {
       blocked = 'This session is not running.';
     } else if (s != null && s.readOnly) {
@@ -1145,12 +1158,19 @@ class _ChatScreenState extends State<ChatScreen> {
       } else if (_state.statusOf(widget.pcId) != PcStatus.connected) {
         hint = '$pcName is not connected — a message waits up to a minute for it.';
       } else if (s != null && s.state == SessionState.idle && !s.listening) {
-        hint = 'This session is not listening — run `mewo install` on the PC and '
-            'send one message from the PC first.';
+        // v4.4: Claude Code only listens after a turn that ended in order.
+        hint = s.outcomeNote.isNotEmpty
+            ? '${s.outcomeNote} Write in it on the PC to go on.'
+            : 'This session is not listening — run `mewo install` on the PC and '
+                'send one message from the PC first.';
+      } else if (s != null && s.state == SessionState.idle && s.outcome == SessionState.failed) {
+        // v4.8: it listens: a message, or Try again, wakes it.
+        hint = s.outcomeNote;
       } else if (s != null && (s.state == SessionState.working || s.state == SessionState.waiting)) {
         hint = 'Claude is busy — your message is queued until it finishes.';
       }
     }
+    final retry = blocked == null && !waiting && s != null && s.canRetry && _state.statusOf(widget.pcId) == PcStatus.connected;
     return GlassBar(
       border: const Border(top: BorderSide(color: Ember.line)),
       child: SafeArea(
@@ -1200,6 +1220,16 @@ class _ChatScreenState extends State<ChatScreen> {
                                   Expanded(
                                     child: Text(hint, style: t.labelSmall?.copyWith(color: Ember.text3)),
                                   ),
+                                  if (retry) ...[
+                                    const SizedBox(width: 8),
+                                    EmberButton(
+                                      label: 'Try again',
+                                      icon: Icons.refresh_rounded,
+                                      small: true,
+                                      busy: _retrying,
+                                      onPressed: _retrying ? null : _tryAgain,
+                                    ),
+                                  ],
                                 ],
                               ),
                             ),

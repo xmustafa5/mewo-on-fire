@@ -53,6 +53,14 @@ pub struct Config {
     /// hand in config.json; read each time a session opens.
     #[serde(default, skip_serializing_if = "is_false")]
     pub session_terminal: bool,
+    /// v4.3: do not ask Claude to mark the messages the user has to send to
+    /// other people (`mewo outbox off`, see outbox.rs). Asked unless set.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outbox_off: bool,
+    /// v4.6: tell a session that stopped because the internet dropped to
+    /// carry on once it is back (reconnect.rs). Off unless the user ticks it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_continue: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -170,6 +178,38 @@ pub fn set_suggestions(on: bool) -> Result<()> {
     save_config(&cfg)
 }
 
+/// v4.3: whether the hooks should ask Claude to mark the messages the user
+/// has to send (outbox.rs). On unless config.json says `outbox_off`, so
+/// also when the file is missing or unreadable. Read by the hooks on every
+/// prompt, so it only looks at the file (never creates it).
+pub fn outbox_enabled() -> bool {
+    !fs::read_to_string(paths::config_file())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+        .is_some_and(|cfg| cfg.outbox_off)
+}
+
+pub fn set_outbox(on: bool) -> Result<()> {
+    let mut cfg = load_or_create()?;
+    cfg.outbox_off = !on;
+    save_config(&cfg)
+}
+
+/// v4.6: carry on by itself after the internet dropped. Read when it
+/// matters, so a tick counts at once (never creates the file).
+pub fn auto_continue() -> bool {
+    fs::read_to_string(paths::config_file())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Config>(&text).ok())
+        .is_some_and(|cfg| cfg.auto_continue)
+}
+
+pub fn set_auto_continue(on: bool) -> Result<()> {
+    let mut cfg = load_or_create()?;
+    cfg.auto_continue = on;
+    save_config(&cfg)
+}
+
 pub fn set_work_hours(hours: &str, days: &[u8]) -> Result<()> {
     let mut cfg = load_or_create()?;
     cfg.work_hours = hours.trim().to_string();
@@ -241,6 +281,8 @@ pub fn load_or_create() -> Result<Config> {
                 work_hours: String::new(),
                 work_days: Vec::new(),
                 session_terminal: false,
+                outbox_off: false,
+                auto_continue: false,
             };
             save_config(&cfg)?;
             Ok(cfg)
@@ -329,4 +371,36 @@ pub fn save_devices(devices: &[Device]) -> Result<()> {
     let text = serde_json::to_string_pretty(devices)?;
     paths::write_atomic(&path, format!("{text}\n").as_bytes(), 0o600)
         .with_context(|| format!("writing {}", path.display()))
+}
+
+#[cfg(test)]
+mod auto_continue_tests {
+    use super::Config;
+
+    /// v4.6: off until it is ticked, also in a config.json from before.
+    #[test]
+    fn carrying_on_by_itself_is_off_until_ticked() {
+        let mut cfg: Config = serde_json::from_str("{\"pc_id\":\"0123456789abcdef\"}").expect("a config");
+        assert!(!cfg.auto_continue);
+        assert!(!serde_json::to_string(&cfg).expect("json").contains("auto_continue"));
+        cfg.auto_continue = true;
+        assert!(serde_json::to_string(&cfg).expect("json").contains("\"auto_continue\":true"));
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::Config;
+
+    /// v4.3: a config.json from before, or one that does not say, asks for
+    /// the messages to send; only "off" is written to the file.
+    #[test]
+    fn asking_for_messages_to_send_is_on_unless_the_file_says_off() {
+        let cfg: Config = serde_json::from_str("{\"pc_id\":\"0123456789abcdef\",\"name\":\"pc\",\"port\":47821}").expect("a config");
+        assert!(!cfg.outbox_off);
+        assert!(!serde_json::to_string(&cfg).expect("json").contains("outbox_off"));
+        let cfg: Config = serde_json::from_str("{\"outbox_off\":true}").expect("a config");
+        assert!(cfg.outbox_off);
+        assert!(serde_json::to_string(&cfg).expect("json").contains("\"outbox_off\":true"));
+    }
 }

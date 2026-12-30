@@ -1,7 +1,7 @@
 //! `mewo daemon`: shared state + startup/shutdown orchestration.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,12 +17,14 @@ use crate::requests::{self, AskReply, Request, Requests};
 use crate::sessions::{self, ListenStart, Meta, ScanResult, SendOutcome, Session, Sessions};
 use crate::store::{Event, Store};
 use crate::transcript::{self, ChatItem};
+use crate::outbox;
 use crate::peers;
 use crate::plane;
 use crate::policy;
+use crate::presence;
 use crate::flow;
 use crate::runner;
-use crate::{control, mdns, net, paths, prs, relay, server, uploads};
+use crate::{control, mdns, net, paths, prs, relay, reports, server, uploads};
 
 pub const PAIR_TTL: Duration = Duration::from_secs(300);
 const BROADCAST_CAPACITY: usize = 256;
@@ -30,6 +32,20 @@ const EXPIRE_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// While phones are connected, re-check changed transcripts this often
 /// (title, agents running → read_only).
 const SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+/// v4.4: a turn that failed longer ago is shown, not told: the phones hear
+/// of what just happened, not of what a daemon that was down finds.
+const FAILURE_FRESH_MS: u64 = 10 * 60 * 1000;
+/// v4.2: a console window counts as on screen for this long after it last
+/// said so (the Mac app says it every 2 s while its window shows).
+const CONSOLE_WINDOW_MS: u64 = 20_000;
+/// v4.3: how long after a reply finished (or its session ended) the
+/// transcript is read for the messages to send: Claude Code may still be
+/// writing the last lines when the hook runs (short in tests, which wait).
+const RESCAN_DELAY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+/// v4.3: the most the list of messages to send weighs as JSON in one reply,
+/// so that its frame stays under the relay's message limit (as
+/// ARTIFACT_CHUNK in server.rs).
+const OUTBOX_REPLY_BYTES: usize = 400_000;
 
 /// Everything pushed live to subscribed phones.
 #[derive(Debug, Clone)]
@@ -41,6 +57,8 @@ pub enum Push {
         by: &'static str,
     },
     Session(Session),
+    /// v4.3: a message to send that is new, changed, or removed (`removed`).
+    Outbox(outbox::Item),
 }
 
 /// What a new subscriber starts from (see subscribe_since).
@@ -58,9 +76,18 @@ pub struct AppState {
     store: Mutex<Store>,
     requests: Mutex<Requests>,
     sessions: Mutex<Sessions>,
+    /// v4.3: the messages the sessions asked the user to send (outbox.rs).
+    outbox: Mutex<outbox::Outbox>,
+    /// v4.3: the sessions whose transcript is read again in a moment
+    /// (`scan_soon`); true once another reply finished while it was read.
+    rescans: Mutex<HashMap<String, bool>>,
     tx: broadcast::Sender<Push>,
     pair_codes: Mutex<HashMap<String, Instant>>,
     pub connected: AtomicUsize,
+    /// v4.2: when a console window last said it is on screen (ms on the
+    /// steady clock, 0 = never). A prompt is kept for it as for a connected
+    /// phone.
+    pub console_seen: AtomicU64,
     /// Connected to the relay right now (see relay.rs).
     pub relay_up: AtomicBool,
     /// Pull requests by repository (prs.rs, v1.6).
@@ -197,6 +224,20 @@ async fn past_chat(session_id: &str, limit: usize) -> Option<(Session, Vec<ChatI
     .flatten()
 }
 
+/// v4.4: an event about `s` that no hook sent.
+fn session_event(s: &Session, kind: &str, detail: &str, message: &str) -> Event {
+    Event {
+        kind: kind.to_string(),
+        project: s.project.clone(),
+        cwd: s.cwd.clone(),
+        session: s.short.clone(),
+        session_id: s.id.clone(),
+        message: message.to_string(),
+        detail: detail.to_string(),
+        ..Event::default()
+    }
+}
+
 /// Constant-time byte comparison (for tokens).
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -212,12 +253,18 @@ impl AppState {
     /// are consistent with the live stream.
     /// Returns None when the event was dropped as a duplicate: a permission /
     /// elicitation notification for a session that has a pending request.
+    /// v4.2: the requests keep that one, for give_back_request.
     pub fn emit(&self, ev: Event, meta: &Meta) -> Option<Event> {
-        let duplicate = ev.kind == "needs_input"
-            && matches!(ev.detail.as_str(), "permission_prompt" | "elicitation_dialog")
-            && lock(&self.requests).has_session(&ev.session);
+        // v4.4: "waiting for your input", a minute after a turn that failed:
+        // the phones know, and the session goes on showing that it failed.
+        let told = ev.kind == "needs_input" && ev.detail == "idle_prompt" && lock(&self.sessions).has_failed(&meta.session_id);
+        let duplicate = told
+            || (ev.kind == "needs_input"
+                && matches!(ev.detail.as_str(), "permission_prompt" | "elicitation_dialog")
+                && lock(&self.requests).keep_dropped(&ev.session, &ev));
         let session_state = match ev.kind.as_str() {
             "stop" => "idle",
+            "needs_input" if told => "",
             "needs_input" => "waiting",
             "session_end" => "ended",
             _ => "",
@@ -227,6 +274,7 @@ impl AppState {
         } else {
             None
         };
+        let end_reason = ev.detail.clone();
         let stored = if duplicate {
             None
         } else {
@@ -235,7 +283,12 @@ impl AppState {
             let _ = self.tx.send(Push::Event(stored.clone()));
             Some(stored)
         };
-        self.set_session_state(meta, session_state, last_text.as_deref());
+        if session_state == "ended" {
+            // SessionEnd's reason tells a session you left from a closed one.
+            self.set_session_state(&Meta { end_reason, ..meta.clone() }, session_state, None);
+        } else {
+            self.set_session_state(meta, session_state, last_text.as_deref());
+        }
         stored
     }
 
@@ -314,7 +367,7 @@ impl AppState {
                     "autopilot": st.autopilot,
                     "estimates": st.estimates,
                     "estimates_done": st.estimates_done,
-                    "build": {"on": st.build_auto, "parallel": if st.build_parallel == 0 { 2 } else { st.build_parallel }, "review": !st.build_no_review, "resume_at": st.build_resume_at, "within_hours": crate::clock::within_now(), "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended},
+                    "build": {"on": st.build_auto, "parallel": if st.build_parallel == 0 { 2 } else { st.build_parallel }, "review": !st.build_no_review, "resume_at": st.build_resume_at, "within_hours": crate::clock::within_now(), "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended, "model": st.build_model, "close_done": if crate::tidy::supported() { json!(st.build_close_done) } else { Value::Null }},
                     "log": st.log,
                     "released_at": st.released_at,
                     "closed_at": st.closed_at,
@@ -451,7 +504,7 @@ impl AppState {
                 if reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                     let started = now_ms();
                     flow::update(ws, &f.key, |st| {
-                        st.runs.push(flow::Run { step: 9, started, note: a.session.to_string(), pid: 0, folder: String::new() });
+                        st.runs.push(flow::Run { step: 9, started, note: a.session.to_string(), pid: 0, folder: String::new(), blocked_at: 0 });
                         st.note(format!("Started session {} on {name}", a.session));
                     });
                     flow::journal(ws, &f.key, "start", &format!("Started session {} on {name}", a.session), Vec::new(), "", true, json!({"started": started, "session": a.session, "step": 9, "pc": pc_id}));
@@ -502,7 +555,7 @@ impl AppState {
                         let note = if a.code == "1b" { format!("spec {}", f.spec) } else { f.prd.clone() };
                         let started = now_ms();
                         flow::update(ws, &f.key, |st| {
-                            st.runs.push(flow::Run { step: a.step, started, note, pid: 0, folder: a.folder.clone() });
+                            st.runs.push(flow::Run { step: a.step, started, note, pid: 0, folder: a.folder.clone(), blocked_at: 0 });
                             st.note(format!("Started: {}", a.title));
                         });
                         flow::journal(ws, &f.key, &a.kind, &format!("Started: {}", a.title), Vec::new(), "", true, json!({"started": started, "session": a.session, "step": a.step}));
@@ -648,7 +701,7 @@ impl AppState {
             "plane": plane::load().public(),
             "pc_id": self.config.pc_id,
             "pc_name": self.config.name,
-            "peers": self.peers.summary().into_iter().map(|mut p| { if let Some(o) = p.as_object_mut() { o.remove("sessions"); o.remove("events"); o.remove("requests"); o.remove("features"); } p }).collect::<Vec<_>>(),
+            "peers": self.peers.summary().into_iter().map(|mut p| { if let Some(o) = p.as_object_mut() { o.remove("sessions"); o.remove("events"); o.remove("requests"); o.remove("features"); o.remove("outbox"); } p }).collect::<Vec<_>>(),
         })
     }
 
@@ -704,18 +757,58 @@ impl AppState {
     /// Deliver a phone's answer. The first answer wins; false if the request
     /// is unknown or already resolved.
     pub fn answer_request(&self, id: &str, answer: Value) -> bool {
+        self.answer_request_by(id, "phone", |_| Ok(answer)).is_ok()
+    }
+
+    /// v4.2: deliver an answer as `by` ("phone", or "pc" for a console
+    /// window), once `check` has let it through. `check` sees the pending
+    /// request and gives the Answer to deliver; its error leaves the request
+    /// pending. `Err("gone")` if the request is unknown or already resolved.
+    /// One hold of the requests lock, so the first answer wins.
+    pub fn answer_request_by(
+        &self,
+        id: &str,
+        by: &'static str,
+        check: impl FnOnce(&Request) -> Result<Value, &'static str>,
+    ) -> Result<(), &'static str> {
         let mut requests = lock(&self.requests);
-        let (reply_tx, request) = match requests.resolve(id, "phone") {
+        let answer = match requests.get(id) {
+            Some(request) => check(request)?,
+            None => return Err("gone"),
+        };
+        let (reply_tx, request) = match requests.resolve(id, by) {
             Some(x) => x,
-            None => return false,
+            None => return Err("gone"),
         };
         let _ = reply_tx.send(AskReply::Answer(answer));
         let _ = self.tx.send(Push::Resolved {
             request_id: id.to_string(),
-            by: "phone",
+            by,
         });
         self.request_finished(&requests, &request.session);
-        true
+        Ok(())
+    }
+
+    /// v4.2: an answer from a console window (this PC's, or a hub's for a
+    /// request of this PC): checked against the request, then delivered by
+    /// "pc". The reply of the control command `answer`.
+    pub fn answer_from_console(&self, id: &str, answer: &Value) -> Value {
+        match self.answer_request_by(id, "pc", |request| requests::console_answer(request, answer)) {
+            Ok(()) => json!({"ok": true}),
+            Err("gone") => json!({"ok": false, "error": "gone", "by": self.resolved_by(id)}),
+            Err(detail) => json!({"ok": false, "error": "bad_answer", "detail": detail}),
+        }
+    }
+
+    /// v4.2: a console window is on screen now (its `requests` poll said so).
+    pub fn console_here(&self) {
+        self.console_seen.store(steady_ms(), Ordering::SeqCst);
+    }
+
+    /// v4.2: a console window was on screen a moment ago, so a prompt can be
+    /// answered there.
+    pub fn console_live(&self) -> bool {
+        console_within(self.console_seen.load(Ordering::SeqCst), steady_ms())
     }
 
     /// Resolve a request without an answer (`by` = "pc" or "timeout"). The
@@ -734,6 +827,47 @@ impl AppState {
             by,
         });
         self.request_finished(&requests, &request.session);
+        true
+    }
+
+    /// v4.2: a request kept only for the console goes back to the PC (the
+    /// give-back of control.rs `handle_ask`, and nothing else). Resolved by
+    /// "pc" as cancel_request does. Claude Code may show its own prompt
+    /// while the hook still waits, and its `needs_input` for it was dropped
+    /// as a duplicate of this request (emit): with the request gone nothing
+    /// would tell of a prompt that is still open, and the session would read
+    /// working. So that event is stored and sent now, as emit would have,
+    /// and the session stays waiting. With none kept the session carries on
+    /// as after cancel_request, unless the prompt was asked `again` after a
+    /// restart of the daemon: it is open on the PC, and an earlier daemon had
+    /// its `needs_input`. False if the request was already resolved.
+    pub fn give_back_request(&self, id: &str, again: bool) -> bool {
+        let dropped = {
+            let mut requests = lock(&self.requests);
+            let dropped = requests.take_dropped(id);
+            let (reply_tx, request) = match requests.resolve(id, "pc") {
+                Some(x) => x,
+                None => return false,
+            };
+            let _ = reply_tx.send(AskReply::Error("cancelled"));
+            let _ = self.tx.send(Push::Resolved {
+                request_id: id.to_string(),
+                by: "pc",
+            });
+            if dropped.is_none() && !again {
+                self.request_finished(&requests, &request.session);
+            }
+            dropped
+        };
+        // The requests lock is let go first: emit takes the store's, which
+        // comes before it. Another request still pending for the session
+        // makes the event a duplicate again, and keeps it in its turn.
+        if let Some(ev) = dropped {
+            let meta = Meta { session_id: ev.session_id.clone(), ..Meta::default() };
+            if let Some(stored) = self.emit(ev, &meta) {
+                eprintln!("mewo: event #{} {} [{}] {} (kept while request {id} was pending)", stored.id, stored.kind, stored.project, stored.detail);
+            }
+        }
         true
     }
 
@@ -784,7 +918,8 @@ impl AppState {
 
     // --- sessions (PROTOCOL.md v1.2) ---------------------------------------
     // Session pushes happen under the sessions lock, like the other pushes.
-    // Lock order: store → requests → sessions.
+    // Lock order: store → requests → sessions → outbox (v4.3). Nothing else
+    // is locked while the outbox lock is held.
 
     fn push_session(&self, update: Option<Session>) {
         if let Some(session) = update {
@@ -809,6 +944,34 @@ impl AppState {
         let (start, update) = sessions.listen(meta, resumed)?;
         self.push_session(update);
         Some(start)
+    }
+
+    /// v4.6: the same from the StopFailure hook.
+    pub fn listen_failed(&self, meta: &Meta) -> Option<ListenStart> {
+        let mut sessions = lock(&self.sessions);
+        let (start, update) = sessions.listen_failed(meta)?;
+        self.push_session(update);
+        Some(start)
+    }
+
+    /// v4.6: `mewo headless` about its run (`reconnect`).
+    pub fn headless_lost(&self, meta: &Meta, phase: &str) {
+        let (update, tell) = lock(&self.sessions).headless_lost(meta, phase);
+        self.push_session(update.clone());
+        if let (Some(s), Some(text)) = (update, tell) {
+            self.tell(session_event(&s, "needs_input", "error", &text));
+        }
+    }
+
+    /// v4.6: the sessions a dropped connection stopped that can be woken
+    /// now. The phones hear of those nothing more is tried for.
+    fn lost_sessions(&self) -> Vec<String> {
+        let work = lock(&self.sessions).lost_work(config::auto_continue());
+        for (session, text) in work.tell {
+            self.push_session(Some(session.clone()));
+            self.tell(session_event(&session, "needs_input", "error", &text));
+        }
+        work.ready
     }
 
     /// v4.0: a phone asked for a new session in VS Code in `cwd`; its first
@@ -879,7 +1042,8 @@ impl AppState {
 
     /// Re-read the transcripts that changed since their last scan (`only`
     /// that session, else every session not ended) and push the sessions
-    /// whose title / read_only changed.
+    /// whose title / read_only changed. The messages to send they hold go
+    /// on that list (v4.3).
     pub async fn refresh_sessions(&self, only: Option<&str>) {
         let targets = lock(&self.sessions).scan_targets(only);
         if targets.is_empty() {
@@ -895,11 +1059,131 @@ impl AppState {
                 Vec::new()
             }
         };
-        let mut sessions = lock(&self.sessions);
-        for result in results {
-            let update = sessions.apply_scan(result);
-            self.push_session(update);
+        // (session id, title, project, messages), fed once the sessions lock
+        // is let go.
+        let mut found: Vec<(String, String, String, Vec<outbox::Draft>)> = Vec::new();
+        let mut failures: Vec<Event> = Vec::new();
+        let auto_continue = config::auto_continue();
+        {
+            let mut sessions = lock(&self.sessions);
+            for mut result in results {
+                let drafts = std::mem::take(&mut result.outbox);
+                let id = result.id.clone();
+                failures.extend(self.apply_scan(&mut sessions, result, auto_continue));
+                if drafts.is_empty() {
+                    continue;
+                }
+                // The title and project as they are after this scan, also
+                // when the scan changed nothing a phone sees. A session
+                // forgotten meanwhile lists nothing.
+                if let Some((title, project)) = sessions.label(&id) {
+                    found.push((id, title, project, drafts));
+                }
+            }
         }
+        for ev in failures {
+            self.tell(ev);
+        }
+        for (id, title, project, drafts) in found {
+            self.outbox_feed(&id, &title, &project, &drafts);
+        }
+    }
+
+    /// Puts a transcript's scan on its session and pushes what changed. An
+    /// event for the phones when the scan shows that the turn just ended on
+    /// an error (v4.4): Claude Code runs no Stop hook then. To be told once
+    /// the sessions lock is let go.
+    fn apply_scan(&self, sessions: &mut Sessions, result: ScanResult, auto_continue: bool) -> Option<Event> {
+        let id = result.id.clone();
+        let just_now = result.cut.as_ref().is_some_and(|c| now_ms().saturating_sub(c.ts) < FAILURE_FRESH_MS);
+        let failed_before = sessions.has_failed(&id);
+        let update = sessions.apply_scan(result, auto_continue);
+        // v4.6: one that Mewo tells to carry on is told about if that fails.
+        let failure = update
+            .as_ref()
+            .filter(|s| s.outcome == "failed" && !s.retrying && !failed_before && just_now && sessions.tell_failure(&id))
+            .map(|s| session_event(s, "needs_input", "error", &crate::hook::clean_message(&format!("Stopped on an error: {}", s.last_text))));
+        self.push_session(update);
+        failure
+    }
+
+    /// An event of the daemon's own about a session, whose state is set
+    /// already.
+    fn tell(&self, ev: Event) {
+        if let Some(stored) = self.emit(ev, &Meta::default()) {
+            eprintln!("mewo: event #{} {} [{}] {}", stored.id, stored.kind, stored.project, stored.detail);
+        }
+    }
+
+    /// v4.4: the sessions beside the processes Claude Code runs: a crashed
+    /// one is closed, and the phones hear of one that was at work.
+    pub async fn check_presence(&self) {
+        let work = tokio::task::spawn_blocking(presence::read);
+        let Ok(Ok(Some(now))) = tokio::time::timeout(Duration::from_secs(10), work).await else { return };
+        self.reconcile(&now);
+    }
+
+    fn reconcile(&self, now: &presence::Presence) {
+        let changed = {
+            let mut sessions = lock(&self.sessions);
+            let changed = sessions.reconcile(now);
+            for (session, _) in &changed {
+                self.push_session(Some(session.clone()));
+            }
+            changed
+        };
+        for (session, at_work) in changed {
+            eprintln!("mewo: session {}: {}", session.short, if session.state == "ended" { "its process is gone, closed".to_string() } else { "as its process says: ".to_string() + &session.state });
+            if session.state == "ended" {
+                self.cancel_session_requests(&session.short, "process gone");
+            }
+            if at_work {
+                self.tell(session_event(&session, "session_end", "gone", "It ended unexpectedly while it was at work: a crash or a forced close."));
+            }
+        }
+    }
+
+    /// v4.3: a reply of `session_id` just finished, or the session ended:
+    /// read its transcript again in a moment, so the messages to send it
+    /// holds are listed also when nothing is polling and when the session
+    /// is over at once (`claude -p`). One task a session at a time, however
+    /// many replies finish: one that finishes while the transcript is read
+    /// has it read once more.
+    pub fn scan_soon(self: &Arc<Self>, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        {
+            let mut rescans = lock(&self.rescans);
+            if let Some(again) = rescans.get_mut(session_id) {
+                *again = true;
+                return;
+            }
+            rescans.insert(session_id.to_string(), false);
+        }
+        let state = self.clone();
+        let id = session_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RESCAN_DELAY).await;
+                // What finished up to now is in the read that follows.
+                if let Some(again) = lock(&state.rescans).get_mut(&id) {
+                    *again = false;
+                }
+                state.refresh_sessions(Some(&id)).await;
+                let done = {
+                    let mut rescans = lock(&state.rescans);
+                    let again = rescans.get(&id).copied().unwrap_or(false);
+                    if !again {
+                        rescans.remove(&id);
+                    }
+                    !again
+                };
+                if done {
+                    return;
+                }
+            }
+        });
     }
 
     /// The session and its last `limit` chat items: the transcript merged by
@@ -928,8 +1212,22 @@ impl AppState {
                         model: tr.model,
                         first_prompt: tr.first_prompt,
                         cut: tr.cut,
+                        unanswered: tr.unanswered,
+                        // Fed below, with the title this read gives.
+                        outbox: Vec::new(),
                     };
-                    self.push_session(lock(&self.sessions).apply_scan(result));
+                    let failure = self.apply_scan(&mut lock(&self.sessions), result, config::auto_continue());
+                    if let Some(ev) = failure {
+                        self.tell(ev);
+                    }
+                    // v4.3: the messages to send this read found, as after
+                    // a scan (the sessions lock is let go first).
+                    if !tr.outbox.is_empty() {
+                        let label = lock(&self.sessions).label(session_id);
+                        if let Some((title, project)) = label {
+                            self.outbox_feed(session_id, &title, &project, &tr.outbox);
+                        }
+                    }
                 }
                 items = tr.items;
             }
@@ -997,6 +1295,15 @@ impl AppState {
         outcome
     }
 
+    /// v4.8: "Try again" in the console.
+    pub async fn retry_session(&self, session_id: &str) -> SendOutcome {
+        self.refresh_sessions(Some(session_id)).await;
+        let mut sessions = lock(&self.sessions);
+        let (outcome, update) = sessions.retry(session_id, &format!("retry-{}", now_ms()));
+        self.push_session(update);
+        outcome
+    }
+
     /// An image of a session's chat (PROTOCOL.md v1.3): (media type, base64).
     pub async fn image(&self, session_id: &str, image_id: &str) -> Option<(String, String)> {
         let mut parts = image_id.splitn(3, '/');
@@ -1020,6 +1327,50 @@ impl AppState {
                     .ok()?
             }
             _ => None,
+        }
+    }
+
+    // --- messages to send (PROTOCOL.md v4.3) -------------------------------
+    // Pushes happen under the outbox lock, so the phones get the changes in
+    // the order they were made. The outbox lock is the last in the lock
+    // order, and nothing else is locked while it is held.
+
+    /// The list, newest first, removed ones left out.
+    pub fn outbox_list(&self) -> Vec<outbox::Item> {
+        outbox_fit(lock(&self.outbox).list(), OUTBOX_REPLY_BYTES)
+    }
+
+    /// The messages to send a read of a session's transcript found, with
+    /// the session's title and project as they are now. The new items and
+    /// the ones whose title or project changed go to the phones.
+    pub fn outbox_feed(&self, session_id: &str, title: &str, project: &str, drafts: &[outbox::Draft]) {
+        if drafts.is_empty() {
+            return;
+        }
+        let mut outbox = lock(&self.outbox);
+        for item in outbox.feed(session_id, title, project, drafts, now_ms()) {
+            let _ = self.tx.send(Push::Outbox(item));
+        }
+    }
+
+    /// Mark a message sent or not sent. None for an id that is not listed.
+    pub fn outbox_set(&self, id: &str, sent: bool) -> Option<outbox::Item> {
+        let mut outbox = lock(&self.outbox);
+        let item = outbox.set_sent(id, sent, now_ms())?;
+        let _ = self.tx.send(Push::Outbox(item.clone()));
+        Some(item)
+    }
+
+    /// Take a message off the list for good; the phones get it once more,
+    /// with `removed`. False for an id that is not listed.
+    pub fn outbox_remove(&self, id: &str) -> bool {
+        let mut outbox = lock(&self.outbox);
+        match outbox.remove(id) {
+            Some(item) => {
+                let _ = self.tx.send(Push::Outbox(item));
+                true
+            }
+            None => false,
         }
     }
 
@@ -1143,10 +1494,52 @@ impl AppState {
             "sessions": session_count,
             "listening": listening,
             "account": account_name(),
+            "auto_continue": config::auto_continue(),
             "peers": self.peers.list().len(),
             "peers_connected": self.peers.summary().iter().filter(|p| p.get("connected").and_then(Value::as_bool).unwrap_or(false)).count(),
         })
     }
+}
+
+/// v4.2: milliseconds on a clock that only runs forward (from 1, at its first
+/// use), so "a moment ago" holds when the wall clock is set or the computer
+/// slept: a console that was on screen when the lid closed still is when it
+/// opens, and says so again within its next poll.
+fn steady_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// v4.2: true when a console said it is on screen at `seen` (steady ms, 0 =
+/// never) and `now` is within the window of it.
+fn console_within(seen: u64, now: u64) -> bool {
+    seen != 0 && now.saturating_sub(seen) <= CONSOLE_WINDOW_MS
+}
+
+/// v4.3: `list` (newest first) cut to what one reply carries, `max_bytes`
+/// of JSON. A list of an ordinary size is returned whole. From one that is
+/// too heavy the messages still to send are kept before the sent ones, and
+/// the newest before the oldest; the order stays.
+fn outbox_fit(list: Vec<outbox::Item>, max_bytes: usize) -> Vec<outbox::Item> {
+    // One more for the comma between two items.
+    let sizes: Vec<usize> = list
+        .iter()
+        .map(|item| serde_json::to_vec(item).map(|json| json.len() + 1).unwrap_or(usize::MAX))
+        .collect();
+    if sizes.iter().fold(0usize, |sum, size| sum.saturating_add(*size)) <= max_bytes {
+        return list;
+    }
+    let mut keep = vec![false; list.len()];
+    let mut left = max_bytes;
+    for sent in [false, true] {
+        for (n, item) in list.iter().enumerate() {
+            if (item.sent_at > 0) == sent && sizes[n] <= left {
+                left -= sizes[n];
+                keep[n] = true;
+            }
+        }
+    }
+    list.into_iter().zip(keep).filter(|(_, keep)| *keep).map(|(item, _)| item).collect()
 }
 
 pub fn run() -> Result<()> {
@@ -1165,6 +1558,7 @@ async fn run_async() -> Result<()> {
     let devices = config::load_devices();
     let store = Store::load(paths::events_file());
     let mut sessions = Sessions::load(paths::sessions_file());
+    let outbox = outbox::Outbox::load(paths::outbox_file());
     if paths::restarted_since_last_start() {
         let closed = sessions.close_unfinished();
         if closed > 0 {
@@ -1186,9 +1580,12 @@ async fn run_async() -> Result<()> {
         store: Mutex::new(store),
         requests: Mutex::new(Requests::default()),
         sessions: Mutex::new(sessions),
+        outbox: Mutex::new(outbox),
+        rescans: Mutex::new(HashMap::new()),
         tx,
         pair_codes: Mutex::new(HashMap::new()),
         connected: AtomicUsize::new(0),
+        console_seen: AtomicU64::new(0),
         relay_up: AtomicBool::new(false),
         prs: prs::PrCache::default(),
         peers: peers::Peers::new(),
@@ -1219,6 +1616,7 @@ async fn run_async() -> Result<()> {
     tokio::spawn(server::serve(state.clone(), tcp_listener, acceptor));
     tokio::spawn(expire_loop(state.clone()));
     tokio::spawn(sessions_loop(state.clone()));
+    tokio::spawn(reconnect_loop(state.clone()));
     tokio::spawn(match_loop(state.clone()));
     tokio::spawn(flow_loop(state.clone()));
     tokio::spawn(peers::run(state.clone()));
@@ -1339,7 +1737,9 @@ async fn flow_loop(state: Arc<AppState>) {
                     });
                     flow::journal(&ws, &f.key, "build", "Build resumed as scheduled", Vec::new(), "", true, json!({"prev": false, "on": true}));
                 }
-                if !st.autopilot && !st.build_auto {
+                // Windows can be left to close after the build is over or paused.
+                let tidy = f.plan.is_some() && crate::tidy::wanted(&st);
+                if !st.autopilot && !st.build_auto && !tidy {
                     continue;
                 }
                 let mut prs: Vec<Value> = Vec::new();
@@ -1348,6 +1748,11 @@ async fn flow_loop(state: Arc<AppState>) {
                     prs.extend(state.prs.list_base(&dir, &f.branch).await);
                 }
                 policy::enrich(&mut f, &sessions, &prs);
+                // Before the build autopilot writes over the plan's Blocked.
+                crate::tidy::see_blocked(&ws, &f, &st);
+                if tidy {
+                    crate::tidy::tick(&ws, &f, &st);
+                }
                 if st.build_auto && f.plan.is_some() {
                     building = true;
                     build_tick(state.clone(), &ws, &f, &st, &sessions).await;
@@ -1449,7 +1854,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         let want = policy::status_to_write(&s.status, &s.effective);
         if let Some(w) = want {
             let (ws2, key, n, pr) = (ws.to_path_buf(), f.key.clone(), s.n, s.pr_url.clone());
-            let _ = tokio::task::spawn_blocking(move || policy::set_plan_status(&ws2, &key, n, w, &pr)).await;
+            let _ = tokio::task::spawn_blocking(move || policy::follow_plan_status(&ws2, &key, n, w, &pr)).await;
             if w == "Merged" && !s.repo.is_empty() {
                 // Its worktrees are done with.
                 let (ws3, repo, n) = (ws.to_path_buf(), s.repo.clone(), s.n);
@@ -1485,12 +1890,14 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             st.runs.iter().rev().filter(mine).find(|r| r.started <= at + 60_000).or_else(|| st.runs.iter().rev().find(mine)).map(|r| r.pid).unwrap_or(0)
         };
         let review_pid_of = |n: u32| st.history.iter().rev().find(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(n as u64)).and_then(|j| j.data.get("pid").and_then(Value::as_u64)).unwrap_or(0) as u32;
-        for x in sessions.iter().filter(|x| x.feature == f.key && x.state == "working") {
+        for x in sessions.iter().filter(|x| x.feature == f.key && matches!(x.state.as_str(), "working" | "waiting")) {
             let quiet = now.saturating_sub(x.last_ts);
             let dead_run = x.plan_session != 0 && { let p = pid_of(x.plan_session, x.last_ts); p != 0 && !runner::alive(p) };
             let review_n = x.cwd.rsplit('/').next().and_then(|d| d.strip_suffix("-review")).and_then(|d| d.rsplit("-S").next()).and_then(|n| n.parse::<u32>().ok());
             let dead_review = review_n.map(|n| { let p = review_pid_of(n); p != 0 && !runner::alive(p) }).unwrap_or(false);
-            if ((dead_run || dead_review) && quiet > 3 * min) || quiet > 90 * min {
+            // v4.4: not while it is open somewhere else (VS Code) after its own window closed.
+            let elsewhere = lock(&state.sessions).is_running(&x.id);
+            if ((dead_run || dead_review) && !elsewhere && quiet > 3 * min) || (x.state == "working" && quiet > 90 * min) {
                 let update = lock(&state.sessions).mark_idle(&x.id);
                 state.push_session(update);
             }
@@ -1513,7 +1920,8 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         return;
     }
     // Merge on pass (v2.9): a pull request whose review ended with PASS is
-    // merged by the daemon itself, on your setting.
+    // merged by the daemon itself, on your setting. Never one of a session
+    // that is blocked, or whose review says that the merge waits.
     if st.build_merge_on_pass {
         for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty()) {
             let Some(started) = st.reviews.get(&s.n).copied() else { continue };
@@ -1524,10 +1932,54 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             if st.history.iter().any(|j| (j.kind == "merge" || j.kind == "merge_failed") && j.data.get("pr").and_then(Value::as_str) == Some(s.pr_url.as_str()) && j.ts >= started) {
                 continue; // dealt with after this review
             }
-            let (log, _) = control::run_log_tail(&format!("{}-S{}-", f.slug, s.n), true, 4000);
+            let (log, _) = control::run_log_tail(&format!("{}-S{}-", f.slug, s.n), true, usize::MAX);
             let verdict = log.lines().rev().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("[next]:")).next().unwrap_or("").to_ascii_uppercase();
             if verdict != "PASS" {
                 continue;
+            }
+            let (ws2, key, mut s2) = (ws.to_path_buf(), f.key.clone(), s.clone());
+            let told: Vec<String> = st.history.iter().filter(|j| j.kind == "merge_held" && j.ts >= started && j.data.get("session").and_then(Value::as_u64) == Some(s.n as u64)).filter_map(|j| Some(j.data.get("why")?.as_str()?.to_string())).collect();
+            let state2 = state.clone();
+            let held = tokio::task::spawn_blocking(move || {
+                // Read again: this tick may just have seen the plan's Blocked.
+                let run = flow::get(&ws2, &key).runs.iter().rev().find(|r| r.step == 9 && r.note == s2.n.to_string()).cloned();
+                // Its session ran on another PC: no conversation here to ask either.
+                let at = run.as_ref().map(|r| r.blocked_at).filter(|at| *at != 0 || run.as_ref().is_some_and(|r| !r.folder.is_empty()));
+                let lets = reports::review_lets_merge(&log, s2.n);
+                let waits = |s: &policy::PlanSession| merge_waits(s, lets, at, || run.as_ref().and_then(|r| reports::word_of_run(&key, r)));
+                let why = waits(&s2);
+                if why.is_some_and(|w| told.iter().any(|t| t == w)) {
+                    return Hold::Told; // looked at again each time, said once
+                }
+                // The list can be minutes old, and the review may have merged it itself.
+                match prs::pr_now(&s2.folder, &s2.pr_url) {
+                    Ok(v) if v["state"] == "OPEN" => s2.pr_draft = v["isDraft"] == true,
+                    Ok(v) => {
+                        if v["state"] == "MERGED" {
+                            state2.prs.merged(&s2.pr_url);
+                        }
+                        return Hold::Told;
+                    }
+                    Err(_) => return Hold::Told, // asked again next time
+                }
+                match waits(&s2) {
+                    Some(w) if told.iter().any(|t| t == w) => Hold::Told,
+                    Some(w) => Hold::Why(w),
+                    None => Hold::No,
+                }
+            })
+            .await
+            .unwrap_or(Hold::Told);
+            match held {
+                Hold::No => {}
+                Hold::Told => continue,
+                Hold::Why(why) => {
+                    let text = format!("Session {} passed its review but is not merged: {why}", s.n);
+                    flow::update(ws, &f.key, |x| x.note(text.clone()));
+                    flow::journal(ws, &f.key, "merge_held", &text, Vec::new(), "", false, json!({"session": s.n, "pr": s.pr_url, "why": why}));
+                    let _ = state.emit(Event { kind: "warning".to_string(), project: f.app.clone(), cwd: ws.to_string_lossy().into_owned(), message: format!("{} / {}: session {} passed its review but is not merged: {why}. {}", f.app, f.slug, s.n, s.pr_url), detail: format!("{}|session|{}", f.key, s.n), ..Event::default() }, &Meta::default());
+                    continue;
+                }
             }
             let (folder, url) = (s.folder.clone(), s.pr_url.clone());
             let merged = tokio::task::spawn_blocking(move || prs::merge_pr(&folder, &url)).await.unwrap_or_else(|e| Err(e.to_string()));
@@ -1545,15 +1997,25 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             return;
         }
     }
+    let review_alive = |n: u32| {
+        let pid = st.history.iter().rev().find(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(n as u64)).and_then(|j| j.data.get("pid").and_then(Value::as_u64)).unwrap_or(0) as u32;
+        pid != 0 && runner::alive(pid)
+    };
     // Pull requests open: a reviewer session for each, that merges.
     if !st.build_no_review {
         for s in plan.sessions.iter().filter(|s| s.effective == "review" && !s.pr_url.is_empty()) {
             // Its own session is still at work: it merges the pull request itself.
-            if sessions.iter().any(|x| x.feature == f.key && x.plan_session == s.n && x.state == "working") {
+            if sessions.iter().any(|x| x.feature == f.key && x.plan_session == s.n && (x.state == "working" || x.retrying)) {
                 continue;
             }
             let started = st.reviews.get(&s.n).copied().unwrap_or(0);
             if started > 0 && now.saturating_sub(started) < 3 * 60 * min {
+                continue;
+            }
+            // v4.6: the last review, or the run that builds it (it merges
+            // the pull request itself), may still wait for the internet.
+            let builds = || st.runs.iter().rev().find(|r| r.step == 9 && r.note == s.n.to_string()).is_some_and(|r| r.pid != 0 && runner::alive(r.pid));
+            if config::auto_continue() && (review_alive(s.n) || (!st.build_attended && builds())) {
                 continue;
             }
             let tries = st.history.iter().filter(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(s.n as u64)).count();
@@ -1617,8 +2079,8 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         } else if now.saturating_sub(last_run) < 15 * min {
             continue;
         }
-        if lives.iter().any(|x| matches!(x.state.as_str(), "working" | "waiting")) {
-            continue; // busy, or asking you: the phone has the question
+        if lives.iter().any(|x| matches!(x.state.as_str(), "working" | "waiting") || x.retrying) {
+            continue; // busy, or asking you: the phone has the question; or waiting for the internet (v4.6)
         }
         let latest = lives.iter().map(|x| x.last_ts).max().unwrap_or(last_run);
         let nudged = st.nudged.get(&s.n).copied().unwrap_or(0);
@@ -1641,7 +2103,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
         }
         if tries(s) < 3 {
             let attempt = tries(s) + 1;
-            let prompt = format!("{}\n\n(Attempt {attempt} of this session: the earlier one stopped without a pull request. Continue from the branch as it is, do not redo what is done{}.)", s.prompt, if attempt >= 3 { "; policy 9.1: run this attempt one tier up" } else { "" });
+            let prompt = format!("{}\n\n(Attempt {attempt} of this session: the earlier one stopped without a pull request. Continue from the branch as it is, do not redo what is done{}.)", s.prompt, if attempt >= 3 && st.build_model.is_empty() { "; policy 9.1: run this attempt one tier up" } else { "" });
             let tier = if attempt >= 3 { s.tier.saturating_sub(1).max(1) } else { s.tier };
             if let Err(e) = start_build_session(&state, ws, f, s, &prompt, tier, &format!("Start session {} again", s.n), st.build_attended).await {
                 flow::update(ws, &f.key, |x| x.note(format!("Could not run session {} again: {e}", s.n)));
@@ -1652,7 +2114,7 @@ async fn build_tick(state: Arc<AppState>, ws: &Path, f: &policy::Feature, st: &f
             }
         } else {
             let (ws2, key, n) = (ws.to_path_buf(), f.key.clone(), s.n);
-            let _ = tokio::task::spawn_blocking(move || policy::set_plan_status(&ws2, &key, n, "Blocked: three attempts without a pull request", "")).await;
+            let _ = tokio::task::spawn_blocking(move || policy::set_plan_status(&ws2, &key, n, &format!("Blocked: {}", policy::NO_PULL_REQUEST), "")).await;
             flow::journal(ws, &f.key, "blocked", &format!("Session {} blocked: three attempts without a pull request", s.n), Vec::new(), "", false, json!({"session": s.n}));
             let _ = state.emit(Event { kind: "warning".to_string(), project: f.app.clone(), cwd: ws.to_string_lossy().into_owned(), message: format!("{} / {}: session {} is blocked after three attempts without a pull request. A person decides.", f.app, f.slug, s.n), detail: format!("{}|session|{}", f.key, s.n), ..Event::default() }, &Meta::default());
         }
@@ -1713,18 +2175,22 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
     }
     // The builder merges its own pull request (policy V1.5): the session
     // does not stop at "in review" and wait for another one.
-    prompt = format!("{prompt}\n\n{}", own_merge(&f.branch));
+    prompt = format!("{prompt}\n\n{}", own_merge(&f.branch, s.n));
     // v3.3: what this run of the build tells every session after its prompt.
-    let note = flow::get(ws, &f.key).build_note;
+    let st = flow::get(ws, &f.key);
+    let note = st.build_note;
     if !note.trim().is_empty() {
         prompt = format!("{prompt}\n\n{}", note.trim());
     }
     let tag = format!("{}-S{}", f.slug, s.n);
+    // The model picked for this feature, else the tier's.
+    let model = runner::pick_model(&st.build_model, tier);
     let pid = if attended {
         // What the session's window shows in its header.
-        let model = runner::model_for(tier);
         let info = json!({
             "title": format!("Session {} · {}", s.n, f.slug),
+            // Claude Code's own name for the session: the window's title, its list, the phone.
+            "name": crate::sessions::plan_title(&short_goal(&s.goal), s.n),
             "n": s.n,
             "goal": s.goal,
             "feature": f.key,
@@ -1735,13 +2201,13 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
         let (folder2, prompt2) = (folder.clone(), prompt.clone());
         tokio::task::spawn_blocking(move || runner::spawn_visible(&folder2, &prompt2, model, &tag, info)).await.map_err(|e| e.to_string())??
     } else {
-        runner::spawn(&folder, &prompt, runner::model_for(tier), &tag)?
+        runner::spawn(&folder, &prompt, model, &tag)?
     };
     let (ws2, key, n) = (ws.to_path_buf(), f.key.clone(), s.n);
     let _ = tokio::task::spawn_blocking(move || policy::set_plan_status(&ws2, &key, n, "In progress", "")).await;
     let started = now_ms();
     flow::update(ws, &f.key, |x| {
-        x.runs.push(flow::Run { step: 9, started, note: s.n.to_string(), pid, folder: folder.clone() });
+        x.runs.push(flow::Run { step: 9, started, note: s.n.to_string(), pid, folder: folder.clone(), blocked_at: 0 });
         x.note(format!("{title} ({}, pid {pid}, {})", if attended { "in a window" } else { "headless" }, folder.rsplit('/').next().unwrap_or("")));
     });
     flow::journal(ws, &f.key, "start", &format!("{title}: {}", s.goal), Vec::new(), "", true, json!({"started": started, "session": s.n, "step": 9, "pid": pid, "headless": !attended, "folder": folder}));
@@ -1749,10 +2215,69 @@ pub(crate) async fn start_build_session(state: &AppState, ws: &Path, f: &policy:
     Ok(pid)
 }
 
+/// A plan session's goal, short enough for a window's title.
+fn short_goal(goal: &str) -> String {
+    let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
+    if goal.chars().count() <= 60 {
+        return goal;
+    }
+    let cut: String = goal.chars().take(60).collect();
+    let cut = cut.rsplit_once(' ').map(|(a, _)| a).unwrap_or(&cut);
+    format!("{}…", cut.trim_end_matches([',', ':', ';', '.']))
+}
+
 /// What every build session is told about its pull request: it checks and
 /// merges it itself, and only then is done.
-pub fn own_merge(branch: &str) -> String {
-    format!("Your pull request does not wait for a review: nobody else reads it (TORCH Agentic Development Policy V1.5), you are the builder and you merge it yourself. Once it is open: read your whole diff, run the repository's lint, type check and full test suite, run Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md, tick them in the pull request's description, and merge it with `gh pr merge <number> --squash` into {branch}; never into main. When something does not hold: fix it, push, check again, then merge. Then set this session's Status in SESSION_PLAN.md to Merged with the pull request's link, and end. Only when it truly cannot be fixed in this session: mark the pull request as a draft, leave a comment that lists what blocks it, and end with the word BLOCKED.")
+pub fn own_merge(branch: &str, n: u32) -> String {
+    format!("Your pull request does not wait for a review: nobody else reads it (TORCH Agentic Development Policy V1.5), you are the builder and you merge it yourself. Once it is open: read your whole diff, run the repository's lint, type check and full test suite, run Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md, tick them in the pull request's description, and merge it with `gh pr merge <number> --squash` into {branch}; never into main. When something does not hold: fix it, push, check again, then merge. Then set this session's Status in SESSION_PLAN.md to Merged with the pull request's link, and end. Only when it truly cannot be fixed in this session: mark the pull request as a draft, leave a comment that lists what blocks it, and start your closing report with \"Session {n} BLOCKED\". When nothing blocks you any more, start that reply with \"Session {n} UNBLOCKED\" (or make it the closing report of a merged session), and correct the Status and the pull request's draft mark if it is not merged: until you do, this window stays open and Mewo does not merge it.\n\n{}", build_report(n))
+}
+
+/// How a build session ends: one report, the same parts in the same order,
+/// what needs the owner first. Its first line is what the phone shows.
+pub fn build_report(n: u32) -> String {
+    format!(
+        "Make your last reply this closing report, nothing else. It is read on its own, later, maybe on a phone, and this window may close: plain words, no tables.\n\nFirst line, no bold, no link: \"Session {n} merged: pull request #<number> into the feature branch, not main.\" Otherwise: \"Session {n} BLOCKED: pull request #<number or none>: <what blocks it>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not run or see for real (no limit).\n**Choices I made**: numbered; where the plan or design was open, or you differ from it (no limit).\n**Worth knowing for the later sessions**: name each session.\n**For release day**: new settings, steps on the server.\n**Checks**: one line; what fails, and whether it failed before.\n**Recap**: what works now; the pull request's link."
+    )
+}
+
+/// The same for the check of a pull request. Its last line is the verdict
+/// the daemon reads.
+pub fn review_report(n: u32) -> String {
+    format!(
+        "Make your last reply this report, nothing else. It is read on its own, later, maybe on a phone: plain words, no tables.\n\nFirst line, no bold, no link, one of: \"Session {n} review PASS: pull request #<number> merged into the feature branch, not main.\" or \"Session {n} review PASS, ready to merge: pull request #<number>.\" when only the owner's yes is missing (Mewo may then merge it by itself), or \"Session {n} review PASS, not merged: pull request #<number> waits for <what>.\" when anything else has to happen first or \"Session {n} review BLOCKED: pull request #<number>: <the problem that remains>.\"\n\nThen these bold labels, each alone on its line, in this order, with an empty line between the parts; at most three one-sentence points each. Under an empty label write \"Nothing\": your word that you looked.\n\n**Waiting for you**: to decide or do, with your advice, and the exact command when the merge waits for your yes.\n**One thing to pass on**: to someone outside this feature or a running session; say who.\n**What was not checked**: all you did not read, run or see for real (no limit).\n**What I found**: each problem, what it would have caused, and whether it is fixed and pushed.\n**Worth knowing for the later sessions**: name each session.\n**Checks**: one line; what fails, whether it failed before, any done-when item not met.\n**Recap**: what the pull request does; its link.\n\nThen, alone on the last line of the report, the bare word PASS or BLOCKED: no bold, no full stop, and nothing after it except the hidden suggestion line when you were asked for one. PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains."
+    )
+}
+
+/// Whether merge on pass holds a merge back: no, yes for a reason not said
+/// yet, or yes with nothing new to say.
+enum Hold {
+    No,
+    Why(&'static str),
+    Told,
+}
+
+/// Why merge on pass leaves the pull request of a passed session alone, if
+/// it does. `blocked_at`: when the plan last said Blocked in its latest run,
+/// None without a run. `word`: what that run's session said last; asked for
+/// last, since it reads the conversation.
+fn merge_waits(s: &policy::PlanSession, review_lets: bool, blocked_at: Option<u64>, word: impl FnOnce() -> Option<(reports::Word, u64)>) -> Option<&'static str> {
+    if !review_lets {
+        return Some("its review does not say that it is ready to merge");
+    }
+    if s.pr_draft {
+        return Some("its pull request is a draft");
+    }
+    if policy::says_blocked(&s.status) {
+        return Some("the plan says it is Blocked");
+    }
+    // Started by hand: there is no conversation to ask.
+    let at = blocked_at?;
+    match word() {
+        None => Some("its conversation could not be read"),
+        Some((reports::Word::Blocked, _)) => Some("its session said BLOCKED and not UNBLOCKED since"),
+        Some((w, t)) if at != 0 && (w != reports::Word::Free || t < at) => Some("the plan said Blocked and its session has not said UNBLOCKED since"),
+        _ => None,
+    }
 }
 
 /// The check of a session's pull request before it is merged. Policy V1.2
@@ -1764,8 +2289,8 @@ fn review_prompt(f: &policy::Feature, s: &policy::PlanSession) -> String {
     let ds = f.design["name"].as_str().unwrap_or("Glare");
     let spec = if f.spec.is_empty() { String::new() } else { format!(", the pages of the signed spec {}", f.spec) };
     format!(
-        "Check the pull request {} of the {} app, feature \"{}\", session {}: \"{}\", before it is merged. Under the TORCH Agentic Development Policy V1.5 nobody else reads a pull request: the builder reads the whole diff, runs Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md (the signs of slop in section 8.5), and merges it. You do that check for the builder. Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, that the screens match the handoff HTML in {}/handoff/{spec}, and that the change stays inside the session's goal. The feature's design system is {} (see {}/DESIGN_SYSTEM.md); no hardcoded design values. When everything holds: tick Checklist F and the \"Before merging\" list in the pull request's description and merge it with `gh pr merge {} --squash` into {}; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge. When it cannot be fixed in this session: leave a comment that lists what blocks it, mark the pull request as a draft, and end with the word BLOCKED. End your report with one word on its own line: PASS when the code holds (whether or not you merged it), BLOCKED when a code problem remains.",
-        s.pr_url, f.app, f.slug, s.n, s.goal, s.n, f.dir, f.dir, ds, f.dir, s.pr_url, f.branch
+        "Check the pull request {} of the {} app, feature \"{}\", session {}: \"{}\", before it is merged. Under the TORCH Agentic Development Policy V1.5 nobody else reads a pull request: the builder reads the whole diff, runs Checklist F and the \"Before merging\" list of context/templates/PULL_REQUEST.md (the signs of slop in section 8.5), and merges it. You do that check for the builder. Read the whole diff. Run the repository's lint, type check and full test suite. Check every done-when item of session {} in {}/SESSION_PLAN.md, that the screens match the handoff HTML in {}/handoff/{spec}, and that the change stays inside the session's goal. The feature's design system is {} (see {}/DESIGN_SYSTEM.md); no hardcoded design values. Never merge it while its session is blocked: when the pull request is a draft, or a comment on it or the session's Status in the plan says what blocks it, first see for yourself whether that is over. If it is, mark the pull request ready and set the Status to In review; if not, leave both as they are and report \"PASS, not merged\" with what it waits for. When everything holds: tick Checklist F and the \"Before merging\" list in the pull request's description and merge it with `gh pr merge {} --squash` into {}; never into main. When something does not hold: fix it on the pull request's branch, push, run the checks again, then merge. When it cannot be fixed in this session: leave a comment that lists what blocks it, mark the pull request as a draft, and report BLOCKED.\n\n{}",
+        s.pr_url, f.app, f.slug, s.n, s.goal, s.n, f.dir, f.dir, ds, f.dir, s.pr_url, f.branch, review_report(s.n)
     )
 }
 
@@ -1813,16 +2338,43 @@ async fn expire_loop(state: Arc<AppState>) {
     }
 }
 
-/// Drop old sessions, and keep titles / read_only fresh while phones are
-/// connected.
+/// Drop old sessions, keep titles / read_only fresh, and notice a turn that
+/// failed and a session that crashed: no hook tells of either (v4.4; so also
+/// with no phone connected, for the console and for when one comes back).
 async fn sessions_loop(state: Arc<AppState>) {
     let mut tick = tokio::time::interval(SESSION_REFRESH_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         state.prune_sessions();
-        if state.connected.load(Ordering::SeqCst) > 0 {
-            state.refresh_sessions(None).await;
+        state.refresh_sessions(None).await;
+        state.check_presence().await;
+    }
+}
+
+/// v4.6: wakes the sessions a dropped connection stopped, once the internet
+/// is back (reconnect.rs). The network is only looked at while one waits,
+/// and has to answer twice: one that comes and goes is not back.
+async fn reconnect_loop(state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reached = 0;
+    loop {
+        tick.tick().await;
+        let ready = state.lost_sessions();
+        if ready.is_empty() {
+            reached = 0;
+            continue;
+        }
+        let look = tokio::task::spawn_blocking(crate::reconnect::online);
+        let online = matches!(tokio::time::timeout(Duration::from_secs(15), look).await, Ok(Ok(true)));
+        reached = if online { reached + 1 } else { 0 };
+        if reached < 2 {
+            continue;
+        }
+        for id in ready {
+            let woken = lock(&state.sessions).carry_on(&id);
+            eprintln!("mewo: session {}: the internet is back, {}", id.chars().take(8).collect::<String>(), if woken { "told to carry on" } else { "but nothing listens" });
         }
     }
 }
@@ -1839,5 +2391,432 @@ async fn wait_for_shutdown() {
         Err(_) => {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+/// For tests: the folder `test_state(name)` keeps its files in.
+#[cfg(test)]
+pub(crate) fn test_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("mewo-daemon-{}-{name}", std::process::id()))
+}
+
+/// For tests (here and in control.rs): a daemon's state with nothing in it,
+/// no phone and no peer. Its files would be in the temp folder; a test that
+/// keeps to requests without a session never writes them (one that lists a
+/// message to send does, and removes `test_dir(name)` when it is done).
+#[cfg(test)]
+pub(crate) fn test_state(name: &str) -> AppState {
+    let dir = test_dir(name);
+    let (tx, _rx) = broadcast::channel::<Push>(BROADCAST_CAPACITY);
+    AppState {
+        config: serde_json::from_value(json!({"pc_id": "pc-test", "name": "Test"})).unwrap(),
+        fp: String::new(),
+        devices: Mutex::new(Vec::new()),
+        store: Mutex::new(Store::load(dir.join("events.json"))),
+        requests: Mutex::new(Requests::default()),
+        sessions: Mutex::new(Sessions::load(dir.join("sessions.json"))),
+        outbox: Mutex::new(outbox::Outbox::load(dir.join("outbox.json"))),
+        rescans: Mutex::new(HashMap::new()),
+        tx,
+        pair_codes: Mutex::new(HashMap::new()),
+        connected: AtomicUsize::new(0),
+        console_seen: AtomicU64::new(0),
+        relay_up: AtomicBool::new(false),
+        prs: prs::PrCache::default(),
+        peers: peers::Peers::default(),
+        starts: Arc::new(Mutex::new(Vec::new())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn permission() -> Request {
+        Request { kind: "permission".to_string(), tool: "Bash".to_string(), ..Request::default() }
+    }
+
+    #[test]
+    fn merge_on_pass_never_merges_a_blocked_session() {
+        use crate::reports::Word;
+        let s = |status: &str, draft: bool| policy::PlanSession { n: 19, status: status.to_string(), pr_draft: draft, ..Default::default() };
+        let said = |w: Word, at: u64| move || Some((w, at));
+        let ok = s("In review: https://x/pull/61", false);
+        // Reviewed, and nothing says that it is blocked. By hand: no run.
+        assert_eq!(merge_waits(&ok, true, Some(0), said(Word::Nothing, 0)), None);
+        assert_eq!(merge_waits(&ok, true, None, || panic!("not asked")), None);
+        // Each sign alone is enough.
+        assert!(merge_waits(&ok, false, Some(0), said(Word::Free, 90)).is_some());
+        assert!(merge_waits(&s("In review", true), true, Some(0), said(Word::Free, 90)).is_some());
+        assert!(merge_waits(&s("**Blocked** (question 27)", false), true, Some(0), said(Word::Free, 90)).is_some());
+        assert!(merge_waits(&s("Blocked: waits for #525", false), true, None, || None).is_some());
+        assert!(merge_waits(&ok, true, Some(0), said(Word::Blocked, 50)).is_some());
+        assert!(merge_waits(&ok, true, Some(0), || None).is_some());
+        // The plan said it, and the session took it back later, before, never.
+        assert_eq!(merge_waits(&ok, true, Some(60), said(Word::Free, 90)), None);
+        assert!(merge_waits(&ok, true, Some(60), said(Word::Free, 50)).is_some());
+        assert!(merge_waits(&ok, true, Some(60), said(Word::Nothing, 0)).is_some());
+    }
+
+    #[test]
+    fn a_console_counts_as_on_screen_for_twenty_seconds() {
+        let seen = 5_000;
+        // Never seen, however early it is asked.
+        assert!(!console_within(0, 1));
+        assert!(!console_within(0, seen));
+        assert!(console_within(seen, seen));
+        assert!(console_within(seen, seen + 20_000));
+        assert!(!console_within(seen, seen + 20_001));
+        assert!(!console_within(seen, seen + 3_600_000));
+
+        let state = test_state("console");
+        assert!(!state.console_live());
+        state.console_here();
+        assert_ne!(state.console_seen.load(Ordering::SeqCst), 0);
+        assert!(state.console_live());
+    }
+
+    #[test]
+    fn a_console_answer_that_does_not_fit_leaves_the_request_pending() {
+        let state = test_state("bad-answer");
+        let mut live = state.tx.subscribe();
+        let (id, mut reply_rx) = state.add_request(permission(), String::new());
+        assert!(matches!(live.try_recv(), Ok(Push::Request(_))));
+
+        // Always allow is not offered for this request.
+        let reply = state.answer_from_console(&id, &json!({"action": "allow_always"}));
+        assert_eq!(reply, json!({"ok": false, "error": "bad_answer", "detail": "Always allow is not offered for this request"}));
+        assert_eq!(state.pending_count(), 1);
+        assert!(reply_rx.try_recv().is_err());
+        assert!(live.try_recv().is_err());
+
+        assert_eq!(state.answer_from_console(&id, &json!({"action": "deny", "message": " no "})), json!({"ok": true}));
+        assert_eq!(state.pending_count(), 0);
+        assert!(matches!(reply_rx.try_recv(), Ok(AskReply::Answer(a)) if a == json!({"action": "deny", "message": "no"})));
+        assert!(matches!(live.try_recv(), Ok(Push::Resolved { request_id, by: "pc" }) if request_id == id));
+    }
+
+    #[test]
+    fn the_first_answer_wins_between_a_phone_and_the_console() {
+        let state = test_state("first-wins");
+        let (id, mut reply_rx) = state.add_request(permission(), String::new());
+        assert_eq!(state.answer_from_console(&id, &json!({"action": "allow"})), json!({"ok": true}));
+        assert!(!state.answer_request(&id, json!({"action": "deny"})));
+        assert_eq!(state.resolved_by(&id), "pc");
+        assert!(matches!(reply_rx.try_recv(), Ok(AskReply::Answer(a)) if a == json!({"action": "allow"})));
+
+        // The other way round: the console is told who had it.
+        let (id, mut reply_rx) = state.add_request(permission(), String::new());
+        assert!(state.answer_request(&id, json!({"action": "deny"})));
+        assert_eq!(state.answer_from_console(&id, &json!({"action": "allow"})), json!({"ok": false, "error": "gone", "by": "phone"}));
+        assert!(matches!(reply_rx.try_recv(), Ok(AskReply::Answer(a)) if a == json!({"action": "deny"})));
+
+        let (id, _reply_rx) = state.add_request(permission(), String::new());
+        assert!(state.cancel_request(&id, "timeout"));
+        assert_eq!(state.answer_from_console(&id, &json!({"action": "allow"})), json!({"ok": false, "error": "gone", "by": "timeout"}));
+        // One that never was.
+        assert_eq!(state.answer_from_console("ffffffff", &json!({"action": "allow"})), json!({"ok": false, "error": "gone", "by": "pc"}));
+    }
+
+    /// v4.2: Claude Code says that its own prompt is open while a request is
+    /// pending for it. That is dropped as a duplicate, and must not be lost
+    /// when the request goes back to the PC.
+    #[test]
+    fn a_request_given_back_leaves_the_prompt_on_the_pc_told() {
+        let name = "give-back";
+        let dir = test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(name);
+        let id = "5e550000-0000-4000-8000-000000000042";
+        let short = &id[..8];
+        let meta = Meta { session_id: id.to_string(), cwd: "/w/shop".to_string(), ..Meta::default() };
+        let asked = || Request { session: short.to_string(), project: "shop".to_string(), ..permission() };
+        let notice = || Event { kind: "needs_input".to_string(), detail: "permission_prompt".to_string(), project: "shop".to_string(), session: short.to_string(), session_id: id.to_string(), message: "Claude needs your permission to use Bash".to_string(), ..Event::default() };
+        let shown = |state: &AppState| lock(&state.sessions).get(id).map(|s| s.state).unwrap();
+        let stored = |state: &AppState| state.events_since(0).into_iter().map(|e| (e.kind, e.detail, e.session_id)).collect::<Vec<_>>();
+
+        // The prompt is open on the PC while the hook waits.
+        state.set_session_state(&meta, "working", None);
+        let (request, mut reply_rx) = state.add_request(asked(), String::new());
+        assert_eq!(shown(&state), "waiting");
+        assert!(state.emit(notice(), &meta).is_none());
+        assert!(stored(&state).is_empty());
+        let mut live = state.tx.subscribe();
+        assert!(state.give_back_request(&request, false));
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(state.resolved_by(&request), "pc");
+        assert!(matches!(reply_rx.try_recv(), Ok(AskReply::Error("cancelled"))));
+        assert_eq!(shown(&state), "waiting");
+        assert_eq!(stored(&state), [("needs_input".to_string(), "permission_prompt".to_string(), id.to_string())]);
+        // The phones hear of both, the request first.
+        assert!(matches!(live.try_recv(), Ok(Push::Resolved { request_id, by: "pc" }) if request_id == request));
+        assert!(matches!(live.try_recv(), Ok(Push::Event(e)) if e.id == state.last_id() && e.id != 0 && e.ts != 0 && e.detail == "permission_prompt"));
+        // Once only.
+        assert!(!state.give_back_request(&request, false));
+        assert_eq!(stored(&state).len(), 1);
+
+        // Nothing was said of a prompt on the PC: the session carries on, as
+        // after cancel_request.
+        state.set_session_state(&meta, "working", None);
+        let (request, _reply_rx) = state.add_request(asked(), String::new());
+        assert_eq!(shown(&state), "waiting");
+        assert!(state.give_back_request(&request, false));
+        assert_eq!(shown(&state), "working");
+        assert_eq!(stored(&state).len(), 1);
+
+        // Any other end of a request drops what was kept with it: the hook
+        // exited, the session moved on, the request expired, an answer from
+        // the console, one from a phone.
+        for end in 0..5 {
+            let (request, mut reply_rx) = state.add_request(asked(), String::new());
+            assert!(state.emit(notice(), &meta).is_none());
+            assert_eq!(shown(&state), "waiting");
+            match end {
+                0 => assert!(state.cancel_request(&request, "pc")),
+                1 => state.cancel_session_requests(short, "stop"),
+                2 => assert!(state.cancel_request(&request, "timeout")),
+                3 => assert_eq!(state.answer_from_console(&request, &json!({"action": "allow"})), json!({"ok": true})),
+                _ => assert!(state.answer_request(&request, json!({"action": "allow"}))),
+            }
+            let reply = reply_rx.try_recv();
+            match end {
+                0 | 1 => assert!(matches!(reply, Ok(AskReply::Error("cancelled"))), "{end}"),
+                2 => assert!(matches!(reply, Ok(AskReply::Error("timeout"))), "{end}"),
+                _ => assert!(matches!(reply, Ok(AskReply::Answer(a)) if a == json!({"action": "allow"})), "{end}"),
+            }
+            assert_eq!(state.pending_count(), 0, "{end}");
+            assert_eq!(shown(&state), "working", "{end}");
+            assert_eq!(stored(&state).len(), 1, "{end}");
+        }
+
+        // Two prompts of one session: what was said stays a duplicate while
+        // one of them is pending, and is stored once.
+        let (first, _first_rx) = state.add_request(asked(), String::new());
+        let (second, _second_rx) = state.add_request(asked(), "agent-1".to_string());
+        assert!(state.emit(notice(), &meta).is_none());
+        assert!(state.give_back_request(&first, false));
+        assert_eq!(shown(&state), "waiting");
+        assert_eq!(stored(&state).len(), 1);
+        assert!(state.give_back_request(&second, false));
+        assert_eq!(shown(&state), "waiting");
+        assert_eq!(stored(&state).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn draft(to: &str, text: &str) -> outbox::Draft {
+        outbox::Draft { to: to.to_string(), via: "WhatsApp".to_string(), text: text.to_string(), ts: 0 }
+    }
+
+    /// The next thing the phones were sent, when it is a message to send.
+    fn pushed(live: &mut broadcast::Receiver<Push>) -> Option<outbox::Item> {
+        match live.try_recv() {
+            Ok(Push::Outbox(item)) => Some(item),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_message_to_send_reaches_the_phones_when_it_is_new_changed_or_removed() {
+        let name = "outbox-push";
+        let _ = std::fs::remove_dir_all(test_dir(name));
+        let state = test_state(name);
+        let mut live = state.tx.subscribe();
+        let drafts = [draft("Ahmed Ali", "The PRD is ready."), draft("Lina", "QA can start.")];
+
+        state.outbox_feed("s1", "Checkout fix", "shop", &drafts);
+        let ahmed = pushed(&mut live).expect("the first message");
+        let lina = pushed(&mut live).expect("the second message");
+        assert_eq!((ahmed.to.as_str(), ahmed.session_title.as_str(), ahmed.project.as_str()), ("Ahmed Ali", "Checkout fix", "shop"));
+        assert_eq!(ahmed.id, outbox::id_of("s1", "Ahmed Ali", "The PRD is ready."));
+        assert_eq!(state.outbox_list().len(), 2);
+
+        // The next scan reads the same transcript: nothing new, nothing sent.
+        state.outbox_feed("s1", "Checkout fix", "shop", &drafts);
+        state.outbox_feed("s1", "Checkout fix", "shop", &[]);
+        assert!(live.try_recv().is_err());
+        // A new title goes out with the items it changes.
+        state.outbox_feed("s1", "Coupons", "shop", &drafts[..1]);
+        assert_eq!(pushed(&mut live).expect("the renamed one").session_title, "Coupons");
+        assert!(live.try_recv().is_err());
+
+        let sent = state.outbox_set(&ahmed.id, true).expect("listed");
+        assert!(sent.sent_at > 0);
+        assert_eq!(pushed(&mut live), Some(sent));
+        assert_eq!(state.outbox_set(&ahmed.id, false).expect("listed").sent_at, 0);
+        assert_eq!(pushed(&mut live).expect("not sent again").sent_at, 0);
+
+        assert!(state.outbox_remove(&lina.id));
+        let gone = pushed(&mut live).expect("the removed one");
+        assert!(gone.removed);
+        assert_eq!(gone.id, lina.id);
+        let left: Vec<String> = state.outbox_list().into_iter().map(|i| i.id).collect();
+        assert_eq!(left, [ahmed.id.clone()]);
+
+        // Not listed (any more): said, and the phones hear nothing.
+        assert!(!state.outbox_remove(&lina.id));
+        assert_eq!(state.outbox_set(&lina.id, true), None);
+        assert_eq!(state.outbox_set("0000000000000000", true), None);
+        assert!(live.try_recv().is_err());
+        // The same transcript again does not bring the removed one back.
+        state.outbox_feed("s1", "Coupons", "shop", &drafts);
+        assert!(live.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(test_dir(name));
+    }
+
+    #[test]
+    fn a_list_too_heavy_for_one_reply_keeps_what_is_still_to_send() {
+        let item = |n: u64, sent_at: u64| outbox::Item {
+            id: format!("{n:016x}"),
+            session_id: "s1".to_string(),
+            to: "Ahmed".to_string(),
+            text: "م".repeat(500),
+            ts: 2_000_000 - n,
+            sent_at,
+            ..outbox::Item::default()
+        };
+        // Newest first: every other one is sent.
+        let list: Vec<outbox::Item> = (0..40).map(|n| item(n, if n % 2 == 0 { 0 } else { 7 })).collect();
+        let one = serde_json::to_vec(&list[0]).unwrap().len() + 1;
+        assert!(one > 1000, "the text counts in bytes");
+        let ids = |list: &[outbox::Item]| list.iter().map(|i| i.ts).collect::<Vec<u64>>();
+
+        // Room for all of it: as it is.
+        assert_eq!(outbox_fit(list.clone(), OUTBOX_REPLY_BYTES), list);
+        assert_eq!(outbox_fit(Vec::new(), 0), Vec::new());
+        // Room for 25: the 20 still to send and the 5 newest sent ones, in
+        // the order of the list.
+        let cut = outbox_fit(list.clone(), 25 * one + one / 2);
+        assert_eq!(cut.len(), 25);
+        assert_eq!(cut.iter().filter(|i| i.sent_at == 0).count(), 20);
+        let sent: Vec<u64> = cut.iter().filter(|i| i.sent_at > 0).map(|i| i.ts).collect();
+        assert_eq!(sent, ids(&[item(1, 7), item(3, 7), item(5, 7), item(7, 7), item(9, 7)]));
+        assert!(cut.windows(2).all(|w| w[0].ts > w[1].ts));
+        // Room for 3: the newest still to send.
+        assert_eq!(ids(&outbox_fit(list.clone(), 3 * one)), ids(&[item(0, 0), item(2, 0), item(4, 0)]));
+        assert!(outbox_fit(list, one - 1).is_empty());
+    }
+
+    /// One line of a transcript: a reply of Claude.
+    fn reply(uuid: &str, text: &str) -> String {
+        format!("{}\n", json!({"type": "assistant", "uuid": uuid, "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}]}}))
+    }
+
+    async fn listed(state: &AppState, count: usize) -> Vec<outbox::Item> {
+        for _ in 0..500 {
+            let list = state.outbox_list();
+            if list.len() >= count && lock(&state.rescans).is_empty() {
+                return list;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{count} message(s) to send were not listed");
+    }
+
+    /// v4.4: no hook tells of an error or a crash; the phones hear of both.
+    #[tokio::test]
+    async fn an_error_and_a_crash_are_told_once() {
+        let name = "outcomes";
+        let dir = test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(name);
+        let mut live = state.tx.subscribe();
+        let mut events = || -> Vec<(String, String, String)> {
+            std::iter::from_fn(|| live.try_recv().ok()).filter_map(|p| match p { Push::Event(e) => Some((e.kind, e.detail, e.session_id)), _ => None }).collect()
+        };
+        let id = "5e550000-0000-4000-8000-000000000002";
+        let transcript = dir.join("t.jsonl");
+        let error = |ts: &str| format!("{}\n", json!({"type": "assistant", "uuid": "e1", "timestamp": ts, "isApiErrorMessage": true, "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: Can't reach the API server"}]}}));
+        std::fs::write(&transcript, error("2099-01-01T00:00:00.000Z")).unwrap();
+        let meta = Meta { session_id: id.to_string(), cwd: "/w/shop".to_string(), transcript_path: transcript.to_string_lossy().into_owned(), ..Meta::default() };
+        state.set_session_state(&meta, "working", None);
+        state.refresh_sessions(None).await;
+        state.refresh_sessions(None).await;
+        assert_eq!(events(), [("needs_input".to_string(), "error".to_string(), id.to_string())]);
+        let shown = |state: &AppState| lock(&state.sessions).get(id).map(|s| (s.state, s.outcome)).unwrap();
+        assert_eq!(shown(&state), ("idle".to_string(), "failed".to_string()));
+        // "Claude is waiting for your input", a minute later: known already.
+        let idle = Event { kind: "needs_input".to_string(), detail: "idle_prompt".to_string(), session_id: id.to_string(), ..Event::default() };
+        assert!(state.emit(idle, &meta).is_none());
+        assert_eq!(shown(&state), ("idle".to_string(), "failed".to_string()));
+        assert!(events().is_empty());
+        // The user types "continue", and Claude Code crashes.
+        state.set_session_state(&meta, "working", None);
+        let held = presence::Presence { sessions: [(id.to_string(), presence::Held { status: "busy".to_string(), since: 0 })].into(), unsure: false };
+        state.reconcile(&held);
+        state.reconcile(&presence::Presence::default());
+        assert!(events().is_empty());
+        lock(&state.sessions).gone_for_a_while(id);
+        state.reconcile(&presence::Presence::default());
+        state.reconcile(&presence::Presence::default());
+        assert_eq!(events(), [("session_end".to_string(), "gone".to_string(), id.to_string())]);
+        assert_eq!(shown(&state), ("ended".to_string(), "gone".to_string()));
+        // Left with Ctrl+C: the hook's reason reaches the session.
+        let end = Event { kind: "session_end".to_string(), detail: "prompt_input_exit".to_string(), ..Event::default() };
+        let other = Meta { session_id: "5e550000-0000-4000-8000-000000000003".to_string(), ..Meta::default() };
+        state.set_session_state(&other, "idle", None);
+        state.emit(end, &other);
+        assert_eq!(lock(&state.sessions).get(&other.session_id).map(|s| (s.state, s.outcome)), Some(("ended".to_string(), "stopped".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_finished_reply_is_read_for_its_messages_to_send() {
+        let name = "outbox-scan";
+        let dir = test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shop")).unwrap();
+        let state = Arc::new(test_state(name));
+        let mut live = state.tx.subscribe();
+        let id = "5e550000-0000-4000-8000-000000000001";
+        let transcript = dir.join("shop.jsonl");
+        let first = format!(
+            "{}\n{}{}",
+            json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": "is the PRD ready?"}}),
+            json!({"type": "ai-title", "aiTitle": "Checkout fix"}).to_string() + "\n",
+            reply("a1", "It is. Send this to Ahmed:\n\n[send]: # \"Ahmed Ali | WhatsApp\"\n```\nThe PRD is ready for your signature.\n```"),
+        );
+        std::fs::write(&transcript, &first).unwrap();
+        let meta = Meta {
+            session_id: id.to_string(),
+            cwd: dir.join("shop").to_string_lossy().into_owned(),
+            transcript_path: transcript.to_string_lossy().into_owned(),
+            ..Meta::default()
+        };
+        // The Stop hook, then the SessionEnd hook of a headless session: one
+        // read serves both, and an ended session is still read.
+        state.set_session_state(&meta, "idle", Some("It is."));
+        state.scan_soon(id);
+        state.set_session_state(&meta, "ended", None);
+        state.scan_soon(id);
+        state.scan_soon("");
+        assert_eq!(lock(&state.rescans).get(id), Some(&true));
+        assert_eq!(lock(&state.rescans).len(), 1);
+
+        let list = listed(&state, 1).await;
+        assert_eq!(list.len(), 1);
+        let item = &list[0];
+        assert_eq!((item.to.as_str(), item.via.as_str(), item.text.as_str()), ("Ahmed Ali", "WhatsApp", "The PRD is ready for your signature."));
+        assert_eq!((item.session_id.as_str(), item.session_title.as_str(), item.project.as_str()), (id, "Checkout fix", "shop"));
+        assert!(item.ts > 0 && item.sent_at == 0);
+        let pushes: Vec<Push> = std::iter::from_fn(|| live.try_recv().ok()).collect();
+        assert_eq!(pushes.iter().filter(|p| matches!(p, Push::Outbox(i) if i.id == item.id)).count(), 1);
+
+        // A later reply changes nothing a phone sees of the session (the
+        // scan pushes no session), and its message is listed all the same.
+        let second = reply("a2", "And tell Lina:\n\n[send]: # \"Lina\"\n> QA can start.");
+        std::fs::write(&transcript, format!("{first}{second}")).unwrap();
+        state.refresh_sessions(Some(id)).await;
+        let pushes: Vec<Push> = std::iter::from_fn(|| live.try_recv().ok()).collect();
+        assert!(matches!(pushes.as_slice(), [Push::Outbox(i)] if i.to == "Lina" && i.text == "QA can start." && i.session_title == "Checkout fix"));
+        assert_eq!(state.outbox_list().len(), 2);
+
+        // Opening the chat reads the transcript too, and lists nothing twice.
+        let (_, items) = state.chat(id, 20).await.expect("the session is known");
+        assert!(items.iter().all(|i| !i.text.contains("[send]")));
+        assert_eq!(state.outbox_list().len(), 2);
+        assert!(std::iter::from_fn(|| live.try_recv().ok()).all(|p| !matches!(p, Push::Outbox(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,11 +20,18 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// after `mewo install`), keep trying to re-register for this long.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(15);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+/// A connection that lasted this long was a daemon at work: losing it is a
+/// new restart, with a `RECONNECT_WINDOW` of its own. Longer than
+/// `WRITE_TIMEOUT`, so a daemon that hangs does not count as one.
+const HELD: Duration = Duration::from_secs(5);
 const MESSAGE_PREFIX: &str = "The user sent this message from their phone (via Mewo on Fire). Treat it exactly as if they had typed it in this session:\n\n";
 /// v4.0: the editor shows a hook's message only as "Stop hook feedback", so
 /// Claude quotes it first; the phone's chat leaves that line out
 /// (transcript.rs).
 pub const ECHO_MARK: &str = "📱 From your phone:";
+/// v4.6: what goes before `reconnect::message()` in a reply of the daemon,
+/// so it is not handed on as the user's.
+const CARRY_ON: char = '\u{0}';
 /// Longest quote of the message in that line.
 const ECHO_CHARS: usize = 200;
 
@@ -32,12 +39,27 @@ pub fn run() -> ! {
     // Exit code 0 or 2 only, even on panic.
     std::panic::set_hook(Box::new(|_| {}));
     let code = match std::panic::catch_unwind(try_run) {
+        // v4.6: the internet is back. Mewo's own words, never the user's.
+        Ok(Some(text)) if text.starts_with(CARRY_ON) => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr.write_all(text.trim_start_matches(CARRY_ON).as_bytes());
+            let _ = stderr.flush();
+            2
+        }
         Ok(Some(text)) => {
             let mut stderr = std::io::stderr().lock();
             let _ = stderr.write_all(MESSAGE_PREFIX.as_bytes());
             let _ = stderr.write_all(text.as_bytes());
             let _ = stderr.write_all(echo_instruction(&text).as_bytes());
-            // No UserPromptSubmit hook runs for a message from the phone.
+            // No UserPromptSubmit hook runs for a message from the phone, so
+            // what `mewo context` asks of Claude goes here: each in brackets
+            // and starting with "Mewo on Fire", where the chat cuts the
+            // phone's text (transcript.rs).
+            if crate::config::outbox_enabled() {
+                let _ = stderr.write_all(b"\n\n(");
+                let _ = stderr.write_all(crate::outbox::INSTRUCTION.as_bytes());
+                let _ = stderr.write_all(b")");
+            }
             if crate::config::suggestions_enabled() {
                 let _ = stderr.write_all(b"\n\n(");
                 let _ = stderr.write_all(crate::suggest::INSTRUCTION.as_bytes());
@@ -87,6 +109,16 @@ fn try_run() -> Option<String> {
     } else {
         ""
     };
+    // v4.6: the turn ended on an error, and no Stop hook comes.
+    // Not in a headless run (`claude -p` is `sdk-cli`): it ends with the
+    // error, and Claude Code would wait for this hook before it ends. Nor in
+    // a program's own session (`sdk-ts`, `sdk-py`): that program sees to it.
+    // Mewo Session's chat is a window and sets MEWO_CHAT (runner.rs).
+    let failed = str_of(&v, "hook_event_name") == "StopFailure";
+    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default();
+    if failed && ((entrypoint.starts_with("sdk-") && std::env::var_os("MEWO_CHAT").is_none()) || std::env::var_os("MEWO_HEADLESS").is_some()) {
+        return None;
+    }
     let mut cwd = str_of(&v, "cwd").to_string();
     if cwd.is_empty() {
         cwd = std::env::current_dir()
@@ -100,9 +132,10 @@ fn try_run() -> Option<String> {
         "transcript_path": str_of(&v, "transcript_path"),
         "host_session_id": crate::hook::host_session_id(),
         "start": start,
+        "failed": failed,
         // `claude-vscode` in the VS Code extension: only such a session takes
         // the first message of a session a phone started in VS Code.
-        "entrypoint": std::env::var("CLAUDE_CODE_ENTRYPOINT").unwrap_or_default(),
+        "entrypoint": entrypoint,
     });
     wait_for_message(&req)
 }
@@ -110,17 +143,26 @@ fn try_run() -> Option<String> {
 /// Send `listen` and block (no read timeout) until the daemon replies. The
 /// phone's text, or None for any other reply.
 fn wait_for_message(req: &Value) -> Option<String> {
+    wait_with(|| control::request_blocking(req, WRITE_TIMEOUT), RECONNECT_WINDOW, HELD, RECONNECT_DELAY)
+}
+
+/// `request` until it has a reply, through any number of daemon restarts;
+/// None once the daemon stays away for `window`.
+fn wait_with(mut request: impl FnMut() -> anyhow::Result<Value>, window: Duration, held: Duration, delay: Duration) -> Option<String> {
     let mut give_up_at: Option<Instant> = None;
     loop {
-        match control::request_blocking(req, WRITE_TIMEOUT) {
+        let asked = Instant::now();
+        match request() {
             Ok(resp) => return reply_text(&resp),
             Err(_) => {
-                let deadline =
-                    *give_up_at.get_or_insert_with(|| Instant::now() + RECONNECT_WINDOW);
+                if asked.elapsed() >= held {
+                    give_up_at = None;
+                }
+                let deadline = *give_up_at.get_or_insert_with(|| Instant::now() + window);
                 if Instant::now() >= deadline {
                     return None;
                 }
-                std::thread::sleep(RECONNECT_DELAY);
+                std::thread::sleep(delay);
             }
         }
     }
@@ -130,10 +172,50 @@ fn reply_text(resp: &Value) -> Option<String> {
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
+    if resp.get("carry_on").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("{CARRY_ON}{}", crate::reconnect::message()));
+    }
     let text = resp.get("text").and_then(Value::as_str)?;
     if text.trim().is_empty() {
         None
     } else {
         Some(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn listens_through_every_restart() {
+        // Three daemons that each held the connection longer than the window, then a message.
+        let mut n = 0;
+        let got = wait_with(
+            || {
+                n += 1;
+                match n {
+                    1 | 3 | 5 => {
+                        std::thread::sleep(MS(120));
+                        anyhow::bail!("the daemon went away")
+                    }
+                    2 | 4 | 6 => anyhow::bail!("not up yet"),
+                    _ => Ok(json!({"ok": true, "text": "hello"})),
+                }
+            },
+            MS(80),
+            MS(50),
+            MS(5),
+        );
+        assert_eq!((got.as_deref(), n), (Some("hello"), 7));
+    }
+
+    #[test]
+    fn gives_up_when_no_daemon_comes_back() {
+        let from = Instant::now();
+        assert_eq!(wait_with(|| anyhow::bail!("refused"), MS(60), MS(50), MS(5)), None);
+        assert!(from.elapsed() >= MS(60));
     }
 }

@@ -134,16 +134,30 @@ enum DaemonClient {
     return opened ? ["ok": true] : ["ok": false, "error": "Claude Desktop did not take the link"]
   }
 
-  /// Roles, apps and workspaces that come with `features`.
-  private static func featuresMeta(at path: String) -> [String: Any] {
-    guard let r = try? request(at: path, ["cmd": "features"], timeout: 20), r["ok"] as? Bool == true else { return [:] }
-    return ["roles": r["roles"] ?? [:], "apps": r["apps"] ?? [:], "role_names": r["role_names"] ?? [], "workspaces": r["workspaces"] ?? []]
+  /// The features and what comes with them, or nil when the daemon did not
+  /// answer in time: "no answer" is not "no features". The reply is large
+  /// and can take seconds while a build runs, so it has a loop of its own.
+  static func features() -> [String: Any]? {
+    for c in candidates where !c.legacy && FileManager.default.fileExists(atPath: c.path) {
+      guard let r = try? request(at: c.path, ["cmd": "features"], timeout: 30), r["ok"] as? Bool == true,
+            let list = r["features"] as? [Any] else { return nil }
+      // Inside work hours `next_start` is just the time now, different in every
+      // reply; the page shows it only outside them.
+      var work = r["work"] as? [String: Any] ?? [:]
+      if work["within"] as? Bool == true { work["next_start"] = nil }
+      let meta: [String: Any] = [
+        "roles": r["roles"] ?? [:], "apps": r["apps"] ?? [:], "role_names": r["role_names"] ?? [],
+        "workspaces": r["workspaces"] ?? [], "plane": r["plane"] ?? [:], "work": work,
+      ]
+      return ["features": list, "features_meta": meta]
+    }
+    return nil
   }
 
   /// A control request from the page, to this daemon (not a legacy one):
   /// the pipeline view's commands only.
   static func forward(_ req: [String: Any]) -> [String: Any] {
-    let allowed = ["features", "sign", "plan_status", "scan", "set_check", "start_session", "request_sign", "flow_next", "flow_set", "estimate", "estimates_done", "export_handoff", "uat_user", "release", "close_branches", "new_feature", "set_role", "rollback", "unsign", "prds", "set_prd", "set_design", "flow_redo", "build_set", "session_detail", "session_stop", "work_hours", "notes", "note_add", "note_set", "note_remove", "notes_send", "peers", "peer_scan", "peer_pair", "peer_remove", "new_session", "plane_config", "plane_test", "plane_status", "plane_members", "plane_projects", "plane_signin", "plane_mine", "plane_tasks", "plane_task_add", "plane_task_done", "plane_sync", "plane_disconnect", "console_get", "console_set"]
+    let allowed = ["features", "reports", "sign", "plan_status", "scan", "set_check", "start_session", "request_sign", "flow_next", "flow_set", "estimate", "estimates_done", "export_handoff", "uat_user", "release", "close_branches", "new_feature", "set_role", "rollback", "unsign", "prds", "set_prd", "set_design", "flow_redo", "build_set", "session_detail", "session_stop", "session_merge", "work_hours", "notes", "note_add", "note_set", "note_remove", "notes_send", "peers", "peer_scan", "peer_pair", "peer_remove", "new_session", "plane_config", "plane_test", "plane_status", "plane_members", "plane_projects", "plane_signin", "plane_mine", "plane_tasks", "plane_task_add", "plane_task_done", "plane_sync", "plane_disconnect", "console_get", "console_set", "answer", "outbox", "outbox_set", "outbox_remove", "auto_continue", "session_retry"]
     guard let cmd = req["cmd"] as? String, allowed.contains(cmd) else { return ["ok": false, "error": "not a console command"] }
     for c in candidates where !c.legacy && FileManager.default.fileExists(atPath: c.path) {
       if let r = try? request(at: c.path, req, timeout: 20) { return r }
@@ -152,9 +166,23 @@ enum DaemonClient {
     return ["ok": false, "error": "The daemon is not running"]
   }
 
+  /// v4.2: tells the daemon that the console is on screen and nothing else:
+  /// `requests` with `console: true`, its reply thrown away. To the daemon
+  /// `collect` reads, the first one that answers. The timeout is short: it
+  /// is sent every five seconds, and the next one makes up for a missed one.
+  static func onScreen() {
+    for c in candidates where FileManager.default.fileExists(atPath: c.path) {
+      if (try? request(at: c.path, ["cmd": "requests", "console": true], timeout: 2)) != nil { return }
+    }
+  }
+
   /// Everything the page shows, from the first daemon that answers; the
-  /// same shape as `mewo dashboard`'s `/api/state`.
-  static func collect() -> [String: Any] {
+  /// same shape as `mewo dashboard`'s `/api/state`, without the features:
+  /// the page keeps the ones it has until `features()` brings new ones.
+  /// [onScreen]: the window can be seen now, so the daemon may keep a
+  /// prompt for it (`console: true`, PROTOCOL.md v4.2).
+  static func collect(onScreen: Bool) -> [String: Any] {
+    let pending: [String: Any] = onScreen ? ["cmd": "requests", "console": true] : ["cmd": "requests"]
     let now = Int(Date().timeIntervalSince1970 * 1000)
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
     var problem = ""
@@ -166,10 +194,10 @@ enum DaemonClient {
           "daemon": status,
           "sessions": tagged(list(at: c.path, ["cmd": "sessions"], "sessions")),
           "events": list(at: c.path, ["cmd": "events", "limit": 120], "events"),
-          "requests": list(at: c.path, ["cmd": "requests"], "requests"),
-          "features": c.legacy ? [] : list(at: c.path, ["cmd": "features"], "features"),
-          "features_meta": c.legacy ? [:] : featuresMeta(at: c.path),
+          "requests": list(at: c.path, pending, "requests"),
           "peers": c.legacy ? [] : list(at: c.path, ["cmd": "peers"], "peers"),
+          // v4.3: the messages to send; an older daemon does not know the command, so none.
+          "outbox": c.legacy ? [] : list(at: c.path, ["cmd": "outbox"], "items"),
           "legacy": c.legacy,
           "now": now,
           "version": version,

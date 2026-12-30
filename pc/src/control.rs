@@ -32,6 +32,9 @@ const MAX_REQUEST_BYTES: u64 = 1 << 20;
 /// `mewo chat`: default and maximum number of items.
 const CHAT_DEFAULT_LIMIT: usize = 20;
 const CHAT_MAX_LIMIT: usize = 1000;
+/// v4.2: how often a prompt kept only for the console looks whether the
+/// console is still on screen (short in tests, which wait for it).
+const CONSOLE_CHECK: Duration = Duration::from_millis(if cfg!(test) { 30 } else { 5000 });
 
 // ---------------------------------------------------------------------------
 // Client (blocking)
@@ -197,6 +200,14 @@ async fn handle_conn(state: Arc<AppState>, stream: tokio::net::UnixStream) -> Re
                         crate::sessions::SendOutcome::Rejected(r) => json!({"ok": false, "error": r.to_string()}),
                     }
                 }
+                // v4.8: "Try again" on a session that stopped on an error.
+                "session_retry" => {
+                    let id = req.get("id").and_then(Value::as_str).unwrap_or("");
+                    match state.retry_session(id).await {
+                        crate::sessions::SendOutcome::Rejected(r) => json!({"ok": false, "error": r}),
+                        _ => json!({"ok": true}),
+                    }
+                }
                 "notes_send" => {
                     let artifact = req.get("artifact").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let all = notes::list(&artifact);
@@ -267,6 +278,18 @@ The design is the Design artifact{}: open it and apply the notes to its boards."
                     None => json!({"ok": false, "error": "prefs missing"}),
                 },
                 "chat" => handle_chat(&state, &req).await,
+                // v4.2: the console answers a request of a paired PC. This hub
+                // checks the answer, sends it and waits for that PC's word.
+                "answer" if is_for_peer(&state, &req) => {
+                    let pc_id = req.get("pc_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let id = req.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let answer = req.get("answer").cloned().unwrap_or(Value::Null);
+                    let reply = state.peers.answer(&pc_id, &id, &answer).await;
+                    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                        eprintln!("mewo: request {id} of peer {pc_id} answered in the console");
+                    }
+                    reply
+                }
                 // v2.0: a command for another PC of the network goes through this hub.
                 cmd if is_for_peer(&state, &req) => {
                     let pc_id = req.get("pc_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -275,6 +298,7 @@ The design is the Design artifact{}: open it and apply the notes to its boards."
                         let ty = match cmd {
                             "features" => "get_features".to_string(),
                             "scan" => "get_scan".to_string(),
+                            "outbox" => "get_outbox".to_string(),
                             other => other.to_string(),
                         };
                         o.remove("cmd");
@@ -311,7 +335,16 @@ The design is the Design artifact{}: open it and apply the notes to its boards."
                 }
                 // v1.7: the TORCH flow.
                 "features" => state.features_json().await,
-                _ => handle_request(&state, &req),
+                _ => {
+                    let resp = handle_request(&state, &req);
+                    // v4.3: a reply just finished, or its session ended: the
+                    // transcript is read again in a moment, so the messages
+                    // to send it holds are listed with nobody polling.
+                    if let Some(session_id) = finished_session(&req, &resp) {
+                        state.scan_soon(&session_id);
+                    }
+                    resp
+                }
             }
         }
         Err(_) => json!({"ok": false, "error": "bad_json"}),
@@ -398,18 +431,44 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
             let last = state.last_id();
             json!({"ok": true, "last_id": last, "events": state.events_since(last.saturating_sub(n))})
         }
-        "requests" => json!({"ok": true, "requests": state.pending_requests()}),
+        "requests" => {
+            // v4.2: a console window that is on screen says so with its poll,
+            // and a prompt is then kept for it (handle_ask).
+            if req.get("console").and_then(Value::as_bool) == Some(true) {
+                state.console_here();
+            }
+            json!({"ok": true, "requests": state.pending_requests()})
+        }
+        // v4.2: an answer from the console window. The first answer wins, as
+        // for a phone; one that does not fit leaves the request pending.
+        "answer" => {
+            let id = s("request_id");
+            // A request of a PC this one is not paired with (any more).
+            let pc_id = s("pc_id");
+            if !pc_id.is_empty() && pc_id != state.config.pc_id {
+                return json!({"ok": false, "error": "That PC is not paired with this one"});
+            }
+            let reply = state.answer_from_console(&id, req.get("answer").unwrap_or(&Value::Null));
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                eprintln!("mewo: request {id} answered in the console");
+            }
+            reply
+        }
         // v1.7 (TORCH policy): signatures, plan status, the self-check scan,
         // starting a planned session, asking for a signature.
         "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" => {
             tokio::task::block_in_place(|| plane_request(state, req))
         }
         "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign"
-        | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop"
-        | "windows" | "show_session" | "window_stop" => {
+        | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge"
+        | "windows" | "show_session" | "window_stop"
+        // v4.3: the messages to send.
+        | "outbox" | "outbox_set" | "outbox_remove" => {
             // git and gh run here: off the async threads.
             tokio::task::block_in_place(|| policy_request(state, req))
         }
+        // The Reports tab: how each build session ended.
+        "reports" => tokio::task::block_in_place(crate::reports::list),
         // v2.6: the GitHub account the daemon acts as.
         "github_user" => {
             let user = s("user");
@@ -422,6 +481,26 @@ fn handle_request(state: &AppState, req: &Value) -> Value {
                 }
                 Err(e) => json!({"ok": false, "error": e.to_string()}),
             }
+        }
+        // v4.6: the tick box: with `on`, sets it; always says what it is.
+        "auto_continue" => {
+            if let Some(on) = req.get("on").and_then(Value::as_bool) {
+                if let Err(e) = crate::config::set_auto_continue(on) {
+                    return json!({"ok": false, "error": e.to_string()});
+                }
+                eprintln!("mewo: auto-continue {}", if on { "on" } else { "off" });
+            }
+            json!({"ok": true, "on": crate::config::auto_continue()})
+        }
+        // v4.6: `mewo headless` about its own run.
+        "reconnect" => {
+            let meta = Meta::from_request(req);
+            let phase = s("phase");
+            if meta.session_id.is_empty() || !matches!(phase.as_str(), "waiting" | "gave_up" | "off" | "failed" | "stopped") {
+                return json!({"ok": false, "error": "bad_request"});
+            }
+            state.headless_lost(&meta, &phase);
+            json!({"ok": true})
         }
         // v2.7: the work hours of the build autopilot.
         "work_hours" => {
@@ -607,6 +686,27 @@ fn cached_members(refresh: bool) -> Vec<Value> {
     list
 }
 
+/// v4.3: the session whose reply just finished or which just ended, when
+/// `req` is the `emit` of a hook that says so (`stop` after a reply,
+/// `session_end`) and the daemon took it (`resp`). Its transcript is worth
+/// reading now.
+fn finished_session(req: &Value, resp: &Value) -> Option<String> {
+    if req.get("cmd").and_then(Value::as_str) != Some("emit") || resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let event = req.get("event")?;
+    if !matches!(event.get("kind").and_then(Value::as_str), Some("stop" | "session_end")) {
+        return None;
+    }
+    // As the `emit` arm of handle_request: the event's id, else the hook's.
+    [event.get("session_id"), req.get("session_id")]
+        .into_iter()
+        .filter_map(|id| id.and_then(Value::as_str))
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 /// A request carrying another PC's `pc_id` (v2.0).
 fn is_for_peer(state: &AppState, req: &Value) -> bool {
     // The peer list itself is managed here, never forwarded.
@@ -656,6 +756,27 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
         };
         let ok_words = design_words(&dir, &feature);
         return serde_json::to_value(policy::scan(&dir, &feature_branch, &ok_words)).unwrap_or(Value::Null);
+    }
+    // v4.3: the messages the sessions asked the user to send.
+    if cmd == "outbox" {
+        return json!({"ok": true, "items": state.outbox_list()});
+    }
+    if cmd == "outbox_set" {
+        // Sent or not sent has to be said: a frame without it changes nothing.
+        let Some(sent) = req.get("sent").and_then(Value::as_bool) else {
+            return json!({"ok": false, "error": "bad_request"});
+        };
+        return match state.outbox_set(&s("id"), sent) {
+            Some(item) => json!({"ok": true, "item": item}),
+            None => json!({"ok": false, "error": "not_found"}),
+        };
+    }
+    if cmd == "outbox_remove" {
+        return if state.outbox_remove(&s("id")) {
+            json!({"ok": true})
+        } else {
+            json!({"ok": false, "error": "not_found"})
+        };
     }
     if cmd == "set_check" {
         let index = req.get("index").and_then(Value::as_u64).unwrap_or(99) as usize;
@@ -739,8 +860,23 @@ pub(crate) fn policy_request(state: &AppState, req: &Value) -> Value {
             }
             None => json!({"ok": false, "error": "unknown feature"}),
         },
+        // The Merge button of a plan session's open pull request.
+        "session_merge" => match state.feature(&ws, &key) {
+            Some(f) => session_merge(state, &ws, &f, req),
+            None => json!({"ok": false, "error": "unknown feature"}),
+        },
         // v2.6: the build autopilot.
         "build_set" => match state.feature(&ws, &key) {
+            // An option of its own: it changes nothing about the build.
+            Some(f) if req.get("close_done").is_some() => match req.get("close_done").and_then(Value::as_bool) {
+                Some(on) => crate::tidy::set(&ws, &f, on),
+                None => json!({"ok": false, "error": "close_done is true or false"}),
+            },
+            // So is the model of the sessions still to start.
+            Some(f) if req.get("model").is_some() => match req.get("model").and_then(Value::as_str) {
+                Some(m) => flow::set_build_model(&ws, &f, m),
+                None => json!({"ok": false, "error": "model is a name, or empty for the tier's"}),
+            },
             Some(f) => {
                 let on = req.get("on").and_then(Value::as_bool).unwrap_or(true);
                 if on {
@@ -999,6 +1135,132 @@ pub(crate) fn run_log_tail(prefix: &str, review: bool, max: usize) -> (String, S
     (tail(dir.join(&name)), tail(dir.join(name.replace(".log", ".err"))))
 }
 
+/// The Merge button. The first call merges nothing: it answers `ask` with
+/// what speaks against the merge (`doubts`) and the last commit (`head`).
+/// The second brings them back as `seen`, `head` and `base`, and merges only
+/// when nothing changed since: a person overrules what they were shown.
+fn session_merge(state: &AppState, ws: &std::path::Path, f: &policy::Feature, req: &Value) -> Value {
+    let no = |e: String| json!({"ok": false, "error": e});
+    let n = req.get("n").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let Some(ps) = f.plan.as_ref().and_then(|p| p.sessions.iter().find(|x| x.n == n)) else { return no(format!("The plan has no session {n}")) };
+    if ps.pr_url.is_empty() {
+        return no(format!("Session {n} has no pull request yet"));
+    }
+    let now = match crate::prs::pr_now(&ps.folder, &ps.pr_url) {
+        Ok(v) => v,
+        Err(e) => return no(format!("Not merged: {e}")),
+    };
+    let field = |k: &str| now.get(k).and_then(Value::as_str).unwrap_or("");
+    match field("state") {
+        "OPEN" => {}
+        "MERGED" => {
+            state.prs.merged(&ps.pr_url);
+            return json!({"ok": true, "merged": true, "already": true});
+        }
+        _ => return no("Its pull request is closed, so there is nothing to merge".to_string()),
+    }
+    if field("mergeable") == "CONFLICTING" {
+        return no(format!("Not merged: it conflicts with {}. Ask its session to bring it up to date first", field("baseRefName")));
+    }
+    let st = flow::get(ws, &f.key);
+    let run = st.runs.iter().rev().find(|r| r.step == 9 && r.note == n.to_string());
+    let review_pid = st.history.iter().rev().find(|j| j.kind == "review" && j.data.get("session").and_then(Value::as_u64) == Some(n as u64)).and_then(|j| j.data.get("pid").and_then(Value::as_u64)).unwrap_or(0) as u32;
+    let review = if !st.reviews.contains_key(&n) {
+        Review::None
+    } else if review_pid != 0 && crate::runner::alive(review_pid) {
+        Review::Running
+    } else if crate::reports::review_lets_merge(&run_log_tail(&format!("{}-S{n}-", f.slug), true, usize::MAX).0, n) {
+        Review::Passed
+    } else {
+        Review::NotPassed
+    };
+    // Not `ps.running`: a hook's "waiting" is also said of a session that finished.
+    let working = ps.live.iter().any(|x| x.get("state").and_then(Value::as_str) == Some("working")) || run.is_some_and(|r| crate::tidy::at_work(r.pid));
+    let word = run.map(|r| (r.blocked_at, crate::reports::word_of_run(&f.key, r)));
+    let merged: Vec<u32> = f.plan.iter().flat_map(|p| &p.sessions).filter(|x| x.effective == "merged").map(|x| x.n).collect();
+    let doubts = merge_doubts(ps, &now, review, working, word, &merged);
+    let seen: Option<Vec<&str>> = req.get("seen").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect());
+    let head = req.get("head").and_then(Value::as_str).unwrap_or("");
+    let agreed = seen.is_some_and(|seen| doubts.iter().all(|d| seen.contains(&d.as_str()))) && !head.is_empty() && head == field("headRefOid") && req.get("base").and_then(Value::as_str) == Some(field("baseRefName"));
+    if !agreed {
+        return json!({"ok": true, "ask": true, "doubts": doubts, "head": field("headRefOid"), "base": field("baseRefName"), "pr": ps.pr_url, "number": ps.pr_number});
+    }
+    if let Err(e) = crate::prs::merge_by_hand(&ps.folder, &ps.pr_url, &now) {
+        return no(format!("Not merged: {e}"));
+    }
+    state.prs.merged(&ps.pr_url);
+    flow::update(ws, &f.key, |x| x.note(format!("Session {n} merged by hand: {}", ps.pr_url)));
+    flow::journal(ws, &f.key, "merge", &format!("Session {n} merged by hand"), Vec::new(), "", false, json!({"session": n, "pr": ps.pr_url, "by_hand": true, "despite": doubts}));
+    // The plan follows, as the build autopilot would do it; a commit and a
+    // push take their time, and the merge stands without them.
+    if policy::status_to_write(&ps.status, "merged").is_some() {
+        let (ws, key, pr) = (ws.to_path_buf(), f.key.clone(), ps.pr_url.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = policy::set_plan_status(&ws, &key, n, "Merged", &pr) {
+                flow::update(&ws, &key, |x| x.note(format!("Session {n} is merged, but the plan could not be updated: {e}")));
+            }
+        });
+    }
+    json!({"ok": true, "merged": true})
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Review {
+    None,
+    Running,
+    NotPassed,
+    Passed,
+}
+
+/// What speaks against merging a session's open pull request, in sentences
+/// for the person who asked for it. `word`: when the plan last said Blocked
+/// during its run, and what its session said; None when Mewo did not start it.
+fn merge_doubts(ps: &policy::PlanSession, now: &Value, review: Review, working: bool, word: Option<(u64, Option<(crate::reports::Word, u64)>)>, merged: &[u32]) -> Vec<String> {
+    use crate::reports::Word;
+    let mut out = Vec::new();
+    if policy::says_blocked(&ps.status) {
+        out.push(format!("The plan says \"{}\".", ps.status.trim()));
+    }
+    match word {
+        Some((_, Some((Word::Blocked, _)))) => out.push("Its session said BLOCKED and has not said UNBLOCKED since.".to_string()),
+        Some((at, Some((w, t)))) if at != 0 && (w != Word::Free || t < at) => out.push("The plan said Blocked, and its session has not said UNBLOCKED since.".to_string()),
+        Some((_, None)) => out.push("Mewo could not read whether its session is blocked.".to_string()),
+        _ => {}
+    }
+    if now.get("isDraft").and_then(Value::as_bool).unwrap_or(false) {
+        out.push("It is a draft. Merging marks it as ready first.".to_string());
+    }
+    let after: Vec<String> = ps.depends_on.iter().filter(|d| !merged.contains(d)).map(|d| d.to_string()).collect();
+    if !after.is_empty() {
+        out.push(format!("It comes after session {}, not merged yet.", after.join(", ")));
+    }
+    if working {
+        out.push("Its session is still at work: what it does next would not be in the merge.".to_string());
+    }
+    match review {
+        Review::None => out.push("No review has checked it.".to_string()),
+        Review::Running => out.push("Its review is still running.".to_string()),
+        Review::NotPassed => out.push("Its review does not say that it is ready to merge.".to_string()),
+        Review::Passed => {}
+    }
+    let count = |k: &str| now.get(k).and_then(Value::as_u64).unwrap_or(0);
+    if count("failed") > 0 {
+        out.push("Checks on GitHub failed.".to_string());
+    }
+    if count("pending") > 0 {
+        out.push("Checks on GitHub are still running.".to_string());
+    }
+    if now.get("mergeable").and_then(Value::as_str) == Some("UNKNOWN") {
+        out.push("GitHub does not say yet whether it can be merged.".to_string());
+    }
+    match now.get("mergeStateStatus").and_then(Value::as_str) {
+        Some("BLOCKED") => out.push("GitHub's own rules hold it back (an approval or a check is missing), so GitHub may refuse.".to_string()),
+        Some("BEHIND") => out.push("It is behind the branch it goes into, so GitHub may refuse.".to_string()),
+        _ => {}
+    }
+    out
+}
+
 /// v2.6: one plan session in full, for the console and the phone.
 fn session_detail(state: &AppState, ws: &std::path::Path, f: &policy::Feature, n: u32) -> Value {
     let Some(plan) = &f.plan else { return json!({"ok": false, "error": "no plan"}) };
@@ -1029,7 +1291,7 @@ fn session_detail(state: &AppState, ws: &std::path::Path, f: &policy::Feature, n
             None => continue,
         };
         live.push(json!({
-            "id": sess.id, "short": sess.short, "state": sess.state, "title": sess.title, "last_ts": sess.last_ts, "last_text": sess.last_text.chars().take(600).collect::<String>(), "desktop": sess.desktop,
+            "id": sess.id, "short": sess.short, "state": sess.state, "outcome": sess.outcome, "title": sess.title, "last_ts": sess.last_ts, "last_text": sess.last_text.chars().take(600).collect::<String>(), "desktop": sess.desktop,
             "chat": items.iter().map(|c| json!({"ts": c.ts, "role": c.role, "tool": c.tool, "text": c.text.chars().take(280).collect::<String>()})).collect::<Vec<_>>(),
         }));
     }
@@ -1096,10 +1358,57 @@ fn workspace_of(workspace: &str, key: &str) -> Option<std::path::PathBuf> {
     policy::workspaces().into_iter().find(|ws| policy::features(ws).iter().any(|f| f.key == key))
 }
 
-/// `ask`: forward a prompt to the connected phones and block until one
-/// answers (or the request is cancelled / expires). Returns None when the
-/// client (the hook) hung up first — its transcript watcher exits it when the
-/// prompt is answered on the PC.
+/// v4.2: who `ask` keeps a prompt for.
+#[derive(Debug, PartialEq)]
+enum Kept {
+    /// Nobody: the hook gets `no_devices` at once.
+    No,
+    /// Only a console window on screen: given back when it goes away.
+    ForConsole,
+    /// A connected phone, or a session that asked to wait for one.
+    Yes,
+}
+
+/// v4.2: a connected phone or `wait` keeps a prompt as before. With neither,
+/// a console window on screen keeps it, except for a headless session
+/// (`sdk-…`: `claude -p` is `sdk-cli`, the Agent SDKs are `sdk-ts` and
+/// `sdk-py`), which runs unattended and is not made to wait for somebody to
+/// look at the console.
+fn ask_kept(phones: usize, wait: bool, console_live: bool, entrypoint: &str) -> Kept {
+    if phones > 0 || wait {
+        Kept::Yes
+    } else if console_live && !entrypoint.starts_with("sdk-") {
+        Kept::ForConsole
+    } else {
+        Kept::No
+    }
+}
+
+/// v4.2: comes back once no phone is connected and no console window is on
+/// screen, looked at every CONSOLE_CHECK.
+async fn nobody_here(state: &AppState) {
+    loop {
+        tokio::time::sleep(CONSOLE_CHECK).await;
+        if state.connected.load(Ordering::SeqCst) == 0 && !state.console_live() {
+            return;
+        }
+    }
+}
+
+/// What the hook is told for a request that was resolved.
+fn ask_reply(reply: Option<AskReply>) -> Value {
+    match reply {
+        Some(AskReply::Answer(answer)) => json!({"ok": true, "answer": answer}),
+        // Cancelled (session moved on) or expired.
+        Some(AskReply::Error(error)) => json!({"ok": false, "error": error}),
+        None => json!({"ok": false, "error": "cancelled"}),
+    }
+}
+
+/// `ask`: forward a prompt to the connected phones and the console, and block
+/// until one answers (or the request is cancelled / expires). Returns None
+/// when the client (the hook) hung up first — its transcript watcher exits it
+/// when the prompt is answered on the PC.
 async fn handle_ask<R>(state: &AppState, req: &Value, reader: &mut R) -> Option<Value>
 where
     R: AsyncRead + Unpin,
@@ -1115,7 +1424,15 @@ where
     // nothing to wait for. A Mewo Session tab (`wait`, v3.4) or a VS Code
     // session (v3.6) keeps it for a phone that connects later, which gets it
     // with the pending requests.
-    if state.connected.load(Ordering::SeqCst) == 0 && req.get("wait").and_then(Value::as_bool) != Some(true) {
+    // v4.2: a console window on screen can answer as a phone does, so the
+    // prompt is kept for it too (ask_kept).
+    let kept = ask_kept(
+        state.connected.load(Ordering::SeqCst),
+        req.get("wait").and_then(Value::as_bool) == Some(true),
+        state.console_live(),
+        req.get("entrypoint").and_then(Value::as_str).unwrap_or(""),
+    );
+    if kept == Kept::No {
         return Some(json!({"ok": false, "error": "no_devices"}));
     }
     request.summary = hook::clean_message(&request.summary);
@@ -1129,23 +1446,31 @@ where
         .trim()
         .to_string();
 
-    let (id, reply_rx) = state.add_request(request, agent_id);
+    let (id, mut reply_rx) = state.add_request(request, agent_id);
     eprintln!("mewo: request {id} {log_line}");
 
     tokio::select! {
-        reply = reply_rx => {
-            match reply {
-                Ok(AskReply::Answer(answer)) => Some(json!({"ok": true, "answer": answer})),
-                // Cancelled (session moved on) or expired.
-                Ok(AskReply::Error(error)) => Some(json!({"ok": false, "error": error})),
-                Err(_) => Some(json!({"ok": false, "error": "cancelled"})),
-            }
-        }
+        reply = &mut reply_rx => Some(ask_reply(reply.ok())),
         _ = wait_for_eof(reader) => {
             if state.cancel_request(&id, "pc") {
                 eprintln!("mewo: request {id} resolved by pc (hook exited)");
             }
             None
+        }
+        // v4.2: kept only for the console, and the console went off screen
+        // with no phone connected: nobody can answer here any more. The hook
+        // gets `no_devices`, prints nothing, and Claude Code's own prompt
+        // takes over. Where that prompt is open already (Claude Code shows
+        // it while the hook waits), its `needs_input` that was dropped for
+        // this request is stored now and the session stays waiting.
+        _ = nobody_here(state), if kept == Kept::ForConsole => {
+            if state.give_back_request(&id, req.get("again").and_then(Value::as_bool) == Some(true)) {
+                eprintln!("mewo: request {id} given back to the PC (no console on screen, no phone)");
+                Some(json!({"ok": false, "error": "no_devices"}))
+            } else {
+                // Resolved in the same instant: that reply stands.
+                Some(ask_reply(reply_rx.try_recv().ok()))
+            }
         }
     }
 }
@@ -1162,6 +1487,9 @@ where
     // message a phone left for its folder, when it runs in VS Code; it does
     // not wait otherwise. A session opened again waits like after a reply.
     let start = req.get("start").and_then(Value::as_str).unwrap_or("");
+    // v4.6: from StopFailure. Since v4.8 also with auto-continue off: nothing
+    // wakes the session by itself then, but "Try again" and a phone can.
+    let failed = req.get("failed").and_then(Value::as_bool).unwrap_or(false);
     if matches!(start, "startup" | "clear") {
         let in_vscode = req.get("entrypoint").and_then(Value::as_str) == Some("claude-vscode");
         if let Some(text) = in_vscode.then(|| state.claim_start(&meta)).flatten() {
@@ -1170,7 +1498,8 @@ where
         }
         return Some(json!({"ok": false, "error": "nothing"}));
     }
-    let (listener_id, mut reply_rx) = match state.listen(&meta, start == "resume") {
+    let started = if failed { state.listen_failed(&meta) } else { state.listen(&meta, start == "resume") };
+    let (listener_id, mut reply_rx) = match started {
         None => return Some(json!({"ok": false, "error": "bad_request"})),
         Some(ListenStart::Now(text)) => {
             eprintln!(
@@ -1186,6 +1515,7 @@ where
         reply = &mut reply_rx => {
             match reply {
                 Ok(ListenReply::Text(text)) => Some(json!({"ok": true, "text": text})),
+                Ok(ListenReply::CarryOn) => Some(json!({"ok": true, "carry_on": true})),
                 Ok(ListenReply::Error(error)) => Some(json!({"ok": false, "error": error})),
                 // Listener dropped with its session (pruned).
                 Err(_) => Some(json!({"ok": false, "error": "cancelled"})),
@@ -1239,5 +1569,396 @@ where
             Ok(0) | Err(_) => return,
             Ok(_) => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_state;
+
+    fn ask(entrypoint: &str, wait: bool) -> Value {
+        json!({
+            "cmd": "ask",
+            "request": {"kind": "permission", "tool": "Bash", "title": "Run a command", "summary": "npm test"},
+            "agent_id": "",
+            "wait": wait,
+            "entrypoint": entrypoint,
+        })
+    }
+
+    /// An `ask` whose hook stays connected, and the reply the hook gets.
+    fn asking(state: &Arc<AppState>, req: Value) -> tokio::task::JoinHandle<Option<Value>> {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let (_hook, mut reader) = tokio::io::duplex(64);
+            handle_ask(&state, &req, &mut reader).await
+        })
+    }
+
+    /// The id of the request once it is kept.
+    async fn kept_id(state: &AppState) -> String {
+        for _ in 0..400 {
+            if let Some(request) = state.pending_requests().first() {
+                return request.id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the request was not kept");
+    }
+
+    async fn reply_of(hook: tokio::task::JoinHandle<Option<Value>>) -> Option<Value> {
+        tokio::time::timeout(Duration::from_secs(5), hook).await.expect("the hook got no reply").unwrap()
+    }
+
+    /// Several looks of `nobody_here`.
+    async fn a_few_checks() {
+        tokio::time::sleep(CONSOLE_CHECK * 6).await;
+    }
+
+    #[test]
+    fn a_prompt_is_kept_for_a_phone_a_waiting_session_or_a_console_on_screen() {
+        assert_eq!(ask_kept(0, false, false, "cli"), Kept::No);
+        assert_eq!(ask_kept(1, false, false, "cli"), Kept::Yes);
+        assert_eq!(ask_kept(0, true, false, "claude-vscode"), Kept::Yes);
+        assert_eq!(ask_kept(0, false, true, "cli"), Kept::ForConsole);
+        assert_eq!(ask_kept(0, false, true, "claude-vscode"), Kept::ForConsole);
+        // A hook from before v4.2 names no entrypoint.
+        assert_eq!(ask_kept(0, false, true, ""), Kept::ForConsole);
+        // A headless session does not wait for the console alone: `claude
+        // -p`, and the Agent SDKs.
+        assert_eq!(ask_kept(0, false, true, "sdk-cli"), Kept::No);
+        assert_eq!(ask_kept(0, false, true, "sdk-ts"), Kept::No);
+        assert_eq!(ask_kept(0, false, true, "sdk-py"), Kept::No);
+        // With a phone or `wait` the console changes nothing.
+        assert_eq!(ask_kept(2, false, true, "sdk-cli"), Kept::Yes);
+        assert_eq!(ask_kept(0, true, true, "sdk-cli"), Kept::Yes);
+        assert_eq!(ask_kept(1, false, true, "sdk-ts"), Kept::Yes);
+        assert_eq!(ask_kept(0, true, true, "sdk-py"), Kept::Yes);
+    }
+
+    #[tokio::test]
+    async fn with_nobody_to_answer_the_hook_is_told_at_once() {
+        let state = Arc::new(test_state("ask-nobody"));
+        assert_eq!(reply_of(asking(&state, ask("cli", false))).await, Some(json!({"ok": false, "error": "no_devices"})));
+        state.console_here();
+        assert_eq!(reply_of(asking(&state, ask("sdk-cli", false))).await, Some(json!({"ok": false, "error": "no_devices"})));
+        assert_eq!(state.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_console_on_screen_keeps_a_prompt_and_answers_it() {
+        let state = Arc::new(test_state("ask-console"));
+        state.console_here();
+        let hook = asking(&state, ask("cli", false));
+        let id = kept_id(&state).await;
+        // The console stays on screen: the prompt stays.
+        a_few_checks().await;
+        assert_eq!(state.pending_count(), 1);
+
+        let reply = handle_request(&state, &json!({"cmd": "answer", "request_id": id, "answer": {"action": "allow_always"}}));
+        assert_eq!(reply["error"], "bad_answer");
+        assert_eq!(state.pending_count(), 1);
+        let reply = handle_request(&state, &json!({"cmd": "answer", "request_id": id, "pc_id": "pc-other", "answer": {"action": "allow"}}));
+        assert_eq!(reply["ok"], false);
+        assert_eq!(state.pending_count(), 1);
+
+        let reply = handle_request(&state, &json!({"cmd": "answer", "request_id": id, "pc_id": "pc-test", "answer": {"action": "deny", "message": " not now "}}));
+        assert_eq!(reply, json!({"ok": true}));
+        assert_eq!(reply_of(hook).await, Some(json!({"ok": true, "answer": {"action": "deny", "message": "not now"}})));
+        assert_eq!(
+            handle_request(&state, &json!({"cmd": "answer", "request_id": id, "answer": {"action": "allow"}})),
+            json!({"ok": false, "error": "gone", "by": "pc"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prompt_kept_only_for_the_console_is_given_back_when_nobody_is_left() {
+        let state = Arc::new(test_state("ask-given-back"));
+        state.console_here();
+        let hook = asking(&state, ask("cli", false));
+        let id = kept_id(&state).await;
+
+        // The console goes off screen while a phone is connected: kept.
+        state.connected.store(1, Ordering::SeqCst);
+        state.console_seen.store(0, Ordering::SeqCst);
+        a_few_checks().await;
+        assert_eq!(state.pending_count(), 1);
+        assert!(!hook.is_finished());
+
+        // The phone goes too: Claude Code's own prompt takes over.
+        state.connected.store(0, Ordering::SeqCst);
+        assert_eq!(reply_of(hook).await, Some(json!({"ok": false, "error": "no_devices"})));
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(state.resolved_by(&id), "pc");
+    }
+
+    #[test]
+    fn the_merge_button_says_what_speaks_against_it() {
+        use crate::reports::Word;
+        let ps = |status: &str| policy::PlanSession { n: 19, status: status.to_string(), depends_on: vec![17, 18], ..Default::default() };
+        let now = |draft: bool, failed: u32| json!({"isDraft": draft, "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE", "failed": failed, "pending": 0});
+        let fine = |word| merge_doubts(&ps("In review"), &now(false, 0), Review::Passed, false, word, &[17, 18]);
+        assert!(fine(Some((0, Some((Word::Nothing, 0))))).is_empty());
+        assert!(fine(None).is_empty());
+        assert!(fine(Some((60, Some((Word::Free, 90))))).is_empty());
+        for word in [(0, None), (0, Some((Word::Blocked, 50))), (60, Some((Word::Free, 50))), (60, Some((Word::Nothing, 0)))] {
+            assert_eq!(fine(Some(word)).len(), 1);
+        }
+        let all = merge_doubts(&ps("Blocked: waits for #525"), &now(true, 1), Review::None, true, Some((0, Some((Word::Blocked, 50)))), &[17]);
+        assert_eq!(all.len(), 7, "{all:?}");
+        assert!(all[0].contains("waits for #525") && all[3].contains("session 18,"), "{all:?}");
+    }
+
+    /// A prompt asked again after the daemon restarted is open on the PC, and
+    /// its `needs_input` went to the daemon before: given back, the session
+    /// must not read working.
+    #[tokio::test]
+    async fn a_prompt_asked_again_leaves_its_session_waiting_when_given_back() {
+        let state = Arc::new(test_state("ask-again"));
+        let session_id = "5e550000-0000-4000-8000-000000000078";
+        assert_eq!(handle_request(&state, &json!({"cmd": "session_state", "session_id": session_id, "cwd": "/w/shop", "state": "working"})), json!({"ok": true}));
+        for (again, after) in [(true, "waiting"), (false, "working")] {
+            let mut req = ask("cli", false);
+            req["request"]["session"] = json!(short_id(session_id));
+            req["again"] = json!(again);
+            state.console_here();
+            let hook = asking(&state, req);
+            kept_id(&state).await;
+            state.console_seen.store(0, Ordering::SeqCst);
+            assert_eq!(reply_of(hook).await, Some(json!({"ok": false, "error": "no_devices"})));
+            assert_eq!(state.find_session(session_id).map(|s| s.state).unwrap(), after);
+        }
+    }
+
+    /// v4.2: Claude Code shows its own prompt while the hook still waits,
+    /// and says so. Giving the request back must not lose that.
+    #[tokio::test]
+    async fn a_prompt_given_back_while_it_is_open_on_the_pc_is_still_told() {
+        let name = "ask-given-back-open";
+        let dir = crate::daemon::test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(test_state(name));
+        let session_id = "5e550000-0000-4000-8000-000000000077";
+        let short = short_id(session_id);
+        let working = json!({"cmd": "session_state", "session_id": session_id, "cwd": "/w/shop", "state": "working"});
+        let notice = json!({
+            "cmd": "emit",
+            "event": {"kind": "needs_input", "project": "shop", "cwd": "/w/shop", "session": short, "message": "Claude needs your permission to use Bash", "detail": "permission_prompt", "session_id": session_id},
+            "session_id": session_id,
+        });
+        let mut req = ask("cli", false);
+        req["request"]["session"] = json!(short);
+        let shown = |state: &AppState| state.find_session(session_id).map(|s| s.state).unwrap();
+        let told = |state: &AppState| state.events_since(0).into_iter().map(|e| (e.kind, e.detail, e.session_id)).collect::<Vec<_>>();
+        let no_devices = Some(json!({"ok": false, "error": "no_devices"}));
+
+        assert_eq!(handle_request(&state, &working), json!({"ok": true}));
+        state.console_here();
+        let hook = asking(&state, req.clone());
+        let id = kept_id(&state).await;
+        assert_eq!(shown(&state), "waiting");
+        // Its own prompt is open too: a duplicate while the request is kept.
+        assert_eq!(handle_request(&state, &notice), json!({"ok": true}));
+        assert!(told(&state).is_empty());
+        // The console goes off screen.
+        state.console_seen.store(0, Ordering::SeqCst);
+        assert_eq!(reply_of(hook).await, no_devices);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(state.resolved_by(&id), "pc");
+        assert_eq!(shown(&state), "waiting");
+        assert_eq!(told(&state), [("needs_input".to_string(), "permission_prompt".to_string(), session_id.to_string())]);
+
+        // A Claude Code that shows its prompt once the hook is back has said
+        // nothing yet: the session carries on, and says it then.
+        assert_eq!(handle_request(&state, &working), json!({"ok": true}));
+        state.console_here();
+        let hook = asking(&state, req.clone());
+        kept_id(&state).await;
+        state.console_seen.store(0, Ordering::SeqCst);
+        assert_eq!(reply_of(hook).await, no_devices);
+        assert_eq!(shown(&state), "working");
+        assert_eq!(told(&state).len(), 1);
+        assert_eq!(handle_request(&state, &notice), json!({"ok": true}));
+        assert_eq!(shown(&state), "waiting");
+        assert_eq!(told(&state).len(), 2);
+
+        // Answered in the terminal while the hook waited: the hook exits,
+        // and what was kept with its request goes with it.
+        assert_eq!(handle_request(&state, &working), json!({"ok": true}));
+        state.console_here();
+        let (terminal, mut reader) = tokio::io::duplex(64);
+        let hook = {
+            let (state, req) = (state.clone(), req.clone());
+            tokio::spawn(async move { handle_ask(&state, &req, &mut reader).await })
+        };
+        kept_id(&state).await;
+        assert_eq!(handle_request(&state, &notice), json!({"ok": true}));
+        drop(terminal);
+        assert_eq!(reply_of(hook).await, None);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(shown(&state), "working");
+        assert_eq!(told(&state).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_kept_for_a_phone_or_a_waiting_session_is_never_given_back() {
+        // `wait`: a phone that connects later gets it.
+        let state = Arc::new(test_state("ask-wait"));
+        let hook = asking(&state, ask("claude-vscode", true));
+        let id = kept_id(&state).await;
+        a_few_checks().await;
+        assert_eq!(state.pending_count(), 1);
+        assert!(!hook.is_finished());
+        assert!(state.cancel_request(&id, "pc"));
+        assert_eq!(reply_of(hook).await, Some(json!({"ok": false, "error": "cancelled"})));
+
+        // A phone was connected when it arrived, the console too.
+        let state = Arc::new(test_state("ask-phone"));
+        state.connected.store(1, Ordering::SeqCst);
+        state.console_here();
+        let hook = asking(&state, ask("cli", false));
+        let id = kept_id(&state).await;
+        state.connected.store(0, Ordering::SeqCst);
+        state.console_seen.store(0, Ordering::SeqCst);
+        a_few_checks().await;
+        assert_eq!(state.pending_count(), 1);
+        assert!(!hook.is_finished());
+        assert!(state.answer_request(&id, json!({"action": "allow"})));
+        assert_eq!(reply_of(hook).await, Some(json!({"ok": true, "answer": {"action": "allow"}})));
+    }
+
+    #[test]
+    fn the_emit_of_a_finished_reply_or_an_ended_session_names_the_session_to_read() {
+        let ok = json!({"ok": true});
+        let emit = |kind: &str| json!({"cmd": "emit", "event": {"kind": kind, "session": "5e550000", "session_id": "5e55-full"}, "session_id": "5e55-full", "transcript_path": "/tmp/t.jsonl"});
+        assert_eq!(finished_session(&emit("stop"), &ok), Some("5e55-full".to_string()));
+        assert_eq!(finished_session(&emit("session_end"), &ok), Some("5e55-full".to_string()));
+        // Nothing was written: the session waits, or the policy warns.
+        for kind in ["needs_input", "warning", "signoff", ""] {
+            assert_eq!(finished_session(&emit(kind), &ok), None, "{kind}");
+        }
+        // The daemon did not take it.
+        assert_eq!(finished_session(&emit("stop"), &json!({"ok": false, "error": "bad_event"})), None);
+        // The id of the event, else the one the hook sent beside it.
+        assert_eq!(finished_session(&json!({"cmd": "emit", "event": {"kind": "stop"}, "session_id": " abc "}), &ok), Some("abc".to_string()));
+        assert_eq!(finished_session(&json!({"cmd": "emit", "event": {"kind": "stop", "session_id": "ev"}, "session_id": "top"}), &ok), Some("ev".to_string()));
+        assert_eq!(finished_session(&json!({"cmd": "emit", "event": {"kind": "stop", "session_id": ""}}), &ok), None);
+        assert_eq!(finished_session(&json!({"cmd": "emit"}), &ok), None);
+        // Other commands, also one that reports a state.
+        assert_eq!(finished_session(&json!({"cmd": "session_state", "session_id": "abc", "state": "idle"}), &ok), None);
+        assert_eq!(finished_session(&json!({"cmd": "status"}), &ok), None);
+    }
+
+    /// One request over the control socket, as a hook sends it, and its reply.
+    async fn over_the_socket(state: &Arc<AppState>, req: Value) -> Value {
+        let (daemon_end, mut hook_end) = tokio::net::UnixStream::pair().unwrap();
+        let serving = tokio::spawn(handle_conn(state.clone(), daemon_end));
+        hook_end.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        hook_end.read_to_string(&mut reply).await.unwrap();
+        serving.await.unwrap().unwrap();
+        serde_json::from_str(reply.trim()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_stop_hook_of_a_reply_lists_its_messages_to_send_with_nobody_polling() {
+        let name = "control-stop-scan";
+        let dir = crate::daemon::test_dir(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shop")).unwrap();
+        let state = Arc::new(test_state(name));
+        let id = "5e550000-0000-4000-8000-000000000002";
+        let transcript = dir.join("shop.jsonl");
+        let reply = json!({"type": "assistant", "uuid": "a1", "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [
+            {"type": "text", "text": "Done. Send this to Layla:\n\n[send]: # \"Layla Hassan | Slack\"\n```\nThe coupon bug is fixed.\n```"},
+        ]}});
+        std::fs::write(&transcript, format!("{reply}\n")).unwrap();
+        let emit = |kind: &str| {
+            json!({
+                "cmd": "emit",
+                "event": {"kind": kind, "project": "shop", "cwd": dir.join("shop"), "session": &id[..8], "message": "Done.", "detail": "", "session_id": id},
+                "session_id": id,
+                "transcript_path": transcript,
+            })
+        };
+
+        // A headless session: its Stop, and its SessionEnd right behind. No
+        // phone, no hub and no console asks for the sessions.
+        assert_eq!(over_the_socket(&state, emit("stop")).await, json!({"ok": true}));
+        assert_eq!(over_the_socket(&state, emit("session_end")).await, json!({"ok": true}));
+        assert_eq!(state.connected.load(Ordering::SeqCst), 0);
+        assert!(state.outbox_list().is_empty(), "the transcript is read a moment later");
+        let mut list = Vec::new();
+        for _ in 0..500 {
+            list = state.outbox_list();
+            if !list.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].to.as_str(), list[0].via.as_str(), list[0].text.as_str()), ("Layla Hassan", "Slack", "The coupon bug is fixed."));
+        assert_eq!((list[0].session_id.as_str(), list[0].project.as_str()), (id, "shop"));
+        assert_eq!(state.find_session(id).map(|s| s.state), Ok("ended".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_messages_to_send_are_listed_marked_and_removed() {
+        let name = "control-outbox";
+        let _ = std::fs::remove_dir_all(crate::daemon::test_dir(name));
+        let state = test_state(name);
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox"})), json!({"ok": true, "items": []}));
+
+        let draft = |to: &str, text: &str, ts: u64| crate::outbox::Draft { to: to.to_string(), via: "WhatsApp".to_string(), text: text.to_string(), ts };
+        let now = now_ms();
+        state.outbox_feed("s1", "Checkout fix", "shop", &[draft("Ahmed Ali", "The PRD is ready.", now - 2000), draft("Lina", "QA can start.", now - 1000)]);
+        let ahmed = crate::outbox::id_of("s1", "Ahmed Ali", "The PRD is ready.");
+        let lina = crate::outbox::id_of("s1", "Lina", "QA can start.");
+        let unsent = json!({"id": ahmed, "session_id": "s1", "session_title": "Checkout fix", "project": "shop", "to": "Ahmed Ali", "via": "WhatsApp", "text": "The PRD is ready.", "ts": now - 2000});
+
+        // Newest first; the same from a phone, which sends no workspace.
+        let list = handle_request(&state, &json!({"cmd": "outbox"}));
+        assert_eq!(list["ok"], true);
+        assert_eq!(list["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(list["items"][0]["id"], json!(lina));
+        assert_eq!(list["items"][1], unsent);
+        assert_eq!(policy_request(&state, &json!({"cmd": "outbox", "type": "get_outbox", "client_id": "c1"})), list);
+
+        let reply = handle_request(&state, &json!({"cmd": "outbox_set", "id": ahmed, "sent": true}));
+        assert_eq!(reply["ok"], true);
+        let sent_at = reply["item"]["sent_at"].as_u64().expect("when it was sent");
+        assert!(sent_at >= now);
+        let mut sent = unsent.clone();
+        sent["sent_at"] = json!(sent_at);
+        assert_eq!(reply, json!({"ok": true, "item": sent}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_set", "id": format!(" {ahmed} "), "sent": false})), json!({"ok": true, "item": unsent}));
+
+        // Sent or not has to be said; an id has to be listed.
+        for bad in [json!({"cmd": "outbox_set", "id": ahmed}), json!({"cmd": "outbox_set", "id": ahmed, "sent": "true"})] {
+            assert_eq!(handle_request(&state, &bad), json!({"ok": false, "error": "bad_request"}));
+        }
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_set", "id": "0000000000000000", "sent": true})), json!({"ok": false, "error": "not_found"}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_remove"})), json!({"ok": false, "error": "not_found"}));
+
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_remove", "id": lina})), json!({"ok": true}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_remove", "id": lina})), json!({"ok": false, "error": "not_found"}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox_set", "id": lina, "sent": true})), json!({"ok": false, "error": "not_found"}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "outbox"})), json!({"ok": true, "items": [unsent]}));
+        let _ = std::fs::remove_dir_all(crate::daemon::test_dir(name));
+    }
+
+    #[test]
+    fn a_requests_poll_says_a_console_is_on_screen_only_when_it_names_it() {
+        let state = test_state("requests-poll");
+        assert_eq!(handle_request(&state, &json!({"cmd": "requests"})), json!({"ok": true, "requests": []}));
+        assert_eq!(handle_request(&state, &json!({"cmd": "requests", "console": false}))["ok"], true);
+        assert_eq!(handle_request(&state, &json!({"cmd": "requests", "console": "true"}))["ok"], true);
+        assert!(!state.console_live());
+        assert_eq!(handle_request(&state, &json!({"cmd": "requests", "console": true})), json!({"ok": true, "requests": []}));
+        assert!(state.console_live());
     }
 }

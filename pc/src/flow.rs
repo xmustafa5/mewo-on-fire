@@ -36,6 +36,9 @@ pub struct Run {
     pub pid: u32,
     /// v2.8: the folder it runs in (its own worktree).
     pub folder: String,
+    /// When the plan's Status turned to Blocked during this run (tidy.rs):
+    /// the daemon itself writes "In review" or "Merged" over that word.
+    pub blocked_at: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -110,6 +113,11 @@ pub struct FlowState {
     /// watch, and asks you where the plan says to ask, instead of running
     /// headless and deciding by itself.
     pub build_attended: bool,
+    /// The window of a merged session closes by itself (`tidy`).
+    pub build_close_done: bool,
+    /// The model a person picked for the sessions of the plan
+    /// (`runner::MODELS`); empty: each session's tier decides.
+    pub build_model: String,
     /// v3.3: what every session the build starts is told after its plan
     /// prompt: the instructions of this run of the plan.
     pub build_note: String,
@@ -158,9 +166,23 @@ fn load_all() -> HashMap<String, FlowState> {
         .unwrap_or_default()
 }
 
+/// Written beside the file and moved over it, so a reader never sees half
+/// of it (which would read as "no state at all").
 fn save_all(map: &HashMap<String, FlowState>) {
     let _ = fs::create_dir_all(paths::state_dir());
-    let _ = fs::write(file(), serde_json::to_string_pretty(map).unwrap_or_default());
+    let Ok(text) = serde_json::to_string_pretty(map) else { return };
+    let tmp = paths::state_dir().join(format!("flow.json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, text).is_err() || fs::rename(&tmp, file()).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// One change at a time: the daemon's loops and its threads all write here.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    /// Set while this thread is inside `update`, so a change made from
+    /// within a change does not wait for itself.
+    static IN_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn flow_key(ws: &Path, key: &str) -> String {
@@ -171,7 +193,21 @@ pub fn get(ws: &Path, key: &str) -> FlowState {
     load_all().remove(&flow_key(ws, key)).unwrap_or_default()
 }
 
+/// Every feature's state, with its workspace and key.
+pub fn all() -> Vec<(String, String, FlowState)> {
+    load_all().into_iter().filter_map(|(k, st)| k.rsplit_once('|').map(|(ws, key)| (ws.to_string(), key.to_string(), st))).collect()
+}
+
 pub fn update(ws: &Path, key: &str, f: impl FnOnce(&mut FlowState)) -> FlowState {
+    let nested = IN_UPDATE.with(|c| c.replace(true));
+    let _one = (!nested).then(|| WRITING.lock().unwrap_or_else(|p| p.into_inner()));
+    struct Out(bool);
+    impl Drop for Out {
+        fn drop(&mut self) {
+            IN_UPDATE.with(|c| c.set(self.0));
+        }
+    }
+    let _out = Out(nested);
     let mut all = load_all();
     let entry = all.entry(flow_key(ws, key)).or_default();
     f(entry);
@@ -489,6 +525,20 @@ pub fn set_build(ws: &Path, f: &Feature, on: bool, parallel: Option<u8>, review:
     };
     journal(ws, &f.key, "build", &title, Vec::new(), "", true, json!({"prev": prev, "on": on}));
     json!({"ok": true, "on": st.build_auto, "parallel": st.build_parallel, "review": !st.build_no_review, "resume_at": st.build_resume_at, "merge_on_pass": st.build_merge_on_pass, "attended": st.build_attended})
+}
+
+/// The model of the feature's next build sessions, from the console:
+/// `build_set {model}`. Empty: by tier. What runs keeps its model.
+pub fn set_build_model(ws: &Path, f: &Feature, model: &str) -> Value {
+    let model = model.trim().to_ascii_lowercase();
+    if !model.is_empty() && !crate::runner::MODELS.contains(&model.as_str()) {
+        return json!({"ok": false, "error": format!("model is one of {}, or empty for the tier's", crate::runner::MODELS.join(", "))});
+    }
+    let st = update(ws, &f.key, |st| {
+        st.note(if model.is_empty() { "New build sessions run on their tier's model".to_string() } else { format!("New build sessions run on {model}") });
+        st.build_model = model;
+    });
+    json!({"ok": true, "model": st.build_model})
 }
 
 /// v2.7: the headless runs and reviews of a feature that are alive.
@@ -1689,6 +1739,9 @@ fn withdraw_prd(ws: &Path, f: &Feature) -> Result<Value, String> {
 /// Merges the feature branch into main in torch-main and every fetched
 /// code repository on it, pushes, and deletes the branch (policy 10.4).
 pub fn close_branches(ws: &Path, f: &Feature) -> Value {
+    if !crate::main_lock::allowed() {
+        return json!({"ok": false, "error": "main is locked. To merge this feature into main, run `mewo allow-main` in a terminal, then close the branches again", "results": []});
+    }
     let mut results = Vec::new();
     let mut repos: Vec<PathBuf> = vec![ws.to_path_buf()];
     repos.extend(f.fetched_repos.iter().map(|r| ws.join(r)));

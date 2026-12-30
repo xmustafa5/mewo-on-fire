@@ -140,6 +140,21 @@ run `mewo install` again. It adds the `listen` Stop hook and the
 The app fetches chats when you open them and does not store them on the phone.
 If the PC is offline, a message waits up to a minute for it to reconnect.
 
+## To send
+
+The **To send** tab lists the messages your sessions asked you to send to
+other people, from all paired PCs, grouped by person from A to Z. The names
+at the top show one person at a time, and the badge on the tab counts what is
+still to send. This needs a PC daemon with protocol v4.3; run `mewo install`
+on the PC after updating it.
+
+- **Copy** copies the message. **Open WhatsApp** (or Email, SMS, Telegram,
+  when Claude named one of them) opens that app with the text filled in; you
+  pick the contact there.
+- **Sent** takes it off the list, with **Undo**. The button at the top shows
+  the sent ones again.
+- Hold a message to open its session or to remove it. The chat keeps it.
+
 ## Pull requests
 
 While a chat is open, the open pull requests of that session's repository

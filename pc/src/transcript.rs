@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::ask::truncate_chars;
 use crate::artifacts;
+use crate::outbox;
 use crate::suggest;
 
 /// Only the tail of the transcript is read.
@@ -77,6 +78,8 @@ pub struct Artifact {
 
 /// At most this many artifacts are kept per session (the newest).
 const MAX_ARTIFACTS: usize = 20;
+/// At most this many messages to send are kept per transcript (the newest).
+const MAX_OUTBOX: usize = 100;
 
 #[derive(Debug, Default)]
 pub struct Transcript {
@@ -99,6 +102,12 @@ pub struct Transcript {
     pub agents_running: bool,
     /// v4.1: the last turn ended without Claude Code's Stop hook.
     pub cut: Option<Cut>,
+    /// v4.4: nothing of Claude's follows the last thing said to it (a prompt,
+    /// a tool's result).
+    pub unanswered: bool,
+    /// v4.3: the messages Claude's replies ask the user to send to other
+    /// people (outbox.rs), oldest first, each with the time of its line.
+    pub outbox: Vec<outbox::Draft>,
 }
 
 /// v4.1: a turn that ended without the Stop hook: the user stopped it, or
@@ -109,6 +118,11 @@ pub struct Cut {
     pub ts: u64,
     /// The API error's text; None when the user stopped the turn.
     pub error: Option<String>,
+    /// v4.6: the error is a lost connection (reconnect.rs).
+    pub offline: bool,
+    /// v4.6: a tool ran to its end since the last thing said to Claude, so
+    /// the turn got somewhere before it was cut.
+    pub progressed: bool,
 }
 
 /// (size, mtime): a cheap "did the file change" key.
@@ -178,6 +192,9 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
     let mut model = String::new();
     let mut first_prompt = String::new();
     let mut cut: Option<Cut> = None;
+    let mut unanswered = false;
+    let mut progressed = false;
+    let mut to_send: VecDeque<outbox::Draft> = VecDeque::new();
 
     for (n, line) in bytes.split(|&b| b == b'\n').enumerate() {
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -213,7 +230,18 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             _ => format!("line-{n}"),
         };
         let content = v.get("message").and_then(|m| m.get("content"));
-        cut = turn_cut(kind, &v, content, last_ts);
+        // v4.6: `/model` and its like say nothing to Claude: how the turn
+        // before them ended stands.
+        if !(kind == "user" && is_local_command(content)) {
+            cut = turn_cut(kind, &v, content, last_ts);
+            if kind == "user" {
+                progressed = has_tool_result(content);
+            }
+            if let Some(cut) = cut.as_mut() {
+                cut.progressed = progressed;
+            }
+        }
+        unanswered = kind == "user";
 
         // (role, text, tool) for this line.
         let mut found: Vec<(&'static str, String, Option<String>)> = Vec::new();
@@ -251,6 +279,20 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
             if let Some((_, text, _)) = found.iter().find(|f| f.0 == "user" || f.0 == "phone") {
                 first_prompt = truncate_chars(text, 400);
             }
+        }
+        // v4.3: a message for another person is listed, and the line that
+        // marks it is not part of the text. Here, not with the chat items
+        // below: a scan reads no items.
+        for (_, text, _) in found.iter_mut().filter(|f| f.0 == "assistant") {
+            let (rest, drafts) = outbox::split(text);
+            for mut draft in drafts {
+                draft.ts = last_ts;
+                to_send.push_back(draft);
+            }
+            while to_send.len() > MAX_OUTBOX {
+                to_send.pop_front();
+            }
+            *text = rest;
         }
 
         if limit == 0 {
@@ -297,6 +339,8 @@ fn parse(bytes: &[u8], limit: usize) -> Transcript {
         title: custom_title.or(ai_title),
         agents_running: !open_agents.is_empty(),
         cut,
+        unanswered,
+        outbox: to_send.into_iter().collect(),
     }
 }
 
@@ -315,14 +359,41 @@ fn turn_cut(kind: &str, v: &Value, content: Option<&Value>, ts: u64) -> Option<C
     if kind == "user" {
         let stopped = flag(v, "interruptedByCancel")
             || texts.iter().any(|t| t.trim_start().starts_with("[Request interrupted by user"));
-        return stopped.then_some(Cut { ts, error: None });
+        return stopped.then_some(Cut { ts, error: None, offline: false, progressed: false });
     }
     if flag(v, "isApiErrorMessage") {
         let text = texts.join("\n").trim().to_string();
+        let offline = crate::reconnect::is_connection_error(str_of(v, "apiError"), &text);
         let error = if text.is_empty() { "API Error".to_string() } else { truncate_chars(&text, 500) };
-        return Some(Cut { ts, error: Some(error) });
+        return Some(Cut { ts, error: Some(error), offline, progressed: false });
     }
     None
+}
+
+/// v4.6: a line that only records a slash command, or what it printed.
+fn is_local_command(content: Option<&Value>) -> bool {
+    let text = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) if !blocks.is_empty() && blocks.iter().all(|b| str_of(b, "type") == "text") => {
+            blocks.iter().map(|b| str_of(b, "text")).collect::<Vec<_>>().join("\n")
+        }
+        _ => return false,
+    };
+    let mut text = text.trim();
+    // `!command`: the shell's, with what it printed.
+    if text.starts_with("<bash-") {
+        while let Some(rest) = text.strip_prefix("<bash-") {
+            let Some((name, rest)) = rest.split_once('>') else { return false };
+            let Some((_, rest)) = rest.split_once(&format!("</bash-{name}>")) else { return false };
+            text = rest.trim_start();
+        }
+        return text.is_empty();
+    }
+    ["<command-", "<local-command-"].iter().any(|t| text.starts_with(t)) && strip_wrappers(text).trim().is_empty()
+}
+
+fn has_tool_result(content: Option<&Value>) -> bool {
+    content.and_then(Value::as_array).is_some_and(|blocks| blocks.iter().any(|b| str_of(b, "type") == "tool_result"))
 }
 
 /// v4.0: without the line Claude starts a reply to a phone message with
@@ -795,7 +866,7 @@ pub fn strip_wrappers(text: &str) -> String {
 }
 
 /// RFC 3339 timestamp ("2026-09-27T10:51:43.353Z") → unix ms.
-fn parse_ts(s: &str) -> Option<u64> {
+pub(crate) fn parse_ts(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() < 19
         || b[4] != b'-'
@@ -896,7 +967,24 @@ mod phone_tests {
         assert_eq!(cut.ts, parse_ts("2026-12-14T10:01:00.000Z").unwrap());
         let cut = parse(&jsonl(&[prompt.clone(), error.clone()]), 0).cut.expect("failed");
         assert_eq!(cut.error.as_deref(), Some("API Error: Can't reach the API server"));
-        assert_eq!(parse(&jsonl(&[prompt.clone(), stop, prompt]), 0).cut, None);
+        assert!(cut.offline && !cut.progressed);
+        assert_eq!(parse(&jsonl(&[prompt.clone(), stop, prompt.clone()]), 0).cut, None);
+        // v4.6: a tool came back before the connection went: it got somewhere.
+        let result = json!({"type": "user", "uuid": "u3", "timestamp": "2026-12-14T10:00:09.000Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}});
+        let cut = parse(&jsonl(&[prompt.clone(), tool.clone(), result.clone(), error.clone()]), 0).cut.expect("failed");
+        assert!(cut.offline && cut.progressed);
+        let cut = parse(&jsonl(&[tool, result, prompt.clone(), error.clone()]), 0).cut.expect("failed");
+        assert!(!cut.progressed);
+        // v4.6: a command typed while it waits does not start a turn.
+        for words in ["<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>", "<local-command-stdout>Set model to Opus</local-command-stdout>", "<bash-input>ping example.com</bash-input>", "<bash-stdout>a < b</bash-stdout><bash-stderr></bash-stderr>"] {
+            let typed = json!({"type": "user", "uuid": "u4", "timestamp": "2026-12-14T10:05:00.000Z", "message": {"role": "user", "content": words}});
+            let after = parse(&jsonl(&[prompt.clone(), error.clone(), typed]), 0).cut.expect("still failed");
+            assert_eq!(after, parse(&jsonl(&[prompt.clone(), error.clone()]), 0).cut.unwrap());
+        }
+        let asked = json!({"type": "user", "uuid": "u5", "timestamp": "2026-12-14T10:05:00.000Z", "message": {"role": "user", "content": "<bash-stdout>x</bash-stdout> what is this?"}});
+        assert_eq!(parse(&jsonl(&[prompt.clone(), error.clone(), asked]), 0).cut, None);
+        let limit = json!({"type": "assistant", "uuid": "a3", "timestamp": "2026-12-14T10:02:00.000Z", "isApiErrorMessage": true, "apiError": "rate_limit", "message": {"content": [{"type": "text", "text": "API Error: Rate limit reached"}]}});
+        assert!(!parse(&jsonl(&[prompt, limit]), 0).cut.expect("failed").offline);
     }
 
     /// v4.0: Claude Code records a phone message as hook feedback; the chat
@@ -918,5 +1006,90 @@ mod phone_tests {
         let got: Vec<(&str, &str)> = t.items.iter().map(|i| (i.role.as_str(), i.text.as_str())).collect();
         assert_eq!(got, vec![("phone", "check the build"), ("assistant", "It builds."), ("user", "thanks")]);
         assert_eq!(t.first_prompt, "check the build");
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn jsonl(lines: &[serde_json::Value]) -> Vec<u8> {
+        lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n").into_bytes()
+    }
+
+    const REPLY: &str = "The PRD is ready. Send this to Ahmed:\n\n[send]: # \"Ahmed Ali | WhatsApp\"\n```\nHi Ahmed, the PRD is ready for your signature.\n```\n\nTell me when he has signed.\n\n[next]: # \"He signed | Not yet\"";
+
+    fn reply(uuid: &str, timestamp: &str, text: &str) -> serde_json::Value {
+        json!({"type": "assistant", "uuid": uuid, "timestamp": timestamp, "message": {"role": "assistant", "model": "claude-opus-5-5", "content": [{"type": "text", "text": text}]}})
+    }
+
+    /// v4.3: a scan (no chat items) finds the message a reply asks the user
+    /// to send, with the time of its line.
+    #[test]
+    fn a_scan_finds_the_message_to_send() {
+        let prompt = json!({"type": "user", "uuid": "u1", "timestamp": "2026-12-14T10:00:00.000Z", "message": {"role": "user", "content": "is the PRD ready?"}});
+        let t = parse(&jsonl(&[prompt, reply("a1", "2026-12-14T10:00:05.000Z", REPLY)]), 0);
+        assert!(t.items.is_empty());
+        assert_eq!(
+            t.outbox,
+            vec![outbox::Draft {
+                to: "Ahmed Ali".to_string(),
+                via: "WhatsApp".to_string(),
+                text: "Hi Ahmed, the PRD is ready for your signature.".to_string(),
+                ts: parse_ts("2026-12-14T10:00:05.000Z").unwrap(),
+            }]
+        );
+    }
+
+    /// v4.3: the chat shows the message, not the line that marks it; the
+    /// suggestions still come off the same reply.
+    #[test]
+    fn the_chat_shows_the_message_without_its_marker() {
+        let lines = [
+            reply("a1", "2026-12-14T10:00:05.000Z", REPLY),
+            // Only a marker: nothing to show, nothing to send.
+            reply("a2", "2026-12-14T10:00:06.000Z", "[send]: # \"Lina | Slack\""),
+            json!({"type": "assistant", "uuid": "a3", "message": {"content": "[send]: # \"Lina | Slack\"\n> QA can start."}}),
+        ];
+        let t = parse(&jsonl(&lines), 50);
+        let got: Vec<(&str, &str)> = t.items.iter().map(|i| (i.id.as_str(), i.text.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("a1", "The PRD is ready. Send this to Ahmed:\n\n```\nHi Ahmed, the PRD is ready for your signature.\n```\n\nTell me when he has signed."),
+                ("a3", "> QA can start."),
+            ]
+        );
+        assert_eq!(t.items[0].suggestions, vec!["He signed", "Not yet"]);
+        let to: Vec<(&str, u64)> = t.outbox.iter().map(|d| (d.to.as_str(), d.ts)).collect();
+        // A line without a time has the time of the line before it.
+        let ts = parse_ts("2026-12-14T10:00:06.000Z").unwrap();
+        assert_eq!(to, vec![("Ahmed Ali", ts - 1000), ("Lina", ts)]);
+    }
+
+    /// v4.3: what a subagent writes is not the session's reply, and what
+    /// the user types is not Claude's.
+    #[test]
+    fn a_subagent_or_the_user_sends_nothing() {
+        let mut side = reply("a1", "2026-12-14T10:00:05.000Z", REPLY);
+        side["isSidechain"] = json!(true);
+        let user = json!({"type": "user", "uuid": "u1", "message": {"role": "user", "content": REPLY}});
+        let t = parse(&jsonl(&[side, user]), 50);
+        assert!(t.outbox.is_empty());
+        assert_eq!(t.items.len(), 1);
+        assert!(t.items[0].text.contains("[send]: #"));
+    }
+
+    /// v4.3: only the newest messages of a long transcript are kept.
+    #[test]
+    fn the_newest_hundred_messages_are_kept() {
+        let lines: Vec<serde_json::Value> = (0..MAX_OUTBOX + 5)
+            .map(|n| reply(&format!("a{n}"), "2026-12-14T10:00:05.000Z", &format!("[send]: # \"Person {n}\"\nHello {n}.")))
+            .collect();
+        let t = parse(&jsonl(&lines), 0);
+        assert_eq!(t.outbox.len(), MAX_OUTBOX);
+        assert_eq!(t.outbox[0].to, "Person 5");
+        assert_eq!(t.outbox[MAX_OUTBOX - 1].text, format!("Hello {}.", MAX_OUTBOX + 4));
     }
 }

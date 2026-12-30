@@ -8,7 +8,7 @@ import 'theme/glass.dart';
 
 /// v3.7: Claude's questions in plain Arabic, the same panel as the Mewo
 /// Session window's translate button. The PC translates them (a one-shot
-/// Claude Code, Haiku): each question in simple Arabic, what it really asks,
+/// Claude Code, Opus): each question in simple Arabic, what it really asks,
 /// every option's label and description in Arabic with its English label,
 /// the option to pick ("الأفضل") and why. An option tapped here is picked in
 /// the answer screen; nothing is sent from here.

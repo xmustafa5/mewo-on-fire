@@ -14,6 +14,7 @@ All traffic is LAN only. The phone connects to the PC.
 | `~/.config/mewo-on-fire/cert.der`, `key.der` | self-signed cert + PKCS#8 key (DER), generated on first run |
 | `~/.config/mewo-on-fire/devices.json` | `[{"id": "<8 hex>", "name": "Pixel 8", "token": "<64 hex>", "created": <ms>}]` (mode 600) |
 | `~/.local/state/mewo-on-fire/events.json` | `{"next_id": N, "events": [Event, ...]}` — last 500 events |
+| `~/.local/state/mewo-on-fire/outbox.json` | the messages to send (v4.3; mode 600) |
 | `$XDG_RUNTIME_DIR/mewo-on-fire.sock` | local control socket on Linux (fallback `/tmp/mewo-on-fire-$USER.sock`) |
 | `~/.local/state/mewo-on-fire/mewo-on-fire.sock` | local control socket on macOS (fallback `/tmp/mewo-on-fire-$USER.sock` if the path is longer than 103 bytes). It does not depend on the environment: the daemon (launchd), the CLI (terminal) and the hooks (terminal or the Claude desktop app) run with different ones. |
 
@@ -122,7 +123,7 @@ Added by `mewo install` (not async, long timeout):
 `mewo ask`:
 1. Reads the hook JSON (`tool_name`, `tool_input`, `permission_suggestions`, `session_id`, `cwd`, `transcript_path`, `agent_id` — set when the prompt comes from a subagent).
 2. Starts the transcript watcher (below), sends `{"cmd":"ask","request":{Request without id/ts},"agent_id":"<agent_id or empty>"}` on the control socket and **blocks** reading the reply line (no read timeout). `agent_id` is private (never forwarded to phones).
-3. Reply `{"ok":false,"error":"no_devices"}` (sent immediately when no phone is connected and the ask has no `wait: true`, see v3.4 and v3.6), `cancelled`, `timeout`, or any error / daemon down → print nothing, exit 0 (normal prompt flow).
+3. Reply `{"ok":false,"error":"no_devices"}` (sent immediately when no phone is connected and the ask has no `wait: true`, see v3.4 and v3.6), `cancelled`, `timeout`, or any error / daemon down → print nothing, exit 0 (normal prompt flow). Since v4.2 a console on screen also keeps the request (see v4.2).
 4. Reply `{"ok":true,"answer":{Answer}}` → print the hook output below, exit 0.
 5. Answered on the PC → the watcher exits the process (code 0, no output); the socket closes, the daemon notices EOF and resolves the request (`by: "pc"`).
 
@@ -437,7 +438,8 @@ Claude itself:
 
 - `suggestions: true` in `config.json` (`mewo suggestions on|off`; read by
   the hooks on every prompt, no restart).
-- With it on, `mewo hook` answers `UserPromptSubmit` with
+- With it on, `mewo context` (v4.3; before that `mewo hook`) answers
+  `UserPromptSubmit` with
   `hookSpecificOutput.additionalContext`: a request to end the final reply
   with one more line, after an empty line:
 
@@ -859,7 +861,7 @@ carries `flow.build: {on, parallel, review}`; journal kinds `build`
 
 The build autopilot runs its sessions headless with the Claude Code
 command (`claude -p … --dangerously-skip-permissions`, the Mewo guard
-hook still refusing pushes to main; Tier 2 on Sonnet, Tier 3 on Haiku,
+hook still refusing pushes to main; Tier 2 on Opus, Tier 3 on Haiku,
 Tier 1 on the account's default), their output under `<state>/runs/`.
 Claude Desktop's deep link only types a prompt in and waits for Enter,
 so it serves the manual Start only. `build_set on` refuses, and the loop
@@ -882,6 +884,17 @@ alive, exit, elapsed, the log's tail), `review` (the reviewer session),
 the sessions finished so far or a default, `eta_s` while it runs, and a
 rough `build_remaining_s`). `session_stop {feature, workspace, n}`
 ends its headless run and review with SIGTERM.
+
+`session_merge {feature, workspace, n}` (the console's Merge button; also
+a phone frame) → merges nothing yet: `{ask: true, doubts, head, base, pr,
+number}`, `doubts` being sentences that speak against the merge (the plan
+or the session says blocked, a draft, a dependency not merged, no passing
+review, still at work, failed checks). The same with `seen: doubts`,
+`head` and `base` merges it (squash, a draft made ready first) →
+`{merged: true}`, and the plan's Status becomes Merged; when a doubt was
+added, a commit pushed or the base changed since, it asks again. Never into
+`main` while that is locked, and never with conflicts. Journaled as
+`merge` with `by_hand` and `despite`.
 
 # v2.7 — pausing the build, and work hours
 
@@ -913,11 +926,38 @@ prompt tells the session where it is and where the workspace root is.
 
 `build_set {merge_on_pass: true}` (per feature, off by default, a
 setting of the owner): when a pull request's review session ended with
-the word PASS, the daemon marks the pull request ready and merges it
-(squash) itself; GitHub records no approval, the reviewer's comment is
+the word PASS, the daemon merges it (squash) itself, but never while the
+session is blocked: not when the review's first line is not "Session N
+review PASS: …" or "Session N review PASS, ready to merge: …", not a draft,
+not when the plan's Status is Blocked, and not when the session said
+BLOCKED, or the plan did during its run, and it has not said UNBLOCKED
+since. That is journaled (`merge_held`) and warned once, and looked at
+again; GitHub records no approval, the reviewer's comment is
 the record. A failed merge is journaled (`merge_failed`) and warned
 once. The reviewer's brief asks for a closing PASS or BLOCKED line.
 `flow.build.merge_on_pass` carries the setting.
+
+`build_set {close_done: true}` (per feature, off by default, macOS only,
+sent on its own: it changes nothing else about the build): the Terminal
+window of a session closes once its pull request is merged and Claude Code
+has been idle in it for 10 minutes. The window stays open, merged or not,
+while the session is blocked: it said BLOCKED, or its Status in the plan
+was Blocked, and no reply since starts with UNBLOCKED or is the closing
+report of a merged session. It also stays open when its last reply asks
+something, when its last turn did not finish, and when another conversation
+was opened in it. The feature's notes say so once.
+`flow.build.close_done` carries the setting, null where it does not apply.
+
+`build_set {model: "opus" | "fable" | "sonnet" | "haiku" | ""}` (per
+feature, sent on its own: it changes nothing else about the build): the
+model of the plan's sessions that start from then on, by the autopilot,
+the console's START or the phone, whatever their tier; empty, the
+default, leaves it to the tier. A third attempt stays on the picked model
+too. A running session keeps its model, and a review runs on the
+account's default. Each PC keeps its own choice: a session started on
+another PC of the network follows that PC's. `flow.build.model` carries the
+setting; a daemon without it does not know the command and would turn
+the build on, so a page sends it only when it is there.
 
 While any build autopilot is on, the daemon keeps the Mac from idle
 sleep (`caffeinate -i` tied to its pid); a closed lid still sleeps a
@@ -930,8 +970,8 @@ reading, records the choice in OPEN_QUESTIONS.md, and continues.
 `build_set {attended: true}` (with `on: true`; the console's BUILD WITH
 ME button) runs the same build autopilot, but each session opens in a
 window of its own on the PC, running Claude Code interactively in its
-worktree with the session's prompt as its first message, on the tier's
-model, permissions skipped as for a headless run. On Linux it is the
+worktree with the session's prompt as its first message, on the picked
+model or the tier's, permissions skipped as for a headless run. On Linux it is the
 Mewo Session window (`pc/console/linux/mewo-session`, GTK 3 and VTE for
 Python; built into the binary and written to `<state>/mewo-session`),
 started in a systemd scope of its own so a restart of the service leaves
@@ -1228,6 +1268,10 @@ rules in v1.1.
 Other sessions still get `no_devices`. A terminal session (`cli`) is unchanged
 so nothing can hold up its prompt; `claude-desktop` was not checked; and an
 `sdk-cli` session may have no one on screen to answer, so its hook must return.
+Since v4.2 a console on screen keeps their prompts too, except those of a
+headless session, whose entrypoint starts with `sdk-`. A terminal prompt
+is not held up by that on Claude Code 2.1.358, which shows it beside the
+running hook (see v4.2).
 
 ## The questions in Arabic on the phone (v3.7)
 
@@ -1381,7 +1425,7 @@ with `question`, `explain`, `options` (`label`, `description`), `best`, `why`.
 - One translator for the phone and the Mewo Session window: the window runs
   `mewo translate` (the questions as a JSON list on stdin; `{"questions": [...]}`
   or `{"error": "..."}` on stdout).
-- Each question goes to its own one-shot Claude Code (Sonnet), all at once, so
+- Each question goes to its own one-shot Claude Code (Opus), all at once, so
   several questions take as long as one.
 - The daemon translates a question when it arrives and keeps the answer, so
   the phone's `translate` is answered at once; the window asks when the
@@ -1517,3 +1561,536 @@ with `isApiErrorMessage`) and it is newer than the session's last hook,
 a working or waiting session becomes idle; an API error becomes its
 `last_text`. It is not listening (the listen hook starts on Stop): a
 phone message to it is refused until the next turn in the editor.
+
+# v4.2 — answering prompts in the console
+
+The console answers the prompts it lists under "Needs you": a permission
+prompt, an `AskUserQuestion` question, an `ExitPlanMode` plan approval.
+Before, those cards were read-only and the answer was given in the session
+or on a phone. The first answer wins, as between two phones (v1.1). A
+console answer resolves the request with `by: "pc"`, which the phones
+already show as "Answered on the PC": the phone app does not change.
+
+## The `answer` command
+
+Control socket, from the page through its `daemon(req)` bridge:
+
+```json
+{"cmd": "answer", "request_id": "<id>", "answer": {Answer}}
+```
+
+`{Answer}` is one of v1.1's. With `"pc_id": "<a paired PC's pc_id>"` the
+request is that PC's (see "A paired PC's prompt" below); with this PC's
+own `pc_id` or none it is this PC's. Replies:
+
+- `{"ok": true}`: the request is resolved and its `mewo ask` has the
+  answer.
+- `{"ok": false, "error": "gone", "by": "phone" | "pc" | "timeout"}`: the
+  request is not pending. `by` says who resolved it first, and is `pc`
+  for a request the daemon does not know.
+- `{"ok": false, "error": "bad_answer", "detail": "<sentence>"}`: the
+  answer does not fit the request. The request stays pending.
+
+A daemon from before v4.2 replies `unknown_cmd` to an `answer` for one of
+this PC's own requests. An older daemon on a hub does not refuse an
+`answer` with a paired PC's `pc_id`: its v2.0 catch-all forwards the
+command to that PC as a phone's `answer` frame, without `from`. The peer
+applies the answer unchecked, resolves with `by: "phone"` and sends no
+reply. The page gets a timeout there, not `unknown_cmd`, and the answer
+has been applied all the same.
+
+Both allow-lists of the page's commands carry `answer`: the Mac app's and
+`mewo dashboard`'s (`POST /api/daemon`). An older one of either replies
+`not a console command`.
+
+## The check
+
+A console answer is checked against the request before anything is
+resolved, and what `mewo ask` gets is built again from it, so a field the
+check does not know is dropped:
+
+- permission: `{"action": "allow"}`; `{"action": "allow_always"}` only
+  when the request has `can_allow_always`; `{"action": "deny"}` with an
+  optional `message`, trimmed. A missing or blank message becomes "Denied
+  in the Mewo console".
+- plan: `{"action": "approve"}`; `{"action": "reject"}` with an optional
+  `message`, trimmed. A missing or blank message becomes "Plan rejected in
+  the Mewo console".
+- question: `{"answers": {...}}` with one key per question of the request,
+  its full question text, and no other key. Each value is a string that is
+  not blank; it is delivered trimmed. An `action` is refused, and so is
+  any answer to a request that has no question with a text.
+
+Any other kind or action is refused. A refused answer is `bad_answer`
+and resolves nothing. The two messages are set here because `mewo ask`
+would otherwise say "Denied from phone (Mewo on Fire)". A phone's
+`answer` frame is not checked and behaves as before.
+
+## A console on screen
+
+`{"cmd": "requests", "console": true}` is `requests`, and it also tells
+the daemon that a console is on screen now. The daemon takes that as true
+for 20 seconds after the last one.
+
+- The Mac app sends `console: true` only while its window can be seen: not
+  minimised, hidden, on another Space or covered by other windows (the
+  window's occlusion state). Its poll sends it every 2 seconds, and plain
+  `requests` otherwise. A timer of its own sends it every 5 seconds as
+  well, in the common run-loop modes and on a queue of its own. The poll's
+  timer stands still while a `confirm()` or `alert()` of the page is up,
+  and its queue waits behind a slow command of the page, so the poll alone
+  would let the 20 seconds pass with the window in front of you.
+- `mewo dashboard` sends it only for a state the page asked for as `GET
+  /api/state?seen=1`, which the page does only while
+  `document.visibilityState` is `visible`. `seen=1` counts only from the
+  dashboard's own page: `Host` names `127.0.0.1`, `localhost` or `[::1]`,
+  `Sec-Fetch-Site` is absent, `same-origin` or `none`, and `Origin` is
+  absent or this page's own (`http://` and that `Host`, port included).
+  Any other request gets the state, and the daemon is not told that a
+  console is on screen.
+
+"On screen" is not the same everywhere. The Mac app notices a window that
+other windows cover. The Linux console (GTK 3, WebKitGTK) reports only a
+closed or minimised window, so there a console that is covered still
+counts as on screen. In a browser it is what the browser reports: a hidden
+tab always, a covered window only in a browser that looks for it.
+
+`mewo ask` adds `"entrypoint": "<CLAUDE_CODE_ENTRYPOINT, or empty>"` to
+its `ask`. The daemon keeps a request when one of these holds, and
+answers `no_devices` at once when none does:
+
+- a phone is connected;
+- the ask has `wait: true` (v3.4, v3.6);
+- a console is on screen and `entrypoint` does not start with `sdk-`.
+
+Before, only the first two counted, so with no phone connected a terminal
+session's prompt never reached the console. A headless session stays out
+for the reason in v3.6, its hook must return: `sdk-cli` is `claude -p`,
+`sdk-ts` and `sdk-py` are the Agent SDKs.
+
+### Giving a prompt back
+
+On Claude Code 2.1.358 a terminal session shows its own prompt beside the
+running hook, so keeping a prompt for the console does not hold up the
+terminal there. The daemon log shows it: the session's `needs_input`
+notification arrives while the request is pending, and an answer in the
+terminal ends the hook (`resolved by pc (hook exited)`).
+
+A Claude Code that shows its prompt only once the hook returns would wait
+for a console that has gone. So a request kept for the console alone (no
+phone connected and no `wait` when it arrived) is given back. Every 5
+seconds the daemon looks at such a request: when no phone is connected
+and no console is on screen, it resolves the request (`by: "pc"`) and its
+`mewo ask` gets `{"ok": false, "error": "no_devices"}` and prints nothing.
+That is within about 25 seconds of the console going off screen: a Mac
+window that is closed, minimised, hidden or covered, a Linux console or a
+browser page that is closed, minimised or in a hidden tab (or covered, in
+a browser that reports it).
+
+What follows depends on whether the prompt is up in the session already.
+While a request is pending, the session's own `needs_input` is dropped
+(v1.1). When one was dropped for this request, Claude Code has shown its
+prompt beside the hook: the daemon stores and sends that `needs_input`
+event as it gives the request back, and the session stays `waiting`, so
+nothing is lost. When none was, the session leaves `waiting` as before,
+Claude Code shows its prompt once the hook has returned, and its
+notification follows.
+
+## A paired PC's prompt
+
+A hub's console lists its peers' prompts too (the `requests` of each
+entry of `peers`). An `answer` with a peer's `pc_id` is checked on the hub
+against its copy of that request (`gone` when it has none, with the `by`
+of that peer's `resolved` when the hub saw one, else `pc`; `bad_answer` as
+above), then goes over the hub's link to that peer as a phone's `answer`
+frame with two more fields:
+
+```json
+{"type": "answer", "request_id": "<id>", "answer": {Answer},
+ "from": "console", "client_id": "hub-…"}
+```
+
+A peer that reads `from: "console"` checks the answer itself and resolves
+with `by: "pc"`. When the frame has a `client_id` it replies on that
+connection:
+
+```json
+{"type": "answer_result", "client_id": "hub-…", "ok": true}
+```
+
+or `"ok": false` with `"error": "gone", "by": "<who>"`, or with `"error":
+"bad_answer", "detail": "<sentence>"`. That is the hub's reply to the
+page.
+
+A peer on an older daemon takes the frame as a phone's: it applies the
+answer, sends no `answer_result`, and its phones read "Answered from a
+phone". So the hub also takes the request leaving that peer's list (the
+peer's `resolved` broadcast) as `{"ok": true}`, and looks about every
+200 ms. A `resolved` that says `pc` or `timeout` was not this answer: the
+reply is `gone` with that `by`. A peer that has neither acknowledged nor
+resolved within 6 seconds gives `{"ok": false, "error": "<name> has not
+confirmed the answer yet. It may still apply."}`: the frame went out, so
+the request may still be resolved by it. A peer whose link is
+down gives `{"ok": false, "error": "<name> is not connected"}` at once,
+and a `pc_id` that is neither this PC's nor a paired PC's gives `{"ok":
+false, "error": "That PC is not paired with this one"}`.
+
+## What the page shows
+
+Every card under "Needs you" in Activity, and the same card in its
+session's view, has its controls:
+
+- permission: the tool and the detail (else the summary); **Allow**,
+  **Always allow** when `can_allow_always`, **Deny**; an optional "Reason
+  for Claude", which Deny sends as `message`.
+- plan: the plan as `detail` carries it, cut at 4000 characters (v1.1),
+  with a note on the card when it was cut; **Approve plan**, **Reject**;
+  an optional "Feedback for Claude", which Reject sends as `message`.
+- question: every question with its header, "Pick one" or "Select all
+  that apply", its options (label and description) and a "Something
+  else…" field. Each question gets one value. Single-select: the picked
+  label or the typed text (picking clears the text, typing clears the
+  pick). Multi-select: the picked labels in option order, then the typed
+  text, joined with ", ". A request with exactly one single-select
+  question is sent when an option is clicked; any other has **Send**,
+  enabled once every question has a value. A question request without
+  questions reads "Answer this one in the session."
+
+`message` is left out when blank. On `ok` the card leaves at once
+("Answer sent"). On `gone` it leaves too: "Already answered on a phone",
+"The request expired" for `timeout`, else "Already answered on the PC".
+On any other error it stays and shows the error: the `detail` of
+`bad_answer`, "This needs a newer daemon. Run mewo install." for
+`unknown_cmd`, "This needs a newer Mewo Console. Install it again." for
+`not a console command`. A half-filled answer is kept while its request
+is pending, whatever the page redraws.
+
+A click on an answering control is ignored for 500 ms after the cards
+changed place, so a card that moves under the pointer is not answered by
+mistake.
+
+A button on the toolbar counts the pending prompts ("N need you") and
+opens Activity, where their cards are.
+
+The Mac app's Dock icon carries the number of pending prompts, this PC's
+and its peers', as its badge. When that number rises while another app is
+in front, the icon asks for attention once.
+
+`mewo test-ask [question|plan]` sends a test permission prompt, or a test
+question or plan approval, through the same path as the hook, to try the
+cards. `mewo help` lists it.
+
+# v4.3 — messages to send
+
+A session often ends with "tell Ahmed that …". Those messages are now one
+list across sessions, by the person they are for ("To send" on the phone and
+in the console).
+
+## The marker
+
+`mewo context` (below) asks Claude to write each message the user has to
+send to another person in a fenced code block of its own, under one line:
+
+````text
+[send]: # "Ahmed Ali | WhatsApp"
+
+```
+Hi Ahmed, the PRD is ready for your review.
+```
+````
+
+The part after `|` is the channel and may be missing. Like `[next]: #`
+(v1.5) it is a Markdown link reference definition, which no renderer
+displays. The daemon takes the line out of every assistant text (transcript
+items and the `stop` event's message) and leaves the message in it. Read as
+the message, in this order: the block a marker stands right under, when no
+other marker took it and no block follows the marker; the fenced block after
+the marker, also with one line ending in `:` between them; the block quote;
+the paragraph. A marker inside a code fence is ordinary text. At most 20
+messages a reply; the name is cut at 80 characters, the channel at 40, the
+text at 8000.
+
+It is on unless `config.json` has `"outbox_off": true` (`mewo outbox off|on`;
+the hooks read it on every prompt, no restart). The setting only stops the
+request to Claude: a marker in a reply is listed either way.
+
+## `mewo context`
+
+A second `UserPromptSubmit` hook, not async, timeout 10 s:
+
+```json
+"UserPromptSubmit": [
+  {"hooks": [{"type": "command", "command": "<bin> hook", "async": true}]},
+  {"hooks": [{"type": "command", "command": "<bin> context", "timeout": 10}]}
+]
+```
+
+It prints `hookSpecificOutput.additionalContext` with the requests that are
+on, this one and the suggestions of v1.5, or nothing. It never contacts the
+daemon and always exits 0. It is a hook of its own because Claude Code does
+not hand the output of an async hook to the prompt that ran it. `mewo hook`
+prints nothing for `UserPromptSubmit` any more. A PC gets the hook from
+`mewo install`. `listen` adds the same requests to a message from the phone.
+
+## OutboxItem
+
+```json
+{"id": "9f2c0a41d7e85b36", "session_id": "…", "session_title": "Checkout fix",
+ "project": "shop", "to": "Ahmed Ali", "via": "WhatsApp", "text": "Hi Ahmed, …",
+ "ts": 1790000000000, "sent_at": 1790000500000}
+```
+
+`session_title`, `project`, `via` and `sent_at` are left out when empty;
+without `sent_at` it is still to send. `ts` is when Claude wrote it. `id` is
+the first 16 hex characters of SHA-256 over session id, NUL, the name in
+lower case with single spaces, NUL, text: the same message read again from
+its transcript is the same item, also once it is sent or removed. Clients
+group by that form of the name.
+
+The list is `~/.local/state/mewo-on-fire/outbox.json` (mode 600), at most
+1000 items. A removed item stays in the file as a tombstone (`"removed":
+true`), so that the next reading of the transcript does not bring it back.
+Sent and removed items go 90 days after Claude last wrote them or they were
+marked sent, whichever is later; items still to send do not age.
+
+## Frames
+
+| Phone → PC | Reply |
+|---|---|
+| `{"type":"get_outbox","client_id"}` | `{"type":"outbox_result","client_id","ok":true,"items":[OutboxItem]}` |
+| `{"type":"outbox_set","client_id","id","sent":true}` | `{"type":"outbox_set_result","client_id","ok":true,"item":{OutboxItem}}` |
+| `{"type":"outbox_remove","client_id","id"}` | `{"type":"outbox_remove_result","client_id","ok":true}` |
+
+`items` is newest first and holds at most 400,000 bytes; when there is more,
+sent items are left out before unsent ones, and older before newer. Errors:
+`not_found` (no such item, or it was removed) and `bad_request` (`sent` is
+not a boolean).
+
+Every change goes to all connected phones as `{"type":"outbox_item",
+"item":{OutboxItem}}`; a removal has `"removed": true` in the item. A phone
+that fell behind the live stream gets the unsent items again, newest 100.
+A PC on an older daemon does not answer `get_outbox`.
+
+## Console and paired PCs
+
+The control socket has `outbox` (`{"ok":true,"items":[…]}`), `outbox_set`
+and `outbox_remove`, with the fields and errors above; `mewo outbox` prints
+the unsent ones. The console's state carries `outbox`, and each entry of its
+`peers` one too: the hub asks a peer with `get_outbox` (`client_id`
+`hub-outbox`) when the link comes up and follows its `outbox_item`s. With a
+peer's `pc_id` the two commands go over the link to that PC; the reply is the
+peer's frame, so it also has `type` and `client_id`.
+
+# v4.4 — how a session came to rest
+
+A session at rest was "Finished" or "Closed", whatever had happened. It
+now says which.
+
+## `outcome`
+
+A session (`sessions`, `session`, `project_sessions_result`, `live` of a
+plan session) may carry `outcome`, beside its unchanged `state`. It is
+left out when the session came to rest in order, and always while
+`working` or `waiting`:
+
+| `outcome` | with `idle` | with `ended` | shown as |
+| --- | --- | --- | --- |
+| `failed` | the turn ended on an error (`last_text`) | and the session ended | Failed |
+| `stopped` | Esc or Ctrl+C while Claude worked | left with Ctrl+C, Ctrl+D or /exit | Stopped |
+| `gone` | | the process went without a word while at work: a crash, a kill | Closed, with a line that says so |
+| `restart` | | the computer restarted while it was at work | Closed, with a line that says so |
+
+A window that was closed is `ended` with no `outcome`. Claude Code gives
+Ctrl+C, Ctrl+D and /exit one reason (`prompt_input_exit`), so they are not
+told apart. The next prompt clears `outcome`. An app or a console from
+before v4.4 ignores the field and shows Finished or Closed as it did.
+
+## Events
+
+- An error: `needs_input` with `detail: "error"` and `message: "Stopped on
+  an error: …"`, when it is less than ten minutes old, at most every two
+  minutes a session. The `idle_prompt` that Claude Code sends a minute
+  later is dropped, and the session goes on showing that it failed.
+- A crash at work: `session_end` with `detail: "gone"`.
+- `session_end` from the hook carries its reason in words as `message`.
+
+The transcripts are read every 15 seconds also with no phone connected, so
+these are not missed.
+
+## Sessions beside their processes
+
+Claude Code keeps `~/.claude/sessions/<pid>.json` (`sessionId`, `status`,
+`statusUpdatedAt`, `procStart`) while it runs, removes it when it ends in order and leaves it
+when it is killed. Every 15 seconds the daemon compares:
+
+- A session that a running process once held and none holds for 10 seconds
+  is `ended`: `gone` when it was at work, else as it was. One that no
+  process was ever seen for is left alone.
+- A session `ended` for more than a minute that a running process holds is
+  open again, in the state Claude Code gives.
+- A session `working` whose process has been `idle` for 10 seconds, since
+  after its last hook, is `idle`: `stopped` when nothing of Claude's
+  follows the last prompt in the transcript (Ctrl+C before the first word
+  leaves no line there), else in order (its Stop hook was lost).
+
+The restart of the computer is told by `kern.bootsessionuuid` on macOS.
+`kern.boottime`, used before, moves whenever macOS sets the clock, so a
+restart of the daemon alone closed running sessions. A build session that
+was waiting for you when its process went is run again like one that was
+working.
+
+## Control socket
+
+`send` to a session that failed or was stopped is refused with that as its
+`reason` (it listens again after its next turn on the PC).
+
+# v4.5 — how each build session ended
+
+The console's Reports tab shows the closing report of every session that
+Build Autopilot started, also after its window is closed.
+
+## Control socket
+
+`{"cmd": "reports"}` answers (also `mewo reports`, on the console's list of
+allowed commands, on this PC only):
+
+```json
+{"ok": true, "reports": [{"id": "/…/torch-main|contact-center/contacts-and-setup|7|1798560000000",
+  "kind": "session", "workspace": "/…/torch-main",
+  "feature": "contact-center/contacts-and-setup", "n": 7,
+  "started": 1798560000000, "status": "idle",
+  "report": {"text": "Session 7 merged: …", "ts": 1798563600000},
+  "before": [], "after": [], "error": "", "last_ts": 1798563600000}]}
+```
+
+- One item per run of a plan session (`kind: "session"`) and one per check
+  of its pull request (`kind: "review"`). `status` is `busy`, `waiting`,
+  `idle` or `ended`; `report` is `null` until there is one.
+- `before` and `after` are the other long replies around the report; `error`
+  is what broke the session off.
+- The text is what Claude wrote. It can quote anything: a client escapes it.
+- What was read is kept in `~/.local/state/mewo-on-fire/reports.json`, so a
+  report stays when Claude Code removes the transcript.
+
+The console sorts the parts of the reports by what their headings mean (not
+verified, open questions, differs from the design or plan, still to do or
+pass on, for release day, worth knowing) and lists each kind across all
+sessions. That is done in the page; the answer carries the whole text.
+
+# v4.6 — carrying on after the internet dropped
+
+Claude Code tries a request again for a few minutes. When the connection is
+away for longer, the turn ends on an API error and the session waits for a
+message. With `auto_continue` in `config.json` (off unless ticked: **Carry on
+after internet drops** in the console, or `mewo auto-continue on`), Mewo
+waits for the internet and tells the session to carry on. Off, nothing is
+done by itself; the session can still be woken by hand (v4.8).
+
+## Which errors
+
+A lost connection: `apiError: "connection_failed"` in the transcript, or a
+text such as "Connection lost", "Connection refused", "Request timed out".
+Not a limit, the sign-in, a certificate, a network that wants a sign-in, or
+a turn the user stopped.
+
+## A session with a window
+
+`mewo install` adds `mewo listen` (async, `asyncRewake`) to `StopFailure`,
+which Claude Code runs in place of `Stop` when a turn ends on an error. It
+sends `listen` with `"failed": true`, taken also with the option off since
+v4.8 (before, it was refused with `"error": "off"`). Queued phone messages stay queued. Every 5
+seconds, while such a session waits, the daemon opens a connection to
+Claude's server (nothing is sent). After two in a row it answers the
+`listen` with `{"ok": true, "carry_on": true}`, and the hook wakes Claude
+with a message that says it is automatic and answers no open question.
+
+Claude Code's documentation says that the exit code of a StopFailure hook is
+ignored; with `asyncRewake` it does wake the session (seen with 2.1.358). If
+a later version stops doing so, the session goes on showing Failed and the
+phones are told after a minute.
+
+The first try comes 10 seconds after the error at the earliest, the next
+ones after 60 and 180. A try counts when no tool ran to its end since; after
+three in a row, or ten in all, the phones are told (`needs_input`, `detail:
+"error"`) and nothing more is tried. A prompt of the user's, a phone message or a finished
+turn starts the count over.
+
+A phone message to a session that waits like this, or that was given up, is
+delivered: it wakes the session.
+
+Only an error that was seen to happen is taken up, not one found in an old
+transcript; the count is kept in `sessions.json`, so a restart of the daemon
+does not start it over. A session that ends while it waits is told about after
+20 seconds, unless you ended it yourself. The hook does nothing in a
+`claude -p` or Agent SDK session (`CLAUDE_CODE_ENTRYPOINT` `sdk-…`), except
+Mewo Session's chat, which sets `MEWO_CHAT`.
+
+Claude Code before 2.1.78 does not know `StopFailure` and would ignore the
+whole settings file: `mewo install` leaves the hook out there and says so.
+
+## A headless run
+
+`claude -p` ends with the error. With the option on when the run starts, it
+is started through `mewo headless <session id> <claude> <prompt> …`, which
+waits in the same way and then runs `claude -p --resume <session id>`. The
+pid of the run is that process from start to end, so the build autopilot
+counts one attempt, and stopping the run stops Claude Code. It tells the
+daemon with `{"cmd": "reconnect", "session_id", "phase": "waiting" |
+"gave_up" | "off" | "failed" | "stopped"}`, `waiting` again every 30 seconds.
+One that is silent for three minutes counts as killed, and the phones are told.
+While a run waits, the build autopilot starts no second run or reviewer for
+its session.
+
+## On the wire
+
+- A session may carry `retrying: true`, only beside `outcome: "failed"`:
+  Mewo tells it to carry on. The phones hear of the error only when that is
+  given up. An app from before ignores the field and shows Failed.
+- `status` carries `auto_continue`. Control command `{"cmd":
+  "auto_continue", "on"?: bool}` → `{"ok", "on"}`; without `on` it only asks.
+
+# v4.7 — a waiting prompt survives a restart of the daemon
+
+The daemon keeps waiting requests in memory only, and `mewo ask` took a closed
+connection for "no answer". So a restart (`mewo install`, a crash) dropped
+every waiting prompt from the phones and the console, while it was still open
+in its session.
+
+When the daemon goes away while it has the prompt (the connection closes
+without a reply), `mewo ask` now asks again, every second for up to 60
+seconds, with `"again": true` in its `ask`. In that time `no_devices` is not
+the last word either: just after a restart the phones and the console are not
+back yet. A daemon that held the prompt for 5 seconds or more starts the 60
+seconds over. After three connections in a row that were dropped sooner,
+`mewo ask` stops: a daemon that falls over the prompt must not send it again
+and again.
+
+- The request has a new `id` and `ts`, and phones announce it as a new one. An
+  answer to the old `id` gets `resolved`.
+- A daemon that was not running when the prompt came is not waited for, as before.
+- A prompt answered on the PC meanwhile ends `mewo ask` through the transcript
+  watcher, so it is not asked again.
+- A request with `again: true` that is given back (v4.2) leaves its session
+  `waiting`: the prompt is open on the PC, and the `needs_input` that told of it
+  went to the daemon before.
+- A `mewo ask` started by an older Mewo does not ask again: prompts that are
+  waiting while this version is installed are dropped once more.
+
+# v4.8 — Try again
+
+A session that stopped on an error (`outcome: "failed"`) and is still open
+gets a **Try again** button, in the console and on the phone. It sends the
+words "Try again" as the user's message, so the same conversation goes on.
+
+- The StopFailure `listen` (v4.6) is taken for every error and whatever
+  `auto_continue` says, so such a session is `listening: true`. With the
+  option off nothing wakes it by itself.
+- The button shows with `state: "idle"`, `outcome: "failed"`, `listening:
+  true` and no `retrying` (Mewo sees to that one). A session opened before
+  the hook was installed does not listen: it is written to in its window.
+- Console: control command `{"cmd": "session_retry", "id"}` → `{"ok": true}`
+  or `{"ok": false, "error"}`. It is refused when the session is not stopped
+  on an error any more, so a late or second click is never queued behind a
+  turn. This PC's sessions only, not a paired PC's.
+- Phone: an ordinary `send` (v1.2) with the text "Try again". Nothing new on
+  the wire; the app now reads `retrying`.

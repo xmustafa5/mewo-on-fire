@@ -23,7 +23,7 @@ const passing = (list, f, ignore = false) => ids(list.filter((s) => C.sessionPas
 // ---------- prefs ----------
 
 test('constants', () => {
-  assert.deepEqual(C.STATES, ['working', 'waiting', 'idle', 'ended']);
+  assert.deepEqual(C.STATES, ['working', 'waiting', 'failed', 'stopped', 'idle', 'ended']);
   assert.equal(C.ALPHA_MIN, 0.001);
 });
 
@@ -245,6 +245,38 @@ test('facetCounts ignore the facets themselves, skip hidden, keep range and sear
   assert.deepEqual(C.facetCounts(list, F({ q: 'old' }), NOW, {}).pcs, { me: 1 });
 });
 
+test('canRetry: Try again only where it can wake the session (v4.8)', () => {
+  const s = { state: 'idle', outcome: 'failed', listening: true };
+  assert.equal(C.canRetry(s), true);
+  assert.match(C.outcomeNote(s), /Try again/);
+  // Mewo sees to it, nothing listens, on a paired PC, ended, at work, you stopped it, in order.
+  for (const x of [{ retrying: true }, { listening: false }, { peer: true }, { state: 'ended' }, { state: 'working' }, { outcome: 'stopped' }, { outcome: undefined }]) {
+    assert.equal(C.canRetry({ ...s, ...x }), false, JSON.stringify(x));
+    assert.doesNotMatch(C.outcomeNote({ ...s, ...x }), /Try again/, JSON.stringify(x));
+  }
+});
+
+test('statusOf and outcomeNote: how a session came to rest (v4.4)', () => {
+  const of = (state, outcome) => C.statusOf({ state, outcome });
+  assert.deepEqual([of('idle', 'failed'), of('ended', 'failed'), of('idle', 'stopped'), of('ended', 'stopped')], ['failed', 'failed', 'stopped', 'stopped']);
+  // Closed says it for these; an older daemon sends no outcome.
+  assert.deepEqual([of('ended', 'gone'), of('ended', 'restart'), of('ended'), of('idle')], ['ended', 'ended', 'ended', 'idle']);
+  assert.deepEqual([of('working', 'failed'), of('waiting', 'stopped')], ['working', 'waiting']);
+  assert.match(C.outcomeNote({ state: 'idle', outcome: 'failed' }), /still open/);
+  // v4.6: Mewo sees to it.
+  for (const state of ['idle', 'ended']) assert.match(C.outcomeNote({ state, outcome: 'failed', retrying: true }), /nothing to do/);
+  assert.match(C.outcomeNote({ state: 'ended', outcome: 'stopped' }), /You stopped it, and the session has ended/);
+  assert.match(C.outcomeNote({ state: 'ended', outcome: 'gone' }), /unexpectedly/);
+  assert.equal(C.outcomeNote({ state: 'ended' }) + C.outcomeNote({ state: 'working', outcome: 'failed' }), '');
+  // Filters, counts and the clean-up go by what a session shows as.
+  const list = [S('ok'), S('bad', { outcome: 'failed' }), S('esc', { outcome: 'stopped' }), S('quit', { state: 'ended', outcome: 'stopped' }), S('shut', { state: 'ended' })];
+  assert.deepEqual(passing(list, F({ status: ['failed'] })), ['bad']);
+  assert.deepEqual(passing(list, F({ status: ['stopped'] })), ['esc', 'quit']);
+  assert.deepEqual(C.facetCounts(list, F(), NOW, {}).status, { idle: 1, failed: 1, stopped: 2, ended: 1 });
+  assert.deepEqual(ids(C.cleanupTargets('finished', list, NOW)), ['ok', 'esc']);
+  assert.deepEqual(ids(C.cleanupTargets('closed', list, NOW)), ['quit', 'shut']);
+});
+
 test('cleanupTargets', () => {
   const list = [
     S('w', { state: 'working', last_ts: NOW - 3 * DAY }),
@@ -258,6 +290,145 @@ test('cleanupTargets', () => {
   assert.deepEqual(ids(C.cleanupTargets('closed', list, NOW)), ['e', 'e-old']);
   assert.deepEqual(ids(C.cleanupTargets('stale', list, NOW)), ['i-old', 'e-old']);
   assert.deepEqual(C.cleanupTargets('everything', list, NOW), []);
+});
+
+// ---------- answering a request (v4.2) ----------
+
+const PERM = { id: 'aa11', kind: 'permission', tool: 'Bash', title: 'Run a command', summary: 'npm test', detail: 'npm test', can_allow_always: true, questions: [] };
+const PLAN = { id: 'bb22', kind: 'plan', tool: 'ExitPlanMode', title: 'Approve the plan', detail: '1. Do it', questions: [] };
+const Q1 = { question: 'Which database?', header: 'Database', options: [{ label: 'Postgres', description: 'The usual one' }, { label: 'SQLite' }, { label: 'MySQL' }], multiSelect: false };
+const Q2 = { question: 'Which checks?', header: 'Checks', options: [{ label: 'Lint' }, { label: 'Types' }, { label: 'Tests' }], multiSelect: true };
+const ASK = (...questions) => ({ id: 'cc33', kind: 'question', title: 'Claude has a question', questions });
+const D = (o = {}) => ({ picks: {}, other: {}, msg: '', sending: false, error: '', ...o });
+
+test('answerFor: the three permission answers', () => {
+  assert.deepEqual(C.answerFor(PERM, D(), 'allow'), { action: 'allow' });
+  assert.deepEqual(C.answerFor(PERM, D(), 'allow_always'), { action: 'allow_always' });
+  assert.deepEqual(C.answerFor(PERM, D(), 'deny'), { action: 'deny' });
+  assert.deepEqual(C.answerFor(PERM, D({ msg: 'not this one' }), 'allow'), { action: 'allow' }, 'the reason belongs to Deny only');
+  assert.equal(C.answerFor({ ...PERM, can_allow_always: false }, D(), 'allow_always'), null, 'only when the request offers it');
+  for (const a of ['approve', 'reject', 'send', '', undefined]) assert.equal(C.answerFor(PERM, D(), a), null, String(a));
+});
+
+test('answerFor: the two plan answers', () => {
+  assert.deepEqual(C.answerFor(PLAN, D(), 'approve'), { action: 'approve' });
+  assert.deepEqual(C.answerFor(PLAN, D(), 'reject'), { action: 'reject' });
+  assert.deepEqual(C.answerFor(PLAN, D({ msg: 'too big' }), 'approve'), { action: 'approve' });
+  for (const a of ['allow', 'allow_always', 'deny', undefined]) assert.equal(C.answerFor(PLAN, D(), a), null, String(a));
+});
+
+test('answerFor: a blank message is left out, a given one is trimmed', () => {
+  for (const msg of ['', '   ', '\n\t']) {
+    assert.deepEqual(C.answerFor(PERM, D({ msg }), 'deny'), { action: 'deny' }, JSON.stringify(msg));
+    assert.deepEqual(C.answerFor(PLAN, D({ msg }), 'reject'), { action: 'reject' }, JSON.stringify(msg));
+  }
+  assert.deepEqual(C.answerFor(PERM, D({ msg: '  use the staging key  ' }), 'deny'), { action: 'deny', message: 'use the staging key' });
+  assert.deepEqual(C.answerFor(PLAN, D({ msg: '\nsplit it in two ' }), 'reject'), { action: 'reject', message: 'split it in two' });
+  assert.deepEqual(C.answerFor(PERM, undefined, 'deny'), { action: 'deny' }, 'no draft yet');
+});
+
+test('answerFor: a question answer has one key per question, the full question text', () => {
+  const r = ASK(Q1, Q2);
+  assert.deepEqual(C.answerFor(r, D({ picks: { 0: ['SQLite'], 1: ['Tests', 'Lint'] } })), { answers: { 'Which database?': 'SQLite', 'Which checks?': 'Lint, Tests' } });
+  // No action belongs to a question: whatever is passed changes nothing.
+  assert.deepEqual(C.answerFor(ASK(Q1), D({ picks: { 0: ['Postgres'] } }), 'allow'), { answers: { 'Which database?': 'Postgres' } });
+  const odd = ASK({ question: '__proto__', options: [{ label: 'yes' }] });
+  assert.deepEqual(Object.keys(C.answerFor(odd, D({ picks: { 0: ['yes'] } })).answers), ['__proto__'], 'any text is a plain key');
+});
+
+test('answerFor: null until every question has a value', () => {
+  const r = ASK(Q1, Q2);
+  assert.equal(C.answerFor(r, D()), null);
+  assert.equal(C.answerFor(r, undefined), null);
+  assert.equal(C.answerFor(r, D({ picks: { 0: ['SQLite'] } })), null);
+  assert.equal(C.answerFor(r, D({ picks: { 0: ['SQLite'], 1: [] }, other: { 1: '   ' } })), null, 'blank text is no value');
+  assert.equal(C.answerFor(r, D({ picks: { 0: ['Not an option'], 1: ['Lint'] } })), null, 'a pick has to be one of the options');
+  assert.deepEqual(C.answerFor(r, D({ picks: { 0: ['SQLite'] }, other: { 1: 'none' } })), { answers: { 'Which database?': 'SQLite', 'Which checks?': 'none' } });
+});
+
+test('questionValue: single-select, the typed text wins over the pick', () => {
+  assert.equal(C.questionValue(Q1, ['SQLite'], ''), 'SQLite');
+  assert.equal(C.questionValue(Q1, ['SQLite'], '  DuckDB '), 'DuckDB');
+  assert.equal(C.questionValue(Q1, [], 'DuckDB'), 'DuckDB');
+  assert.equal(C.questionValue(Q1, ['SQLite'], '   '), 'SQLite', 'blank text leaves the pick');
+  assert.equal(C.questionValue(Q1, undefined, undefined), '');
+  assert.equal(C.questionValue(Q1, ['Oracle'], ''), '');
+});
+
+test('questionValue: multi-select, picks in option order, the typed text last', () => {
+  assert.equal(C.questionValue(Q2, ['Tests', 'Lint'], ''), 'Lint, Tests');
+  assert.equal(C.questionValue(Q2, ['Tests', 'Lint'], ' a dry run '), 'Lint, Tests, a dry run');
+  assert.equal(C.questionValue(Q2, ['Types'], ''), 'Types');
+  assert.equal(C.questionValue(Q2, [], 'only this'), 'only this');
+  assert.equal(C.questionValue(Q2, [], '  '), '');
+});
+
+test('questionsOf drops a question with no text and an option with no label', () => {
+  const r = ASK(
+    { question: '', options: [{ label: 'a' }] },
+    { question: 'Kept?', header: 7, options: [{ label: '' }, { label: '  ' }, { label: 'Yes', description: 'Go on' }, 'No', null, { description: 'no label' }], multiSelect: 'yes' },
+    'not a question', null,
+    { question: 'Free text?' },
+  );
+  assert.deepEqual(C.questionsOf(r), [
+    { question: 'Kept?', header: '', options: [{ label: 'Yes', description: 'Go on' }, { label: 'No', description: '' }], multiSelect: false },
+    { question: 'Free text?', header: '', options: [], multiSelect: false },
+  ]);
+  // The answer follows the same list: indexes count the kept questions.
+  assert.deepEqual(C.answerFor(r, D({ picks: { 0: ['No'] }, other: { 1: 'typed' } })), { answers: { 'Kept?': 'No', 'Free text?': 'typed' } });
+  for (const bad of [undefined, null, {}, { questions: 'x' }, { questions: null }]) assert.deepEqual(C.questionsOf(bad), [], JSON.stringify(bad));
+});
+
+test('answeredCount counts the questions that have a value', () => {
+  const r = ASK(Q1, Q2, { question: 'Anything else?' });
+  assert.equal(C.answeredCount(r, D()), 0);
+  assert.equal(C.answeredCount(r, undefined), 0);
+  assert.equal(C.answeredCount(r, D({ picks: { 0: ['MySQL'] } })), 1);
+  assert.equal(C.answeredCount(r, D({ picks: { 0: ['MySQL'], 1: ['Lint'] }, other: { 2: ' ' } })), 2);
+  assert.equal(C.answeredCount(r, D({ picks: { 0: ['MySQL'], 1: ['Lint'] }, other: { 2: 'no' } })), 3);
+  assert.equal(C.answeredCount(PERM, D()), 0);
+});
+
+test('reqKey: the same id on two computers is two requests', () => {
+  assert.equal(C.reqKey({ id: 'aa11' }), ':aa11');
+  assert.equal(C.reqKey({ id: 'aa11', pc_id: 'peer' }), 'peer:aa11');
+  assert.notEqual(C.reqKey({ id: 'aa11' }), C.reqKey({ id: 'aa11', pc_id: 'peer' }));
+  assert.notEqual(C.reqKey({ id: 'aa11', pc_id: 'peer' }), C.reqKey({ id: 'aa11', pc_id: 'other' }));
+  assert.equal(C.reqKey({ id: 'aa11', pc_id: '' }), C.reqKey({ id: 'aa11' }));
+});
+
+test('canAnswer: not a question with nothing to answer, not an unknown kind', () => {
+  assert.equal(C.canAnswer(PERM), true);
+  assert.equal(C.canAnswer(PLAN), true);
+  assert.equal(C.canAnswer(ASK(Q1)), true);
+  assert.equal(C.canAnswer(ASK()), false);
+  assert.equal(C.canAnswer(ASK({ question: '' }, 'x')), false);
+  assert.equal(C.canAnswer({ id: 'x', kind: 'question' }), false);
+  assert.equal(C.canAnswer({ id: 'x', kind: 'something-new' }), false);
+  assert.equal(C.canAnswer(null), false);
+  assert.equal(C.answerFor(ASK(), D()), null);
+  assert.equal(C.answerFor({ id: 'x', kind: 'something-new' }, D(), 'allow'), null);
+});
+
+test('planCut: a plan the daemon cut at 4000 characters', () => {
+  // The daemon keeps 3999 characters and ends with "…" (ask.rs truncate_chars).
+  const cut = (n, o = {}) => ({ ...PLAN, detail: 'x'.repeat(n) + '…', ...o });
+  assert.equal(C.planCut(cut(3999)), true);
+  assert.equal(C.planCut(cut(3998)), true, '3999 characters with the ellipsis');
+  assert.equal(C.planCut(cut(3997)), false, 'a shorter plan that ends with an ellipsis of its own');
+  assert.equal(C.planCut({ ...PLAN, detail: 'x'.repeat(4000) }), false, 'no ellipsis: all of it is there');
+  assert.equal(C.planCut(PLAN), false);
+  assert.equal(C.planCut(cut(3999, { kind: 'permission' })), false, 'a plan only');
+  // Characters, not UTF-16 units: 2000 emoji are 2000 characters.
+  assert.equal(C.planCut({ ...PLAN, detail: '😀'.repeat(2000) + '…' }), false);
+  assert.equal(C.planCut({ ...PLAN, detail: '😀'.repeat(3999) + '…' }), true);
+  for (const r of [null, undefined, {}, { kind: 'plan' }, { kind: 'plan', detail: 7 }]) assert.equal(C.planCut(r), false);
+});
+
+test('needsLabel: the toolbar count', () => {
+  assert.equal(C.needsLabel(1), '1 needs you');
+  assert.equal(C.needsLabel(2), '2 need you');
+  assert.equal(C.needsLabel(12), '12 need you');
 });
 
 // ---------- graph model ----------
@@ -467,4 +638,165 @@ test('sim: nodes on the same spot are pushed apart', () => {
   for (const n of ns) sim.unpin(n.id);
   sim.reheat(1); sim.settle(1000);
   for (let i = 0; i < ns.length; i++) for (let j = i + 1; j < ns.length; j++) assert.ok(dist(ns[i], ns[j]) >= ns[i].r + ns[j].r, `${ns[i].id}/${ns[j].id}`);
+});
+
+// ---------- messages to send ----------
+
+// An OutboxItem as the daemon sends it (PROTOCOL.md v4.3); `sent_at` is absent until it is sent.
+const M = (id, o = {}) => ({ id, session_id: 's1', session_title: 'Sign-off', project: 'mobile', to: 'Ahmed Ali', via: 'WhatsApp', text: 'Hi Ahmed', ts: NOW - H, ...o });
+const names = (list) => list.map((p) => p.name);
+const keysOf = (items) => [...new Set(items.map((it) => C.personKey(it.to)))];
+// The five the counting tests share: Ahmed Ali has one of two unsent, Omar two of two, Sara none of one.
+const BOX = [M('a'), M('b', { sent_at: NOW }), M('c', { to: 'Sara', sent_at: NOW - H }), M('d', { to: 'Omar' }), M('e', { to: 'Omar', sent_at: 0 })];
+
+test('personKey ignores case and extra spaces, personName keeps the spelling', () => {
+  for (const n of ['Ahmed Ali', 'ahmed ali', 'AHMED ALI', '  Ahmed   Ali ', 'Ahmed\tAli', 'ahmed\n ali']) assert.equal(C.personKey(n), 'ahmed ali', JSON.stringify(n));
+  assert.notEqual(C.personKey('Ahmed Ali'), C.personKey('Ahmed Aly'));
+  assert.equal(C.personName('  Ahmed   Ali '), 'Ahmed Ali');
+  assert.equal(C.personName('أحمد   علي'), 'أحمد علي');
+  assert.equal(C.personKey(42), '42', 'anything that is not text is read as text');
+});
+
+test('an empty recipient is the person "Unknown"', () => {
+  for (const to of ['', '   ', undefined, null]) {
+    assert.equal(C.personName(to), 'Unknown', JSON.stringify(to));
+    assert.equal(C.personKey(to), 'unknown', JSON.stringify(to));
+  }
+  const list = [M('a', { to: '' }), M('b', { to: undefined }), M('c', { to: 'unknown' }), M('d')];
+  assert.deepEqual(C.outboxPeople(list), [{ key: 'ahmed ali', name: 'Ahmed Ali', unsent: 1, total: 1 }, { key: 'unknown', name: 'Unknown', unsent: 3, total: 3 }]);
+  assert.equal(C.outboxPasses(list[0], { person: 'unknown' }), true);
+  assert.equal(C.outboxPasses(list[3], { person: 'unknown' }), false);
+  assert.deepEqual(ids(C.sortOutbox(list)), ['d', 'a', 'b', 'c']);
+});
+
+test('outboxPeople: one person whatever the case and the spacing of the name', () => {
+  const list = [M('a', { to: 'Ahmed Ali' }), M('b', { to: 'ahmed ali' }), M('c', { to: '  AHMED   ALI ' }), M('d', { to: 'Sara' })];
+  assert.deepEqual(C.outboxPeople(list), [{ key: 'ahmed ali', name: 'Ahmed Ali', unsent: 3, total: 3 }, { key: 'sara', name: 'Sara', unsent: 1, total: 1 }]);
+});
+
+test('outboxPeople: the name shown is the spelling of the newest item', () => {
+  const list = [M('old', { to: 'ahmed ali', ts: NOW - 3 * H }), M('new', { to: 'Ahmed  Ali', ts: NOW - H }), M('mid', { to: 'AHMED ALI', ts: NOW - 2 * H })];
+  assert.deepEqual(names(C.outboxPeople(list)), ['Ahmed Ali']);
+  assert.deepEqual(names(C.outboxPeople([...list].reverse())), ['Ahmed Ali'], 'whatever the order of the list');
+  // Written at the same time: the first one listed (the daemon lists the newest first).
+  assert.deepEqual(names(C.outboxPeople([M('a', { to: 'SARA' }), M('b', { to: 'sara' })])), ['SARA']);
+  // The newest one is sent and not shown: it still says how the person is spelled.
+  assert.deepEqual(names(C.outboxPeople([M('a', { to: 'sara', ts: NOW - 2 * H }), M('b', { to: 'Sara', sent_at: NOW })])), ['Sara']);
+});
+
+test('outboxPeople: sorted by name, case and accents aside', () => {
+  const list = ['bob', 'Zed', 'alice', 'Carol', 'élodie', 'Dave'].map((to, i) => M('m' + i, { to }));
+  const want = ['alice', 'bob', 'Carol', 'Dave', 'élodie', 'Zed'];
+  assert.deepEqual(names(C.outboxPeople(list)), want);
+  assert.deepEqual(names(C.outboxPeople([...list].reverse())), want);
+  // Two people whose names sort as equal: the key decides, the same way every time.
+  const twins = [M('1', { to: 'José' }), M('2', { to: 'Jose' })];
+  assert.deepEqual(names(C.outboxPeople(twins)), ['Jose', 'José']);
+  assert.deepEqual(names(C.outboxPeople([...twins].reverse())), ['Jose', 'José']);
+});
+
+test('outboxPeople: unsent counts, and who has nothing unsent only with showSent', () => {
+  const unsent = [{ key: 'ahmed ali', name: 'Ahmed Ali', unsent: 1, total: 2 }, { key: 'omar', name: 'Omar', unsent: 2, total: 2 }];
+  assert.deepEqual(C.outboxPeople(BOX), unsent);
+  assert.deepEqual(C.outboxPeople(BOX, {}), unsent);
+  assert.deepEqual(C.outboxPeople(BOX, { showSent: false }), unsent);
+  assert.deepEqual(C.outboxPeople(BOX, { showSent: true }), [...unsent, { key: 'sara', name: 'Sara', unsent: 0, total: 1 }]);
+  for (const none of [undefined, null, []]) assert.deepEqual(C.outboxPeople(none, { showSent: true }), [], JSON.stringify(none));
+});
+
+test('outboxCounts: unsent and total', () => {
+  assert.deepEqual(C.outboxCounts(BOX), { unsent: 3, total: 5 });
+  for (const none of [undefined, null, []]) assert.deepEqual(C.outboxCounts(none), { unsent: 0, total: 0 }, JSON.stringify(none));
+  // Only the keys an item must have: the optional ones are absent, which reads as not sent.
+  const bare = [{ id: 'x', session_id: 's1', to: 'Sara', text: 'Hello', ts: NOW }];
+  assert.deepEqual(C.outboxCounts(bare), { unsent: 1, total: 1 });
+  assert.deepEqual(C.outboxPeople(bare), [{ key: 'sara', name: 'Sara', unsent: 1, total: 1 }]);
+  assert.equal(C.outboxPasses(bare[0], {}), true);
+  assert.deepEqual(C.sortOutbox(bare), bare);
+});
+
+test('outboxPasses: the picked person and Show sent', () => {
+  const a = M('a'), sent = M('b', { sent_at: NOW }), sara = M('c', { to: ' SARA ' });
+  assert.equal(C.outboxPasses(a), true);
+  assert.equal(C.outboxPasses(a, {}), true);
+  assert.equal(C.outboxPasses(a, { person: '' }), true, 'no person is everyone');
+  assert.equal(C.outboxPasses(a, { person: 'ahmed ali' }), true);
+  assert.equal(C.outboxPasses(a, { person: 'sara' }), false);
+  assert.equal(C.outboxPasses(sara, { person: 'sara' }), true, 'the name is compared by its key');
+  assert.equal(C.outboxPasses(sent, {}), false);
+  assert.equal(C.outboxPasses(sent, { showSent: false }), false);
+  assert.equal(C.outboxPasses(sent, { showSent: true }), true);
+  assert.equal(C.outboxPasses(sent, { person: 'ahmed ali' }), false);
+  assert.equal(C.outboxPasses(sent, { person: 'ahmed ali', showSent: true }), true);
+  assert.equal(C.outboxPasses(sent, { person: 'sara', showSent: true }), false);
+  assert.deepEqual(ids(BOX.filter((it) => C.outboxPasses(it, { person: 'omar' }))), ['d', 'e']);
+  assert.deepEqual(ids(BOX.filter((it) => C.outboxPasses(it, { showSent: true }))), ['a', 'b', 'c', 'd', 'e']);
+});
+
+test('sortOutbox: people A to Z, the newest first inside a person, a new array', () => {
+  const list = [
+    M('s-old', { to: 'Sara', ts: NOW - 3 * H }), M('a-old', { to: 'ahmed ali', ts: NOW - 5 * H }), M('z', { to: 'Zed', ts: NOW }),
+    M('a-new', { to: 'Ahmed Ali', ts: NOW - H }), M('s-new', { to: 'sara', ts: NOW - 2 * H }), M('a-sent', { to: 'AHMED ALI', ts: NOW - 2 * H, sent_at: NOW }),
+  ];
+  const want = ['a-new', 'a-sent', 'a-old', 's-new', 's-old', 'z'];
+  const out = C.sortOutbox(list);
+  assert.deepEqual(ids(out), want);
+  assert.notEqual(out, list, 'a new array');
+  assert.equal(out[0], list[3], 'holding the same items');
+  assert.deepEqual(ids(C.sortOutbox([...list].reverse())), want);
+  // Written at the same time: by id, so two states never swap them. No time at all goes last.
+  assert.deepEqual(ids(C.sortOutbox([M('b'), M('c'), M('a')])), ['a', 'b', 'c']);
+  assert.deepEqual(ids(C.sortOutbox([M('no-ts', { ts: undefined }), M('x')])), ['x', 'no-ts']);
+  for (const none of [undefined, null, []]) assert.deepEqual(C.sortOutbox(none), [], JSON.stringify(none));
+});
+
+test('sortOutbox follows the order of outboxPeople and keeps each person together', () => {
+  // Jose and José are two people whose names sort as equal: their items must not mix.
+  const list = [M('1', { to: 'José', ts: NOW - 4 * H }), M('2', { to: 'Jose', ts: NOW - 3 * H }), M('3', { to: 'José', ts: NOW - 2 * H }), M('4', { to: 'jose', ts: NOW - H }), M('5', { to: 'bob' })];
+  const out = C.sortOutbox(list);
+  assert.deepEqual(ids(out), ['5', '4', '2', '3', '1']);
+  assert.deepEqual(keysOf(out), C.outboxPeople(list).map((p) => p.key));
+  assert.deepEqual(keysOf(C.sortOutbox(BOX)), C.outboxPeople(BOX, { showSent: true }).map((p) => p.key));
+});
+
+test('non-Latin names group and sort without throwing', () => {
+  const list = [
+    M('1', { to: 'أحمد علي' }), M('2', { to: '田中' }), M('3', { to: 'Ελένη' }), M('4', { to: 'أحمد   علي', ts: NOW }),
+    M('5', { to: '👩‍💻' }), M('6', { to: 'Zoë' }), M('7', { to: '' }), M('8', { to: 'Иван' }), M('9', { to: '\u0000\uD800' }),
+  ];
+  const people = C.outboxPeople(list);
+  assert.equal(people.length, 8);
+  assert.deepEqual(people.find((p) => p.key === 'أحمد علي'), { key: 'أحمد علي', name: 'أحمد علي', unsent: 2, total: 2 });
+  // The order is a total one: the same for any order of the list.
+  assert.deepEqual(C.outboxPeople([...list].reverse()).map((p) => p.key), people.map((p) => p.key));
+  const out = C.sortOutbox(list);
+  assert.equal(out.length, list.length);
+  assert.deepEqual(keysOf(out), people.map((p) => p.key));
+  assert.deepEqual(ids(out.filter((it) => C.personKey(it.to) === 'أحمد علي')), ['4', '1']);
+});
+
+test('the outbox functions leave their input as it was', () => {
+  const make = () => [M('b', { to: 'Zed' }), M('a', { to: 'ahmed ali', sent_at: NOW }), M('c', { to: 'Ahmed  Ali', ts: NOW })];
+  // Frozen, items and list: the core runs in strict mode, so a write would throw.
+  const list = Object.freeze(make().map((it) => Object.freeze(it)));
+  const opts = Object.freeze({ person: 'ahmed ali', showSent: true });
+  C.outboxPeople(list, opts);
+  C.outboxCounts(list);
+  C.sortOutbox(list);
+  for (const it of list) C.outboxPasses(it, opts);
+  assert.deepEqual(list, make());
+  assert.deepEqual(opts, { person: 'ahmed ali', showSent: true });
+  // What comes back is the caller's to change.
+  const people = C.outboxPeople(list, opts);
+  people[0].name = 'changed'; people.pop();
+  assert.deepEqual(names(C.outboxPeople(list, opts)), ['Ahmed Ali', 'Zed']);
+});
+
+test('Merge: only an open pull request, and the question says what speaks against it', () => {
+  assert.equal(C.canMerge({ pr_state: 'open', pr_url: 'u' }), true);
+  for (const s of [{ pr_state: 'merged', pr_url: 'u' }, { pr_state: 'closed', pr_url: 'u' }, { pr_state: 'open', pr_url: '' }, {}]) assert.equal(C.canMerge(s), false, JSON.stringify(s));
+  const s = { n: 19, goal: 'Contacts', pr_number: 61 };
+  assert.match(C.mergeQuestion(s, { base: 'feature/x', number: 61, doubts: [] }), /#61 of session 19 .* into feature\/x\?[^]*nothing blocks it/);
+  const q = C.mergeQuestion(s, { base: 'feature/x', number: 61, doubts: ['It is a draft.', 'No review has checked it.'] });
+  assert.match(q, /• It is a draft\.\n• No review/); assert.doesNotMatch(q, /nothing blocks/);
 });

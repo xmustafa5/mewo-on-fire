@@ -72,21 +72,32 @@ fn handle(mut stream: TcpStream, cache: &Cache) -> std::io::Result<()> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut content_length = 0usize;
+    // v4.2: what tells this page's own fetch from another site's (own_page).
+    let (mut host, mut origin, mut fetch_site) = (None, None, None);
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
             break;
         }
-        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+        let h = h.to_ascii_lowercase();
+        if let Some(v) = h.strip_prefix("content-length:") {
             content_length = v.trim().parse().unwrap_or(0).min(65536);
+        } else if let Some(v) = h.strip_prefix("host:") {
+            host = Some(v.trim().to_string());
+        } else if let Some(v) = h.strip_prefix("origin:") {
+            origin = Some(v.trim().to_string());
+        } else if let Some(v) = h.strip_prefix("sec-fetch-site:") {
+            fetch_site = Some(v.trim().to_string());
         }
     }
+    let own = own_page(host.as_deref(), origin.as_deref(), fetch_site.as_deref());
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/").split('?').next().unwrap_or("/");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (status, ctype, body): (&str, &str, Vec<u8>) = match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => ("200 OK", "text/html; charset=utf-8", HTML.as_bytes().to_vec()),
-        ("GET", "/api/state") => ("200 OK", "application/json; charset=utf-8", state_json(cache).into_bytes()),
+        ("GET", "/api/state") => ("200 OK", "application/json; charset=utf-8", state_json(cache, page_seen(query) && own).into_bytes()),
         // A copy the daemon kept of what a session published (v1.6).
         ("GET", p) if p.starts_with("/artifact/") => {
             let rest = &p["/artifact/".len()..];
@@ -155,22 +166,73 @@ fn unpercent(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn state_json(cache: &Cache) -> String {
-    if let Some((at, s)) = cache.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-        if at.elapsed() < CACHE {
-            return s.clone();
+/// v4.2: `seen=1` in the query of `/api/state`. The page adds it only while
+/// it is on screen (`document.visibilityState` is `visible`), and the daemon
+/// then keeps a prompt for it to answer.
+fn page_seen(query: &str) -> bool {
+    query.split('&').any(|pair| pair == "seen=1")
+}
+
+/// v4.2: true when a request looks like this dashboard's own page asking,
+/// by its `Host`, `Origin` and `Sec-Fetch-Site` headers (None when absent).
+/// Anyone who reaches the port can add `seen=1`, also another site's page
+/// with a `no-cors` fetch, and the daemon would keep prompts for a console
+/// that is not there. So the Host is this machine by a local name (not a
+/// foreign name pointed at it), the browser does not say the fetch came
+/// from another site, and an Origin is this page's own. curl and an older
+/// WebKitGTK send the Host alone.
+fn own_page(host: Option<&str>, origin: Option<&str>, fetch_site: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    // The name without its port; an IPv6 one keeps its brackets.
+    let name = match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or(host),
+    };
+    let port = &host[name.len()..];
+    let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|own| name.eq_ignore_ascii_case(own))
+        && (port.is_empty() || (port.starts_with(':') && port[1..].bytes().all(|b| b.is_ascii_digit())));
+    let same_site = fetch_site.map_or(true, |site| site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    let same_origin = origin.map_or(true, |origin| origin.eq_ignore_ascii_case(&format!("http://{host}")));
+    local && same_site && same_origin
+}
+
+/// `seen` (v4.2): the page is on screen, which the daemon is told with the
+/// `requests` call, or by itself when the answer comes from the cache.
+fn state_json(cache: &Cache, seen: bool) -> String {
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < CACHE)
+        .map(|(_, s)| s.clone());
+    if let Some(s) = cached {
+        if seen {
+            console_here();
         }
+        return s;
     }
-    let s = collect().to_string();
+    let s = collect(seen).to_string();
     *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), s.clone()));
     s
+}
+
+/// v4.2: tells this daemon that the page is on screen.
+fn console_here() {
+    if let Some((path, _)) = sockets().into_iter().find(|(path, legacy)| !legacy && path.exists()) {
+        let _ = control::request_at(&path, &json!({"cmd": "requests", "console": true}), TIMEOUT);
+    }
+}
+
+/// The commands the page is meant to send (v4.3: with the messages to send).
+fn allowed(cmd: &str) -> bool {
+    matches!(cmd, "features" | "reports" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "session_merge" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set" | "answer" | "outbox" | "outbox_set" | "outbox_remove" | "auto_continue" | "session_retry")
 }
 
 /// A control request of the page, to this daemon only, commands the page
 /// is meant to send.
 fn forward(req: &Value) -> Value {
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
-    if !matches!(cmd, "features" | "session_send" | "sign" | "plan_status" | "scan" | "set_check" | "start_session" | "request_sign" | "flow_next" | "flow_set" | "estimate" | "estimates_done" | "export_handoff" | "uat_user" | "release" | "close_branches" | "new_feature" | "set_role" | "rollback" | "unsign" | "prds" | "set_prd" | "set_design" | "flow_redo" | "build_set" | "session_detail" | "session_stop" | "work_hours" | "notes" | "note_add" | "note_set" | "note_remove" | "notes_send" | "peers" | "peer_scan" | "peer_pair" | "peer_remove" | "new_session" | "plane_config" | "plane_test" | "plane_status" | "plane_members" | "plane_projects" | "plane_signin" | "plane_mine" | "plane_tasks" | "plane_task_add" | "plane_task_done" | "plane_sync" | "plane_disconnect" | "console_get" | "console_set") {
+    if !allowed(cmd) {
         return json!({"ok": false, "error": "not a console command"});
     }
     for (path, legacy) in sockets() {
@@ -226,8 +288,9 @@ fn field(path: &std::path::Path, cmd: Value, key: &str) -> Value {
         .unwrap_or(Value::Array(Vec::new()))
 }
 
-/// Everything the page shows, from the first daemon that answers.
-fn collect() -> Value {
+/// Everything the page shows, from the first daemon that answers. `seen`
+/// (v4.2): the page is on screen, said with the `requests` call.
+fn collect(seen: bool) -> Value {
     let mut err = String::new();
     for (path, legacy) in sockets() {
         if !path.exists() {
@@ -239,7 +302,8 @@ fn collect() -> Value {
                 desktop::tag(&mut sessions);
                 windows::tag(&mut sessions);
                 let events = field(&path, json!({"cmd": "events", "limit": 120}), "events");
-                let requests = field(&path, json!({"cmd": "requests"}), "requests");
+                let requests_cmd = if seen && !legacy { json!({"cmd": "requests", "console": true}) } else { json!({"cmd": "requests"}) };
+                let requests = field(&path, requests_cmd, "requests");
                 let features_all = if legacy { Value::Null } else { control::request_at(&path, &json!({"cmd": "features"}), Duration::from_secs(20)).unwrap_or(Value::Null) };
                 let features = features_all.get("features").cloned().unwrap_or(Value::Array(Vec::new()));
                 let features_meta = json!({"roles": features_all.get("roles").cloned().unwrap_or(json!({})), "apps": features_all.get("apps").cloned().unwrap_or(json!({})), "role_names": features_all.get("role_names").cloned().unwrap_or(json!([])), "workspaces": features_all.get("workspaces").cloned().unwrap_or(json!([]))});
@@ -252,6 +316,9 @@ fn collect() -> Value {
                     "features": features,
                     "features_meta": features_meta,
                     "peers": if legacy { Value::Array(Vec::new()) } else { field(&path, json!({"cmd": "peers"}), "peers") },
+                    // v4.3: the messages to send; none from a legacy daemon,
+                    // or from one that does not know the command yet.
+                    "outbox": if legacy { Value::Array(Vec::new()) } else { field(&path, json!({"cmd": "outbox"}), "items") },
                     "legacy": legacy,
                     "socket": path,
                     "now": now_ms(),
@@ -271,4 +338,74 @@ fn collect() -> Value {
         "now": now_ms(),
         "version": env!("CARGO_PKG_VERSION"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_fetch_that_says_seen_counts_as_a_page_on_screen() {
+        assert!(page_seen("seen=1"));
+        assert!(page_seen("t=1790000000000&seen=1"));
+        assert!(page_seen("seen=1&t=1790000000000"));
+        assert!(!page_seen(""));
+        assert!(!page_seen("seen=0"));
+        assert!(!page_seen("seen"));
+        assert!(!page_seen("seen=10"));
+        assert!(!page_seen("unseen=1"));
+    }
+
+    #[test]
+    fn only_the_dashboards_own_page_says_that_it_is_on_screen() {
+        // The page's own fetch, as a browser sends it.
+        assert!(own_page(Some("127.0.0.1:47824"), None, Some("same-origin")));
+        assert!(own_page(Some("localhost:47824"), Some("http://localhost:47824"), Some("same-origin")));
+        assert!(own_page(Some("[::1]:47824"), Some("http://[::1]:47824"), Some("same-origin")));
+        // A Host without a port, and a load the user started.
+        assert!(own_page(Some("localhost"), None, Some("none")));
+        // curl and an older WebKitGTK say nothing but the Host.
+        assert!(own_page(Some("127.0.0.1:47824"), None, None));
+        assert!(own_page(Some("LocalHost:47824"), None, None));
+
+        // Another site's page, with or without `no-cors`.
+        assert!(!own_page(Some("127.0.0.1:47824"), None, Some("cross-site")));
+        assert!(!own_page(Some("127.0.0.1:47824"), Some("https://example.com"), Some("cross-site")));
+        assert!(!own_page(Some("127.0.0.1:47824"), Some("https://example.com"), None));
+        assert!(!own_page(Some("localhost:47824"), None, Some("same-site")));
+        // Another page of this machine, a sandboxed frame, a file.
+        assert!(!own_page(Some("127.0.0.1:47824"), Some("http://127.0.0.1:3000"), None));
+        assert!(!own_page(Some("127.0.0.1:47824"), Some("http://localhost:47824"), None));
+        assert!(!own_page(Some("127.0.0.1:47824"), Some("null"), None));
+        assert!(!own_page(Some("127.0.0.1:47824"), Some(""), None));
+        // A foreign name that points here, whatever else it says.
+        assert!(!own_page(Some("example.com:47824"), None, None));
+        assert!(!own_page(Some("example.com:47824"), Some("http://example.com:47824"), Some("same-origin")));
+        assert!(!own_page(Some("127.0.0.1.example.com:47824"), None, None));
+        assert!(!own_page(Some("localhost.example.com"), None, None));
+        assert!(!own_page(Some("[::1].example.com:47824"), None, None));
+        assert!(!own_page(Some("127.0.0.1:47824@example.com"), None, None));
+        // No Host at all (HTTP/1.0): not a page.
+        assert!(!own_page(None, None, None));
+        assert!(!own_page(Some(""), None, None));
+    }
+
+    #[test]
+    fn a_command_the_page_is_not_meant_to_send_is_refused() {
+        // Refused before any daemon is asked. Only the daemon's own calls
+        // say that a console is on screen, never the page.
+        assert_eq!(forward(&json!({"cmd": "ask"})), json!({"ok": false, "error": "not a console command"}));
+        assert_eq!(forward(&json!({"cmd": "requests", "console": true})), json!({"ok": false, "error": "not a console command"}));
+        assert_eq!(forward(&json!({"cmd": "revoke"})), json!({"ok": false, "error": "not a console command"}));
+    }
+
+    #[test]
+    fn the_page_may_list_mark_and_remove_the_messages_to_send() {
+        for cmd in ["outbox", "outbox_set", "outbox_remove"] {
+            assert!(allowed(cmd), "{cmd}");
+        }
+        // What it could before, and what it never could.
+        assert!(allowed("features") && allowed("answer") && allowed("console_set") && allowed("session_merge"));
+        assert!(!allowed("get_outbox") && !allowed("emit") && !allowed("") && !allowed("pair"));
+    }
 }

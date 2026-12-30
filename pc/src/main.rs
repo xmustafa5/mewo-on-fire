@@ -16,15 +16,20 @@ mod github;
 mod hook;
 mod install;
 mod listen;
+mod main_lock;
 mod mdns;
 mod net;
 mod notes;
+mod outbox;
 mod paths;
 mod peers;
 mod plane;
 mod policy;
+mod presence;
 mod prs;
+mod reconnect;
 mod relay;
+mod reports;
 mod requests;
 mod runner;
 mod windows;
@@ -34,6 +39,7 @@ mod server;
 mod sessions;
 mod store;
 mod suggest;
+mod tidy;
 mod transcript;
 mod translate;
 mod uploads;
@@ -60,7 +66,9 @@ Commands:
   test           Send a test notification
   demo           Put a sample session (with its chat) and event in the app, for a
                  first look without Claude Code running
-  test-ask       Send a test permission request and print the phone's answer
+  test-ask [question|plan]
+                 Send a test prompt and print the answer given on the phone or in the
+                 console
   relay <url>    Use a relay so phones also connect away from the LAN (`relay off`
                  to stop; see relay/ for the relay itself)
   relay-server [port]
@@ -68,11 +76,22 @@ Commands:
   suggestions on|off
                  Have Claude end its replies with suggested next messages, shown
                  as buttons in the app
+  outbox [on|off]
+                 List the messages your sessions asked you to send to other people
+                 (To send in the app and the console). on|off: whether Claude is
+                 asked to mark them in its replies (on unless turned off)
+  auto-continue [on|off]
+                 When the internet drops and stops a session, tell it to carry on once
+                 the internet is back (off unless turned on)
+  allow-main [minutes|off]
+                 Let Mewo and Claude merge and push to main for a while (15 minutes
+                 unless told otherwise); it is locked the rest of the time
   tray           Show a system tray icon: status, pairing QR code, phones, sessions
                  (Linux; on macOS use the menu bar app in menubar/)
   uninstall      Remove hooks and the background service (keeps config and history)
   daemon         Run the daemon in the foreground (normally started by systemd / launchd)
   hook           Claude Code hook entry point (reads hook JSON on stdin)
+  context        Claude Code UserPromptSubmit hook (what Mewo asks of Claude in a reply)
   ask            Claude Code PermissionRequest hook (answer prompts from the phone)
   listen         Claude Code Stop hook (continue the session from the phone)
   help           Show this help
@@ -95,11 +114,17 @@ fn main() {
     if cmd == "hook" {
         hook::run();
     }
+    if cmd == "context" {
+        hook::context();
+    }
     if cmd == "ask" {
         ask::run();
     }
     if cmd == "listen" {
         listen::run();
+    }
+    if cmd == "headless" {
+        reconnect::headless(&args[1..]);
     }
 
     let result = match cmd {
@@ -153,6 +178,30 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        "outbox" => match args.get(1).map(String::as_str) {
+            None => cli::outbox_list(),
+            Some("on") => cli::outbox(true),
+            Some("off") => cli::outbox(false),
+            _ => {
+                eprintln!("usage: mewo outbox [on|off]");
+                std::process::exit(2);
+            }
+        },
+        "auto-continue" => match args.get(1).map(String::as_str) {
+            None => cli::auto_continue(None),
+            Some("on") => cli::auto_continue(Some(true)),
+            Some("off") => cli::auto_continue(Some(false)),
+            _ => {
+                eprintln!("usage: mewo auto-continue [on|off]");
+                std::process::exit(2);
+            }
+        },
+        "allow-main" => main_lock::cli(args.get(1).map(String::as_str)),
+        // What the console's Reports tab shows, as JSON.
+        "reports" => {
+            println!("{}", reports::list());
+            Ok(())
+        }
         "tray" => tray(),
         "install" => install::install(),
         "uninstall" => install::uninstall(),

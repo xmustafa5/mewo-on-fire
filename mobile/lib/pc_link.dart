@@ -71,7 +71,8 @@ typedef LinkImageCallback = Future<void> Function(PcLink link, Map<String, dynam
 /// `prs` (v1.6): the open pull requests of a session's repository.
 typedef LinkPrsCallback = Future<void> Function(PcLink link, Map<String, dynamic> prs);
 
-/// `features` and the `*_result` frames of the policy commands (v1.7).
+/// `features` and the `*_result` frames of the policy commands (v1.7), and
+/// the live `outbox_item` (v4.3): the frame as is.
 typedef LinkPolicyCallback = Future<void> Function(PcLink link, Map<String, dynamic> msg);
 
 /// `artifact_file` / `artifact_end` (v1.6): the frame as is.
@@ -238,7 +239,8 @@ class PcLink {
   bool getPrs(String sessionId) => _sendFrame({'type': 'get_prs', 'session_id': sessionId});
 
   /// v1.7: a policy frame as is (`get_features`, `sign`, `plan_status`,
-  /// `start_session`, `request_sign`, `get_scan`, `set_check`).
+  /// `start_session`, `request_sign`, `get_scan`, `set_check`; v4.3:
+  /// `get_outbox`, `outbox_set`, `outbox_remove`).
   bool sendPolicy(Map<String, dynamic> frame) => _sendFrame(frame);
 
   /// v1.6: the files of an artifact the PC kept a copy of, as
@@ -539,7 +541,9 @@ class PcLink {
           try {
             await onChat(this, msg);
           } catch (_) {}
-        } else if (type == 'features' || type.endsWith('_result') && type != 'new_session_result') {
+        } else if (type == 'features' ||
+            type == 'outbox_item' ||
+            (type is String && type.endsWith('_result') && type != 'new_session_result')) {
           try {
             await onPolicy(this, msg);
           } catch (_) {}

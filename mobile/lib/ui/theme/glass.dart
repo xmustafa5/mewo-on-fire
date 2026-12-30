@@ -307,6 +307,10 @@ class HeatChip extends StatelessWidget {
         return 'Working';
       case SessionState.waiting:
         return 'Needs you';
+      case SessionState.failed:
+        return 'Failed';
+      case SessionState.stopped:
+        return 'Stopped';
       case SessionState.ended:
         return 'Closed';
       default:

@@ -9,7 +9,7 @@ import 'models.dart';
 /// foreground-task isolate.
 ///
 /// Key ownership (one writer per key):
-/// - UI isolate:   `pcs`, `settings`, `first_launch_done`
+/// - UI isolate:   `pcs`, `settings`, `first_launch_done`, `outbox_cache`
 /// - Task isolate: `events`, `since_<pcId>`, `hosts_<pcId>`, `pending_requests`,
 ///                 `sessions_cache`
 ///
@@ -26,11 +26,13 @@ class Store {
   static const kEvents = 'events';
   static const kPendingRequests = 'pending_requests';
   static const kSessionsCache = 'sessions_cache';
+  static const kOutboxCache = 'outbox_cache';
   static const kFirstLaunchDone = 'first_launch_done';
   static const kQueuedAnswerPrefix = 'queued_answer_';
   static const kQueuedSendPrefix = 'queued_send_';
   static const maxEvents = 300;
   static const maxSessions = 200;
+  static const maxOutbox = 100;
 
   static String sinceKey(String pcId) => 'since_$pcId';
   static String hostsKey(String pcId) => 'hosts_$pcId';
@@ -140,6 +142,34 @@ class Store {
   static Future<void> saveSessions(List<SessionEntry> sessions) {
     final list = sessions.length > maxSessions ? sessions.sublist(0, maxSessions) : sessions;
     return _p.setString(kSessionsCache, jsonEncode(list.map((e) => e.toJson()).toList()));
+  }
+
+  // ---- messages to send cache (UI writes; v4.3) ----
+  static Future<List<OutboxEntry>> loadOutbox() async {
+    final d = _decode(await _p.getString(kOutboxCache));
+    if (d is! List) return <OutboxEntry>[];
+    final out = <OutboxEntry>[];
+    for (final e in d) {
+      if (e is Map) {
+        try {
+          final o = OutboxEntry.fromJson(Map<String, dynamic>.from(e));
+          if (o.pcId.isNotEmpty && o.item.id.isNotEmpty && !o.item.removed) out.add(o);
+        } catch (_) {}
+      }
+    }
+    return out;
+  }
+
+  static Future<void> saveOutbox(List<OutboxEntry> entries) {
+    var list = entries;
+    if (list.length > maxOutbox) {
+      // What is still to send matters most while the PCs are away.
+      list = <OutboxEntry>[
+        ...entries.where((e) => !e.item.sent),
+        ...entries.where((e) => e.item.sent),
+      ].sublist(0, maxOutbox);
+    }
+    return _p.setString(kOutboxCache, jsonEncode(list.map((e) => e.toJson()).toList()));
   }
 
   // ---- queued answers (see the ownership note above) ----

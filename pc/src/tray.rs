@@ -79,6 +79,8 @@ struct Session {
     title: String,
     project: String,
     state: String,
+    /// v4.4: `failed`, `stopped`, `gone` or `restart`; empty when in order.
+    outcome: String,
     listening: bool,
     queued: u64,
     last_ts: u64,
@@ -160,6 +162,7 @@ fn load_sessions() -> Vec<Session> {
             title: str_of(s, "title"),
             project: str_of(s, "project"),
             state: str_of(s, "state"),
+            outcome: str_of(s, "outcome"),
             listening: s.get("listening").and_then(Value::as_bool) == Some(true),
             queued: u64_of(s, "queued"),
             last_ts: u64_of(s, "last_ts"),
@@ -219,11 +222,13 @@ fn item(text: &str, action: impl Fn() -> Action + Send + 'static) -> MenuItem<Tr
 }
 
 /// Same names as the phone app's state chips.
-fn state_label(state: &str) -> &'static str {
-    match state {
-        "working" => "Working",
-        "waiting" => "Needs you",
-        "ended" => "Closed",
+fn state_label(state: &str, outcome: &str) -> &'static str {
+    match (state, outcome) {
+        ("working", _) => "Working",
+        ("waiting", _) => "Needs you",
+        (_, "failed") => "Failed",
+        (_, "stopped") => "Stopped",
+        ("ended", _) => "Closed",
         _ => "Finished",
     }
 }
@@ -266,7 +271,7 @@ fn session_menu(s: &Session) -> MenuItem<Tray> {
         lines.extend(reply.iter().map(|l| info(l)));
     }
     SubMenu {
-        label: label(&format!("{}: {}", state_label(&s.state), title)),
+        label: label(&format!("{}: {}", state_label(&s.state, &s.outcome), title)),
         submenu: lines,
         ..Default::default()
     }

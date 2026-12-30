@@ -110,6 +110,8 @@ struct ClaudeSession: Identifiable, Equatable {
   var project: String
   var title: String
   var state: String
+  /// v4.4: `failed`, `stopped`, `gone` or `restart`; empty when in order.
+  var outcome: String
   var listening: Bool
   var lastActive: Date
   var lastText: String
@@ -120,6 +122,7 @@ struct ClaudeSession: Identifiable, Equatable {
     project = j["project"] as? String ?? ""
     title = j["title"] as? String ?? ""
     state = j["state"] as? String ?? ""
+    outcome = j["outcome"] as? String ?? ""
     listening = j["listening"] as? Bool ?? false
     lastActive = Date(timeIntervalSince1970: (j["last_ts"] as? Double ?? 0) / 1000)
     lastText = j["last_text"] as? String ?? ""

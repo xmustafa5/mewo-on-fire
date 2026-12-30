@@ -81,6 +81,10 @@ class CcEvent {
         if (sessionId.isNotEmpty) 'session_id': sessionId,
       };
 
+  /// v4.4: a turn ended on an error (an app before v4.4 shows it as "needs
+  /// input").
+  bool get failed => kind == EventKind.needsInput && detail == 'error';
+
   /// Text shown as notification body / history line.
   String get text => message.isNotEmpty ? message : detail;
 
@@ -328,6 +332,16 @@ class SessionState {
   static const idle = 'idle';
   static const waiting = 'waiting';
   static const ended = 'ended';
+
+  /// v4.4, only shown ([statusOf]), never a session's `state`: its last turn
+  /// ended on an error; you stopped it.
+  static const failed = 'failed';
+  static const stopped = 'stopped';
+
+  /// What a session shows as: its state, or how it came to rest when that
+  /// was an error or you.
+  static String statusOf(String state, String outcome) =>
+      (state == idle || state == ended) && (outcome == failed || outcome == stopped) ? outcome : state;
 }
 
 /// Something a session published with Claude's Artifact tool (PROTOCOL.md
@@ -417,7 +431,17 @@ class CcSession {
     this.feature = '',
     this.planSession = 0,
     this.checks = const <bool>[],
+    this.outcome = '',
+    this.retrying = false,
   });
+
+  /// v4.6: `failed` because the internet dropped, and Mewo tells it to carry
+  /// on once it is back.
+  final bool retrying;
+
+  /// v4.4: how it came to its state when that was not in order: `failed`,
+  /// `stopped`, `gone` (it crashed or was killed) or `restart` (of the PC).
+  final String outcome;
 
   /// v1.7 (TORCH policy): the git branch, the model and its tier, the
   /// feature (`app/slug`) and plan session, the owner's self-check.
@@ -468,6 +492,8 @@ class CcSession {
         feature: _asString(j['feature']),
         planSession: _asInt(j['plan_session']),
         checks: j['checks'] is List ? (j['checks'] as List).map((e) => e == true).toList() : const <bool>[],
+        outcome: _asString(j['outcome']),
+        retrying: j['retrying'] == true,
       );
 
   Map<String, dynamic> toJson() => {
@@ -490,9 +516,36 @@ class CcSession {
         if (feature.isNotEmpty) 'feature': feature,
         if (planSession != 0) 'plan_session': planSession,
         if (checks.isNotEmpty) 'checks': checks,
+        if (outcome.isNotEmpty) 'outcome': outcome,
+        if (retrying) 'retrying': true,
       };
 
   bool get ended => state == SessionState.ended;
+
+  /// v4.8: Try again: it stopped on an error, Mewo does not see to it by
+  /// itself, and a message wakes it.
+  bool get canRetry => state == SessionState.idle && outcome == SessionState.failed && listening && !retrying;
+
+  /// What its chip shows.
+  String get status => SessionState.statusOf(state, outcome);
+
+  /// How it came to rest, in a sentence; '' when it did in order.
+  String get outcomeNote {
+    if (!ended && state != SessionState.idle) return '';
+    switch (outcome) {
+      case SessionState.failed:
+        if (retrying) return 'The internet dropped. Mewo tells it to carry on when it is back.';
+        return ended ? 'It stopped on an error, and the session has ended.' : 'It stopped on an error.';
+      case SessionState.stopped:
+        return ended ? 'You stopped it, and the session has ended.' : 'You stopped it on the PC.';
+      case 'gone':
+        return 'It ended unexpectedly: a crash or a forced close.';
+      case 'restart':
+        return 'The PC restarted while it was at work.';
+      default:
+        return '';
+    }
+  }
 
   String get displayTitle {
     if (title.isNotEmpty) return title;
@@ -1713,7 +1766,7 @@ class MewoWindow {
 
   /// What the tab's dot shows: closed once Claude Code ended, else the
   /// session's state (working until Claude Code has said anything).
-  String stateWith(CcSession? live) => ended ? SessionState.ended : (live ?? session)?.state ?? SessionState.working;
+  String stateWith(CcSession? live) => ended ? SessionState.ended : (live ?? session)?.status ?? SessionState.working;
 
   bool get terminal => mode == 'terminal';
   DateTime get startedAt => DateTime.fromMillisecondsSinceEpoch(started);
@@ -1768,6 +1821,7 @@ class ProjectSession {
     required this.firstPrompt,
     required this.lastTs,
     required this.state,
+    this.outcome = '',
   });
 
   final String id;
@@ -1775,6 +1829,7 @@ class ProjectSession {
   final String firstPrompt;
   final int lastTs;
   final String state;
+  final String outcome; // v4.4
 
   String get displayTitle {
     if (title.trim().isNotEmpty) return title.trim();
@@ -1793,6 +1848,7 @@ class ProjectSession {
         firstPrompt: _asString(j['first_prompt']),
         lastTs: _asInt(j['last_ts']),
         state: _asString(j['state']),
+        outcome: _asString(j['outcome']),
       );
 }
 
@@ -1803,4 +1859,138 @@ class ProjectSessions {
   final bool trusted;
   final List<ProjectSession> sessions;
   final String error;
+}
+
+/// A message a session asked the user to send to another person
+/// (PROTOCOL.md v4.3 "OutboxItem"). The PC keeps the list; the phone marks
+/// a message sent, or removes it.
+class OutboxItem {
+  const OutboxItem({
+    required this.id,
+    this.sessionId = '',
+    this.sessionTitle = '',
+    this.project = '',
+    this.to = '',
+    this.via = '',
+    this.text = '',
+    this.ts = 0,
+    this.sentAt = 0,
+    this.removed = false,
+  });
+
+  /// The same for the same message of the same session, however often the
+  /// PC reads it again.
+  final String id;
+  final String sessionId;
+  final String sessionTitle;
+  final String project;
+
+  /// The recipient as Claude wrote it, and the channel ('' when it named none).
+  final String to;
+  final String via;
+  final String text;
+  final int ts; // unix ms: when Claude wrote it
+  final int sentAt; // unix ms; 0 = not sent yet
+
+  /// Only in a live `outbox_item`: the message left the list.
+  final bool removed;
+
+  factory OutboxItem.fromJson(Map<String, dynamic> j) => OutboxItem(
+        id: _asString(j['id']),
+        sessionId: _asString(j['session_id']),
+        sessionTitle: _asString(j['session_title']),
+        project: _asString(j['project']),
+        to: _asString(j['to']),
+        via: _asString(j['via']),
+        text: _asString(j['text']),
+        ts: _asInt(j['ts']),
+        sentAt: _asInt(j['sent_at']),
+        removed: j['removed'] == true,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'session_id': sessionId,
+        if (sessionTitle.isNotEmpty) 'session_title': sessionTitle,
+        if (project.isNotEmpty) 'project': project,
+        'to': to,
+        if (via.isNotEmpty) 'via': via,
+        'text': text,
+        'ts': ts,
+        if (sentAt != 0) 'sent_at': sentAt,
+        if (removed) 'removed': true,
+      };
+
+  bool get sent => sentAt > 0;
+
+  DateTime get time => DateTime.fromMillisecondsSinceEpoch(ts);
+  DateTime get sentTime => DateTime.fromMillisecondsSinceEpoch(sentAt);
+
+  /// The recipient as shown: spaces tidied, "Unknown" when Claude named
+  /// nobody.
+  String get person {
+    final name = to.trim().replaceAll(RegExp(r'\s+'), ' ');
+    return name.isEmpty ? 'Unknown' : name;
+  }
+
+  /// What groups the messages of one person, however the name was typed.
+  String get personKey => person.toLowerCase();
+
+  /// The same message, marked sent at [sentAt] (0: not sent).
+  OutboxItem withSentAt(int sentAt) => OutboxItem(
+        id: id,
+        sessionId: sessionId,
+        sessionTitle: sessionTitle,
+        project: project,
+        to: to,
+        via: via,
+        text: text,
+        ts: ts,
+        sentAt: sentAt,
+        removed: removed,
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      other is OutboxItem &&
+      other.id == id &&
+      other.sessionId == sessionId &&
+      other.sessionTitle == sessionTitle &&
+      other.project == project &&
+      other.to == to &&
+      other.via == via &&
+      other.text == text &&
+      other.ts == ts &&
+      other.sentAt == sentAt &&
+      other.removed == removed;
+
+  @override
+  int get hashCode => Object.hash(id, sessionId, sessionTitle, project, to, via, text, ts, sentAt, removed);
+}
+
+/// Key of a message to send across PCs (pc id + item id).
+String outboxKey(String pcId, String id) => '$pcId:$id';
+
+/// One row of `outbox_cache` (written only by the UI isolate): a message
+/// to send plus which PC lists it.
+class OutboxEntry {
+  const OutboxEntry({required this.pcId, required this.pcName, required this.item});
+
+  final String pcId;
+  final String pcName;
+  final OutboxItem item;
+
+  String get key => outboxKey(pcId, item.id);
+
+  factory OutboxEntry.fromJson(Map<String, dynamic> j) => OutboxEntry(
+        pcId: _asString(j['pc_id']),
+        pcName: _asString(j['pc_name']),
+        item: OutboxItem.fromJson(Map<String, dynamic>.from(j['item'] as Map)),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'pc_id': pcId,
+        'pc_name': pcName,
+        'item': item.toJson(),
+      };
 }

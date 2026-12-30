@@ -30,8 +30,9 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 /// What the phone shows when there is no translation.
 const FAILED: &str = "The translation did not come back.";
 
-/// The model: Sonnet answers as fast as Haiku here and explains better.
-const MODEL: &str = "sonnet";
+/// The model: Opus, for the explanation and the recommendation; a question
+/// comes back in seconds, well inside `TIMEOUT`.
+const MODEL: &str = "opus";
 
 const SYSTEM: &str = "You are an English-to-Arabic work translation assistant. An AI coding assistant asks its user a technical work question (a project decision, a specification point, with options); you make it clear to a reader who finds English and the technical details hard. \
 The input is one question as JSON: header, question, multiSelect, options (label, description). Reply with JSON only, no code fence, in this shape: \

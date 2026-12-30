@@ -6,7 +6,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -28,9 +28,16 @@ const ASK_TIMEOUT_SECS: u64 = 86_400;
 /// PROTOCOL.md v1.2: continue the session from the phone (`mewo listen`,
 /// async + asyncRewake Stop hook). v4.0: SessionStart too, for the first
 /// message of a session a phone starts in VS Code and for a session opened
-/// again.
-const LISTEN_EVENTS: [(&str, &str); 2] = [("Stop", "Stop (listen)"), ("SessionStart", "SessionStart (listen)")];
+/// again. v4.6: StopFailure too, which runs in place of Stop when a turn
+/// ends on an error: how a session is woken when the internet is back.
+const LISTEN_EVENTS: [(&str, &str); 3] = [("Stop", "Stop (listen)"), ("SessionStart", "SessionStart (listen)"), ("StopFailure", "StopFailure (listen)")];
 const LISTEN_TIMEOUT_SECS: u64 = 86_400;
+/// PROTOCOL.md v4.3: what Mewo asks of Claude in a reply (`mewo context`,
+/// blocking: what an async hook prints does not reach Claude in that turn).
+/// Beside the async `mewo hook` of the same event.
+const CONTEXT_EVENT: &str = "UserPromptSubmit";
+const CONTEXT_LABEL: &str = "UserPromptSubmit (context)";
+const CONTEXT_TIMEOUT_SECS: u64 = 10;
 
 #[cfg(not(target_os = "macos"))]
 const UNIT_FILE: &str = "[Unit]
@@ -599,7 +606,7 @@ pub(crate) fn bin_command(bin: &Path, subcommand: &str) -> String {
 }
 
 const BIN_NAME: &str = "mewo";
-const HOOK_SUBCOMMANDS: [&str; 3] = ["hook", "ask", "listen"];
+const HOOK_SUBCOMMANDS: [&str; 4] = ["hook", "ask", "listen", "context"];
 
 /// True if `cmd` runs `<name> <subcommand>`.
 fn runs(cmd: &str, name: &str, subcommand: &str) -> bool {
@@ -683,10 +690,11 @@ fn write_settings(path: &Path, settings: &Value, existed: bool) -> Result<()> {
 
 /// Append our hook groups (idempotent per event and subcommand: an event that
 /// already runs that subcommand is left alone). Returns what was added.
-fn merge_hooks(settings: &mut Value, bin: &Path) -> Result<Vec<&'static str>> {
+fn merge_hooks(settings: &mut Value, bin: &Path, stop_failure: bool) -> Result<Vec<&'static str>> {
     let hook_cmd = bin_command(bin, "hook");
     let ask_cmd = bin_command(bin, "ask");
     let listen_cmd = bin_command(bin, "listen");
+    let context_cmd = bin_command(bin, "context");
     let root = settings
         .as_object_mut()
         .ok_or_else(|| anyhow!("settings.json is not a JSON object"))?;
@@ -758,6 +766,9 @@ fn merge_hooks(settings: &mut Value, bin: &Path) -> Result<Vec<&'static str>> {
 
     // Runs in the background; exit code 2 wakes Claude with the phone's message.
     for (event, label) in LISTEN_EVENTS {
+        if event == "StopFailure" && !stop_failure {
+            continue;
+        }
         let groups = hooks
             .entry(event)
             .or_insert_with(|| Value::Array(Vec::new()));
@@ -776,6 +787,21 @@ fn merge_hooks(settings: &mut Value, bin: &Path) -> Result<Vec<&'static str>> {
             }));
             added.push(label);
         }
+    }
+
+    // Not async: Claude Code adds what it prints to the prompt before Claude
+    // reads it.
+    let groups = hooks
+        .entry(CONTEXT_EVENT)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let groups = groups
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("\"hooks.{}\" in settings.json is not an array", CONTEXT_EVENT))?;
+    if !groups.iter().any(|g| group_runs(g, "context")) {
+        groups.push(json!({
+            "hooks": [{"type": "command", "command": context_cmd, "timeout": CONTEXT_TIMEOUT_SECS}]
+        }));
+        added.push(CONTEXT_LABEL);
     }
     Ok(added)
 }
@@ -806,8 +832,8 @@ fn rename_legacy_hooks(settings: &mut Value, bin: &Path) -> usize {
     renamed
 }
 
-/// Remove every hook whose command runs `mewo hook`, `mewo ask` or
-/// `mewo listen` (or the same under the old name).
+/// Remove every hook whose command runs `mewo hook`, `mewo ask`,
+/// `mewo listen` or `mewo context` (or the same under the old name).
 /// Groups that become empty are dropped, then event keys that become empty
 /// arrays.
 fn remove_hooks(settings: &mut Value) -> usize {
@@ -855,11 +881,29 @@ fn settings_path() -> PathBuf {
     }
 }
 
+/// What `claude --version` prints; empty when it cannot be asked.
+fn claude_version() -> String {
+    let Some(claude) = crate::runner::claude_bin() else { return String::new() };
+    Command::new(claude).arg("--version").stdin(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+/// v4.6: Claude Code before 2.1.78 does not know the StopFailure hook, and
+/// ignores a settings.json that names it as a whole. An unknown version
+/// counts as new.
+fn knows_stop_failure(version: &str) -> bool {
+    let parts: Vec<u32> = version.split_whitespace().next().unwrap_or("").split('.').map_while(|p| p.parse().ok()).collect();
+    parts.len() < 3 || parts >= vec![2, 1, 78]
+}
+
 fn install_hooks(bin: &Path) -> Result<()> {
     let path = settings_path();
     let (mut settings, existed) = read_settings(&path)?;
     let renamed = rename_legacy_hooks(&mut settings, bin);
-    let added = merge_hooks(&mut settings, bin)?;
+    let stop_failure = knows_stop_failure(&claude_version());
+    if !stop_failure {
+        println!("Hooks:    this Claude Code is too old to carry on after the internet dropped; update it and run `mewo install` again");
+    }
+    let added = merge_hooks(&mut settings, bin, stop_failure)?;
     if added.is_empty() && renamed == 0 {
         println!("Hooks:    already present in {}", path.display());
         return Ok(());
@@ -875,12 +919,13 @@ fn install_hooks(bin: &Path) -> Result<()> {
     }
     if !added.is_empty() {
         println!(
-            "Hooks:    added {} to {} (commands: {} / {} / {})",
+            "Hooks:    added {} to {} (commands: {} / {} / {} / {})",
             added.join(", "),
             path.display(),
             bin_command(bin, "hook"),
             bin_command(bin, "ask"),
-            bin_command(bin, "listen")
+            bin_command(bin, "listen"),
+            bin_command(bin, "context")
         );
     }
     Ok(())
@@ -931,4 +976,98 @@ pub fn uninstall() -> Result<()> {
     println!("  event history:    {}", paths::state_dir().display());
     println!("  binary:           {}", paths::installed_bin().display());
     Ok(())
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    /// (command, async) of every hook of an event, in order.
+    fn commands(settings: &Value, event: &str) -> Vec<(String, bool)> {
+        settings["hooks"][event]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+                    .map(|h| (hook_command_str(&h).to_string(), h["async"] == json!(true)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// v4.3: a prompt runs `mewo context` and waits for it, beside the
+    /// async `mewo hook`; installing again adds nothing.
+    #[test]
+    fn a_prompt_runs_the_context_hook_and_waits_for_it() {
+        let bin = Path::new("/home/me/.local/bin/mewo");
+        let mut settings = json!({});
+        let added = merge_hooks(&mut settings, bin, true).expect("merged");
+        assert!(added.contains(&CONTEXT_LABEL));
+        assert!(added.contains(&"UserPromptSubmit"));
+        assert_eq!(
+            commands(&settings, "UserPromptSubmit"),
+            vec![
+                ("/home/me/.local/bin/mewo hook".to_string(), true),
+                ("/home/me/.local/bin/mewo context".to_string(), false),
+            ]
+        );
+        let group = &settings["hooks"]["UserPromptSubmit"][1];
+        assert_eq!(group["hooks"][0]["timeout"], json!(CONTEXT_TIMEOUT_SECS));
+        assert!(group["hooks"][0].get("async").is_none());
+
+        let before = settings.clone();
+        assert!(merge_hooks(&mut settings, bin, true).expect("merged").is_empty());
+        assert_eq!(settings, before);
+    }
+
+    /// v4.6: an old Claude Code would drop all hooks over the name.
+    #[test]
+    fn an_old_claude_code_gets_no_stop_failure_hook() {
+        for (version, knows) in [("2.1.77 (Claude Code)", false), ("2.0.99", false), ("1.9.200", false), ("2.1.78 (Claude Code)", true), ("2.1.358 (Claude Code)", true), ("3.0.0", true), ("", true), ("odd", true)] {
+            assert_eq!(knows_stop_failure(version), knows, "{version}");
+        }
+        let mut settings = json!({});
+        merge_hooks(&mut settings, Path::new("/x/mewo"), false).expect("merged");
+        assert!(settings["hooks"].get("StopFailure").is_none() && settings["hooks"].get("Stop").is_some());
+    }
+
+    /// v4.3: an installation from before gets only the hook it lacks, and
+    /// the user's own hooks stay where they are.
+    #[test]
+    fn an_older_installation_gains_only_the_context_hook() {
+        let bin = Path::new("/Users/me/My Tools/mewo");
+        let mut settings = json!({});
+        merge_hooks(&mut settings, bin, true).expect("merged");
+        let own = json!({"hooks": [{"type": "command", "command": "~/bin/log-prompt.sh"}]});
+        let groups = settings["hooks"]["UserPromptSubmit"].as_array_mut().expect("groups");
+        groups.retain(|g| !group_runs(g, "context"));
+        groups.insert(0, own.clone());
+
+        assert_eq!(merge_hooks(&mut settings, bin, true).expect("merged"), vec![CONTEXT_LABEL]);
+        assert_eq!(
+            commands(&settings, "UserPromptSubmit"),
+            vec![
+                ("~/bin/log-prompt.sh".to_string(), false),
+                ("\"/Users/me/My Tools/mewo\" hook".to_string(), true),
+                ("\"/Users/me/My Tools/mewo\" context".to_string(), false),
+            ]
+        );
+
+        // Uninstalling takes both of Mewo's away and leaves the user's.
+        let mewo_hooks = HOOK_EVENTS.len() + 1 + 1 + LISTEN_EVENTS.len() + 1;
+        assert_eq!(remove_hooks(&mut settings), mewo_hooks);
+        assert_eq!(settings, json!({"hooks": {"UserPromptSubmit": [own]}}));
+    }
+
+    /// The hook of one subcommand is not taken for another's.
+    #[test]
+    fn hook_and_context_are_told_apart() {
+        assert!(command_runs("/home/me/.local/bin/mewo context", "context"));
+        assert!(!command_runs("/home/me/.local/bin/mewo context", "hook"));
+        assert!(!command_runs("/home/me/.local/bin/mewo hook", "context"));
+        assert!(command_runs("\"/Users/me/My Tools/mewo\" context", "context"));
+        assert!(is_mewo_command("/home/me/.local/bin/mewo context"));
+        assert!(!is_mewo_command("~/bin/log-prompt.sh context"));
+    }
 }
